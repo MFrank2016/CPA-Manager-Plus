@@ -1724,7 +1724,8 @@ func modelPriceCollectionCoversRequested(collection modelPriceCollection, models
 	}
 	matcher := newModelPriceCollectionMatcher(collection)
 	for _, modelID := range models {
-		if _, _, ok, _ := matcher.findAutomaticModelPrice(modelID); !ok {
+		// An inferred effort price must not prevent fetching an existing exact match from another source.
+		if _, reason, ok, _ := matcher.findAutomaticModelPrice(modelID); !ok || reason == "models.dev-official-effort" {
 			return false
 		}
 	}
