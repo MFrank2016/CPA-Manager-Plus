@@ -1890,6 +1890,8 @@ say "Published endpoint: ${host_ips:-${host_ip:-0.0.0.0}}:$host_port; public ori
 say "Private deployment state: $state_dir/manifest (no credentials); no automatic rollback after possible v2 writes."
 if [ "$plan_only" = 1 ]; then
   say 'Preview only: Docker metadata is not source-data qualification or CPA ownership authorization.'
+  say 'Mode and version information above are candidate selections from Docker metadata or operator input, not verified admission.'
+  say 'No approval is saved by this preview; re-identify the source, image, mounts, and CPA ownership before execution.'
   if [ "$mode" = managed ]; then
     say 'Full Embedded is a candidate only for an exclusively controlled CPA with explicit permission to stop and import it. Otherwise choose --mode external or stop here.'
   else

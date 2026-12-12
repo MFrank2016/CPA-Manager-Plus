@@ -1256,6 +1256,8 @@ test('Plan-only previews new Managed and External candidates without any deploym
     succeeded(out);
     assert.match(out.stdout, new RegExp('Mode: ' + mode));
     assert.match(out.stdout, /not source-data qualification or CPA ownership authorization/);
+    assert.match(out.stdout, /candidate selections from Docker metadata or operator input, not verified admission/);
+    assert.match(out.stdout, /No approval is saved by this preview/);
     assert.match(out.stdout, /No deployment changes performed/);
     assert.doesNotMatch(out.stdout + out.stderr, /synthetic-not-a-credential|synthetic-cpa-secret|synthetic-admin-secret/);
     const after = f.get();
