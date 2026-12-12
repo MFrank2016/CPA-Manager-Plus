@@ -244,6 +244,12 @@ func TestModelsDevEffortFallbackPreservesUnpricedExactIdentitiesAndExistingSourc
 		t.Fatal(err)
 	}
 	collection := collectionFromFetchedSource(fetched)
+	if modelPriceCollectionCoversRequested(collection, []string{"model-low"}) {
+		t.Fatal("inferred effort price must not stop fetching remaining sources")
+	}
+	if !modelPriceCollectionCoversRequested(collection, []string{"google/model"}) {
+		t.Fatal("official exact price should still allow early completion")
+	}
 	collection.Entries = append(collection.Entries, modelPriceSourceEntry{
 		Key: "model-medium",
 		Price: store.ModelPrice{
