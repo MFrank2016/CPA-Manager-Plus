@@ -220,6 +220,52 @@ func TestDecodeModelsDevCatalogMatchesOnlyDeclaredReasoningEffortVariants(t *tes
 	}
 }
 
+func TestModelsDevEffortFallbackPreservesUnpricedExactIdentitiesAndExistingSourceMatches(t *testing.T) {
+	fetched, _, err := decodeModelsDevPriceSource(strings.NewReader(`{
+		"models": {
+			"google/model": {},
+			"google/model-high": {},
+			"other/model-high": {},
+			"google/shared": {},
+			"other/shared": {}
+		},
+		"providers": {
+			"google": {"models": {
+				"model": {"cost":{"input":1,"output":2},"reasoning_options":[{"type":"effort","values":["low","medium","high"]}]},
+				"model-high": {"reasoning_options":[{"type":"effort","values":["high"]}]},
+				"shared": {"cost":{"input":1,"output":2},"reasoning_options":[{"type":"effort","values":["high"]}]}
+			}},
+			"other": {"models": {
+				"shared": {"cost":{"input":3,"output":4},"reasoning_options":[{"type":"effort","values":["high"]}]}
+			}}
+		}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	collection := collectionFromFetchedSource(fetched)
+	collection.Entries = append(collection.Entries, modelPriceSourceEntry{
+		Key: "model-medium",
+		Price: store.ModelPrice{
+			Source: SyncSourceLiteLLM, SourceModelID: "model-medium", Prompt: 9,
+		},
+	})
+	selection := selectModelPriceCollection(collection, []string{
+		"model-high", "google/model-high", "shared-high", "model-medium", "model-low",
+	})
+	for _, modelID := range []string{"model-high", "google/model-high", "shared-high"} {
+		if _, ok := selection.Prices[modelID]; ok {
+			t.Fatalf("unsafe effort fallback for %q: %#v", modelID, selection)
+		}
+	}
+	if price := selection.Prices["model-medium"]; price.Source != SyncSourceLiteLLM || price.Prompt != 9 {
+		t.Fatalf("existing exact source price lost: %#v", selection)
+	}
+	if price := selection.Prices["model-low"]; price.SourceModelID != "google/model" {
+		t.Fatalf("unambiguous declared effort lost: %#v", selection)
+	}
+}
+
 func TestDecodeModelsDevContextTiersPreservesConfiguredZerosAndIgnoresUnsafeRules(t *testing.T) {
 	prices, skipped, err := decodeModelsDevModelPrices(strings.NewReader(`{
 		"provider-a":{"models":{
