@@ -272,6 +272,49 @@ func TestModelsDevEffortFallbackPreservesUnpricedExactIdentitiesAndExistingSourc
 	}
 }
 
+func TestModelsDevEffortFallbackRejectsCollidingCanonicalBases(t *testing.T) {
+	fetched, _, err := decodeModelsDevPriceSource(strings.NewReader(`{
+		"models": {"model": {}, "vendor/model": {}, "vendor/Case": {}, "vendor/case": {}, "vendor/unique": {}},
+		"providers": {"vendor": {"models": {
+			"model": {"cost":{"input":1,"output":2},"reasoning_options":[{"type":"effort","values":["high"]}]},
+			"Case": {"cost":{"input":3,"output":4},"reasoning_options":[{"type":"effort","values":["high"]}]},
+			"case": {"cost":{"input":5,"output":6},"reasoning_options":[{"type":"effort","values":["high"]}]},
+			"unique": {"cost":{"input":7,"output":8},"reasoning_options":[{"type":"effort","values":["high"]}]}
+		}}}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	selection := selectModelPriceCollection(collectionFromFetchedSource(fetched), []string{
+		"model-high", "case-high", "vendor/case-high", "vendor/model-high", "unique-high", "vendor/unique",
+	})
+	for _, modelID := range []string{"model-high", "case-high", "vendor/case-high"} {
+		if _, ok := selection.Prices[modelID]; ok {
+			t.Fatalf("ambiguous effort base %q was priced: %#v", modelID, selection)
+		}
+	}
+	for modelID, want := range map[string]string{
+		"vendor/model-high": "vendor/model", "unique-high": "vendor/unique", "vendor/unique": "vendor/unique",
+	} {
+		if price := selection.Prices[modelID]; price.SourceModelID != want {
+			t.Fatalf("qualified or unambiguous price %q = %#v, want %q", modelID, price, want)
+		}
+	}
+}
+
+func TestModelsDevEffortBaseAmbiguitySurvivesMetadataMerge(t *testing.T) {
+	first := newModelsDevMatchMetadata(map[string]json.RawMessage{"a/model": nil})
+	second := newModelsDevMatchMetadata(map[string]json.RawMessage{"b/model": nil})
+	first.merge(second)
+	first.merge(second)
+	if got, ok := first.modelsDevEffortBaseByIdentity["model"]; !ok || got != "" {
+		t.Fatalf("ambiguous base resurrected: %q, %v", got, ok)
+	}
+	if got := first.modelsDevEffortBaseByIdentity["a/model"]; got != "a/model" {
+		t.Fatalf("qualified base lost: %q", got)
+	}
+}
+
 func TestDecodeModelsDevContextTiersPreservesConfiguredZerosAndIgnoresUnsafeRules(t *testing.T) {
 	prices, skipped, err := decodeModelsDevModelPrices(strings.NewReader(`{
 		"provider-a":{"models":{

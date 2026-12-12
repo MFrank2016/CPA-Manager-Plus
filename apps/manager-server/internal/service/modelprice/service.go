@@ -115,6 +115,7 @@ type Service struct {
 type modelPriceMatchMetadata struct {
 	modelsDevCanonicalByIdentity             map[string]string
 	modelsDevKnownCanonicalIdentities        map[string]struct{}
+	modelsDevEffortBaseByIdentity            map[string]string
 	modelsDevOfficialSourceModelIDs          map[string]struct{}
 	modelsDevReasoningEffortsBySourceModelID map[string]map[string]struct{}
 }
@@ -175,6 +176,14 @@ func (metadata *modelPriceMatchMetadata) merge(other modelPriceMatchMetadata) {
 			metadata.modelsDevKnownCanonicalIdentities[identity] = struct{}{}
 		}
 	}
+	if len(other.modelsDevEffortBaseByIdentity) > 0 {
+		if metadata.modelsDevEffortBaseByIdentity == nil {
+			metadata.modelsDevEffortBaseByIdentity = make(map[string]string, len(other.modelsDevEffortBaseByIdentity))
+		}
+		for identity, canonicalID := range other.modelsDevEffortBaseByIdentity {
+			recordModelsDevEffortBase(metadata.modelsDevEffortBaseByIdentity, identity, canonicalID)
+		}
+	}
 	if len(other.modelsDevOfficialSourceModelIDs) > 0 {
 		if metadata.modelsDevOfficialSourceModelIDs == nil {
 			metadata.modelsDevOfficialSourceModelIDs = make(map[string]struct{}, len(other.modelsDevOfficialSourceModelIDs))
@@ -200,6 +209,16 @@ func (metadata *modelPriceMatchMetadata) merge(other modelPriceMatchMetadata) {
 	}
 }
 
+// Keep inferred identities separate from the established exact matcher. An
+// empty value is a permanent ambiguity marker, including across metadata merges.
+func recordModelsDevEffortBase(bases map[string]string, identity, canonicalID string) {
+	if existing, ok := bases[identity]; ok && existing != canonicalID {
+		bases[identity] = ""
+		return
+	}
+	bases[identity] = canonicalID
+}
+
 func newModelsDevMatchMetadata(models map[string]json.RawMessage) modelPriceMatchMetadata {
 	if len(models) == 0 {
 		return modelPriceMatchMetadata{}
@@ -207,6 +226,7 @@ func newModelsDevMatchMetadata(models map[string]json.RawMessage) modelPriceMatc
 	metadata := modelPriceMatchMetadata{
 		modelsDevCanonicalByIdentity:      make(map[string]string, len(models)*2),
 		modelsDevKnownCanonicalIdentities: make(map[string]struct{}, len(models)*2),
+		modelsDevEffortBaseByIdentity:     make(map[string]string, len(models)*2),
 	}
 	tailMatches := make(map[string]string, len(models))
 	for rawModelID := range models {
@@ -217,6 +237,7 @@ func newModelsDevMatchMetadata(models map[string]json.RawMessage) modelPriceMatc
 		normalizedModelID := normalizeModelPriceIdentity(modelID)
 		metadata.modelsDevCanonicalByIdentity[normalizedModelID] = modelID
 		metadata.modelsDevKnownCanonicalIdentities[normalizedModelID] = struct{}{}
+		recordModelsDevEffortBase(metadata.modelsDevEffortBaseByIdentity, normalizedModelID, rawModelID)
 		_, tail, ok := strings.Cut(modelID, "/")
 		tail = strings.TrimSpace(tail)
 		if !ok || tail == "" {
@@ -224,6 +245,7 @@ func newModelsDevMatchMetadata(models map[string]json.RawMessage) modelPriceMatc
 		}
 		normalizedTail := normalizeModelPriceIdentity(tail)
 		metadata.modelsDevKnownCanonicalIdentities[normalizedTail] = struct{}{}
+		recordModelsDevEffortBase(metadata.modelsDevEffortBaseByIdentity, normalizedTail, rawModelID)
 		if existing, exists := tailMatches[normalizedTail]; exists && !strings.EqualFold(existing, modelID) {
 			tailMatches[normalizedTail] = ""
 			continue
@@ -259,8 +281,8 @@ func (metadata modelPriceMatchMetadata) modelsDevEffortCanonicalModelID(modelID 
 	}
 	baseIdentity := normalizedModelID[:separator]
 	effort := normalizedModelID[separator+1:]
-	canonicalID, ok := metadata.modelsDevCanonicalByIdentity[baseIdentity]
-	if !ok {
+	canonicalID, ok := metadata.modelsDevEffortBaseByIdentity[baseIdentity]
+	if !ok || canonicalID == "" {
 		return "", false
 	}
 	allowedEfforts := metadata.modelsDevReasoningEffortsBySourceModelID[normalizeModelPriceIdentity(canonicalID)]
