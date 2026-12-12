@@ -151,7 +151,14 @@ jobs:
             validation_args+=(--dry-run)
           fi
           if [ "${RELEASE_MAJOR}" = "2" ]; then
-            validation_args+=(--allow-v2-beta --v2-ref origin/v2)
+            # Resolve source from the same stage policy used by the context and
+            # topology validator. The Beta-only publication gate above remains closed.
+            v2_source_ref="$(node --input-type=module - "${RELEASE_TAG}" <<'NODE'
+          import { v2ReleaseLinePolicy } from './bin/release/release-line-policy.mjs';
+          process.stdout.write(v2ReleaseLinePolicy(process.argv[2]).sourceRef);
+          NODE
+          )"
+            validation_args+=(--allow-v2-beta --v2-ref "${v2_source_ref}")
             if [ "${DRY_RUN}" != "true" ] && [ "${RUN_ATTEMPT}" -gt 1 ]; then
               validation_args+=(--allow-v2-ancestor)
             fi
