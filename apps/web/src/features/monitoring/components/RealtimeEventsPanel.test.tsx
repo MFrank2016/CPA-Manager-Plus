@@ -509,6 +509,39 @@ describe('RealtimeEventsPanel', () => {
     expect(markup).toContain('Model mismatch');
   });
 
+  it.each(['NotAntigravityExecutor', 'AntigravityExecutorProxy', ''])(
+    'does not suppress mismatches for unrecognized executor %s',
+    (executorType) => {
+      const markup = renderPanel(
+        baseRow({
+          model: 'gemini-4-neon-high',
+          requestedModel: 'gemini-4-neon-high',
+          resolvedModel: 'gemini-4-neon-high',
+          responseModel: 'gemini-4-neon',
+          reasoningEffort: 'high',
+          executorType,
+        })
+      );
+      expect(markup).toContain('Model mismatch');
+    }
+  );
+
+  it('compares the response against the resolved model, not the requested alias', () => {
+    const markup = renderPanel(
+      baseRow({
+        model: 'custom-alias',
+        requestedModel: 'custom-alias',
+        resolvedModel: 'gemini-4-neon-high',
+        responseModel: 'gemini-4-neon',
+        reasoningEffort: 'high',
+        executorType: 'AntigravityExecutor',
+      })
+    );
+    expect(markup).toContain('custom-alias');
+    expect(markup).toContain('Response model: gemini-4-neon');
+    expect(markup).not.toContain('Model mismatch');
+  });
+
   it('does not treat non-effort variant suffixes as response-model equivalence', () => {
     const markup = renderPanel(
       baseRow({
