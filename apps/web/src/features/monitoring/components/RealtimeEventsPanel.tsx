@@ -127,7 +127,7 @@ const isEquivalentEffortResponseModel = (
 ) => {
   if (resolvedModel === responseModel) return true;
   const executor = String(executorType || '').trim().toLowerCase();
-  if (!executor.includes('antigravity')) return false;
+  if (executor !== 'antigravityexecutor') return false;
   const effort = String(reasoningEffort || '').trim().toLowerCase();
   if (!RESPONSE_MODEL_EFFORT_SUFFIXES.has(effort)) return false;
   return resolvedModel === `${responseModel}-${effort}`;
