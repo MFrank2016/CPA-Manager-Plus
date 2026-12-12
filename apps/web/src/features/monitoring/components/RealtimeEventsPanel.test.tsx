@@ -457,11 +457,32 @@ describe('RealtimeEventsPanel', () => {
     const fullMarkup = renderPanel(row, { accountDisplayMode: 'full' });
 
     expect(maskedMarkup).toContain('>ver***@example.com</span>');
-    expect(maskedMarkup).toContain(
-      'title="ver***@example.com · Provider: openai · very-long-user@example.com'
-    );
+    expect(maskedMarkup).toContain('title="ver***@example.com · Provider: openai');
+    expect(maskedMarkup).not.toContain('very-long-user@example.com');
     expect(fullMarkup).toContain('>very-long-user@example.com</span>');
     expect(fullMarkup).toContain('title="very-long-user@example.com · Provider: openai');
+  });
+
+  it('does not expose raw source identity when masked projections are missing', () => {
+    const row = baseRow({
+      source: 'private-source@example.com',
+      sourceMasked: '-',
+      account: 'private-account@example.com',
+      accountMasked: '',
+      authLabel: 'private-auth@example.com',
+      channel: 'openai',
+      channelHost: '-',
+      provider: 'openai',
+    });
+    const maskedMarkup = renderPanel(row);
+    const fullMarkup = renderPanel(row, { accountDisplayMode: 'full' });
+
+    for (const value of ['private-source@example.com', 'private-account@example.com', 'private-auth@example.com']) {
+      expect(maskedMarkup).not.toContain(value);
+    }
+    expect(maskedMarkup).toContain('>openai</span>');
+    expect(fullMarkup).toContain('private-source@example.com');
+    expect(fullMarkup).toContain('private-account@example.com');
   });
 
   it('switches the primary source text instead of adding an account metadata line', () => {
