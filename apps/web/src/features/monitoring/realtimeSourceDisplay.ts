@@ -46,6 +46,7 @@ export const buildRealtimeSourceDisplay = (
   const nonGenericSource = source && !isGenericMonitoringProviderLabel(source) ? source : '';
   const readableNonGenericSource =
     nonGenericSource && !isOpaqueUsageSourceId(nonGenericSource) ? nonGenericSource : '';
+  const readableSource = source && !isOpaqueUsageSourceId(source) ? source : '';
   const readableAccount = account && !isOpaqueUsageSourceId(account) ? account : '';
   const keyDisambiguatedSource =
     readableNonGenericSource &&
@@ -78,7 +79,7 @@ export const buildRealtimeSourceDisplay = (
     : [
         { value: host, label: t('monitoring.column_host') },
         { value: readableAccount, label: '' },
-        { value: readableNonGenericSource, label: t('monitoring.source') },
+        { value: readableSource, label: t('monitoring.source') },
         { value: opaqueSource, label: t('monitoring.source') },
       ].find(
         (candidate) =>

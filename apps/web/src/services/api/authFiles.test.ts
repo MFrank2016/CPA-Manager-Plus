@@ -56,6 +56,10 @@ describe('authFilesApi OAuth excluded model normalization', () => {
     { items: {} },
     {},
     null,
+    { 'oauth-excluded-models': [] },
+    { 'oauth-excluded-models': 'bad' },
+    { 'oauth-excluded-models': 123 },
+    { items: [] },
   ])('returns an empty map for %j', async (payload) => {
     mocks.get.mockResolvedValue(payload);
 
@@ -88,6 +92,17 @@ describe('authFilesApi OAuth excluded model normalization', () => {
 
   it('does not fall through an explicit null items wrapper to provider keys', async () => {
     mocks.get.mockResolvedValue({ items: null, codex: ['model-a'] });
+
+    await expect(authFilesApi.getOauthExcludedModels()).resolves.toEqual({});
+  });
+
+  it.each([
+    { 'oauth-excluded-models': [], items: { codex: ['model-a'] }, codex: ['model-b'] },
+    { 'oauth-excluded-models': 'bad', items: { codex: ['model-a'] }, codex: ['model-b'] },
+    { 'oauth-excluded-models': 123, items: { codex: ['model-a'] }, codex: ['model-b'] },
+    { items: [], codex: ['model-a'] },
+  ])('does not fall through invalid non-object wrappers %j', async (payload) => {
+    mocks.get.mockResolvedValue(payload);
 
     await expect(authFilesApi.getOauthExcludedModels()).resolves.toEqual({});
   });

@@ -206,4 +206,105 @@ describe('buildRealtimeSourceDisplay opaque source priority (#781)', () => {
     );
     expect(maskedFallback.primary).toBe('m:sk-1...cdef');
   });
+
+  it('preserves non-opaque generic sources in meta when primary is host and provider/account/channel are absent', () => {
+    const counterexampleRow = {
+      source: 'codex',
+      sourceMasked: 'codex',
+      channelHost: 'api.example.com',
+      channel: '',
+      provider: '',
+      account: '',
+      accountMasked: '',
+      authLabel: '',
+    };
+
+    const maskedDisplay = buildRealtimeSourceDisplay(counterexampleRow, t, 'masked');
+    expect(maskedDisplay.primary).toBe('api.example.com');
+    expect(maskedDisplay.meta).toBe('Source: codex');
+
+    const fullDisplay = buildRealtimeSourceDisplay(counterexampleRow, t, 'full');
+    expect(fullDisplay.primary).toBe('api.example.com');
+    expect(fullDisplay.meta).toBe('Source: codex');
+
+    const redundantHostDisplay = buildRealtimeSourceDisplay(
+      {
+        ...counterexampleRow,
+        source: 'api.example.com',
+        sourceMasked: 'api.example.com',
+      },
+      t,
+      'masked'
+    );
+    expect(redundantHostDisplay.primary).toBe('api.example.com');
+    expect(redundantHostDisplay.meta).toBe('');
+  });
+
+  it('demotes opaque h:<64hex> out of primary and ordinary meta when a better candidate exists', () => {
+    const validHash = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    const display = buildRealtimeSourceDisplay(
+      {
+        source: `h:${validHash}`,
+        sourceMasked: `h:${validHash}`,
+        channelHost: 'api.example.com',
+        channel: '',
+        provider: '',
+        account: 'alice@example.com',
+        accountMasked: 'ali***@example.com',
+        authLabel: '',
+      },
+      t,
+      'masked'
+    );
+
+    expect(display.primary).toBe('api.example.com');
+    expect(display.meta).toBe('ali***@example.com');
+    expect(display.meta).not.toContain(validHash);
+  });
+
+  it('never leaks raw opaque row.source in masked mode when masked projections are missing, while exposing it in full mode', () => {
+    const validHash = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    const unprojectedRow = {
+      source: `h:${validHash}`,
+      sourceMasked: '-',
+      account: 'private@example.com',
+      accountMasked: '-',
+      authLabel: 'private@example.com',
+      channel: '',
+      channelHost: 'api.example.com',
+      provider: 'codex',
+    };
+
+    const maskedWithContext = buildRealtimeSourceDisplay(unprojectedRow, t, 'masked');
+    expect(maskedWithContext.primary).toBe('api.example.com');
+    expect(maskedWithContext.meta).toBe('Provider: codex');
+    expect(JSON.stringify(maskedWithContext)).not.toContain(`h:${validHash}`);
+    expect(JSON.stringify(maskedWithContext)).not.toContain('private@example.com');
+
+    const fullWithContext = buildRealtimeSourceDisplay(unprojectedRow, t, 'full');
+    expect(fullWithContext.primary).toBe('api.example.com');
+    expect(fullWithContext.meta).toBe('Provider: codex');
+    expect(fullWithContext.title).toContain(`h:${validHash}`);
+    expect(fullWithContext.title).toContain('private@example.com');
+
+    const bareOpaqueUnprojectedRow = {
+      source: `h:${validHash}`,
+      sourceMasked: '-',
+      account: '',
+      accountMasked: '-',
+      authLabel: '',
+      channel: '',
+      channelHost: '',
+      provider: '',
+    };
+
+    const maskedBare = buildRealtimeSourceDisplay(bareOpaqueUnprojectedRow, t, 'masked');
+    expect(maskedBare.primary).toBe('-');
+    expect(maskedBare.meta).toBe('');
+    expect(JSON.stringify(maskedBare)).not.toContain(`h:${validHash}`);
+
+    const fullBare = buildRealtimeSourceDisplay(bareOpaqueUnprojectedRow, t, 'full');
+    expect(fullBare.primary).toBe(`h:${validHash}`);
+    expect(fullBare.title).toContain(`h:${validHash}`);
+  });
 });

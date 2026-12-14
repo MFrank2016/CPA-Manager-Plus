@@ -61,6 +61,7 @@ describe('buildAccountRows opaque source display fallback', () => {
     `h:${validLowerHash}`,
     `h:${validMixedHash}`,
     'k:0123456789abcdef',
+    'k:0123456789ABCDEF',
     'm:sk-1...cdef',
   ])('prefers single effective channel label over opaque usage source %s', (opaqueAccount) => {
     const [row] = buildAccountRows([
@@ -119,7 +120,7 @@ describe('buildAccountRows opaque source display fallback', () => {
     expect(noChannelRow.displayAccount).toBe(hashedAccount);
   });
 
-  it('keeps non-opaque and malformed h: account labels even when a single channel exists', () => {
+  it('keeps non-opaque, malformed h:, and non-standard historical k: account labels even when a single channel exists', () => {
     const [emailRow] = buildAccountRows([
       eventRow({
         account: 'alice@example.com',
@@ -137,5 +138,14 @@ describe('buildAccountRows opaque source display fallback', () => {
       }),
     ]);
     expect(malformedHashRow.displayAccount).toBe('h:not-a-64-char-hex');
+
+    const [nonStandardKeyRow] = buildAccountRows([
+      eventRow({
+        account: 'k:legacy-short',
+        accountIdentity: 'k:legacy-short',
+        channel: 'OpenRouter Team',
+      }),
+    ]);
+    expect(nonStandardKeyRow.displayAccount).toBe('k:legacy-short');
   });
 });

@@ -461,10 +461,26 @@ describe('normalizeConfigResponse OAuth excluded models', () => {
   );
 
   it.each([
+    { 'oauth-excluded-models': [] },
+    { 'oauth-excluded-models': 'bad' },
+    { 'oauth-excluded-models': 123 },
+  ])('leaves invalid non-object top-level config wrappers unset: %j', (raw) => {
+    expect(normalizeConfigResponse(raw).oauthExcludedModels).toBeUndefined();
+  });
+
+  it.each([
     { 'oauth-excluded-models': null },
     { items: null },
     { 'oauth-excluded-models': null, items: { codex: ['model-a'] } },
     { items: null, codex: ['model-a'] },
+    { 'oauth-excluded-models': [] },
+    { 'oauth-excluded-models': 'bad' },
+    { 'oauth-excluded-models': 123 },
+    { items: [] },
+    { 'oauth-excluded-models': [], items: { codex: ['model-a'] }, codex: ['model-b'] },
+    { 'oauth-excluded-models': 'bad', items: { codex: ['model-a'] }, codex: ['model-b'] },
+    { 'oauth-excluded-models': 123, items: { codex: ['model-a'] }, codex: ['model-b'] },
+    { items: [], codex: ['model-a'] },
   ])('does not interpret an empty wrapper as a provider: %j', (payload) => {
     const config = normalizeConfigResponse({ 'oauth-excluded-models': payload });
 
