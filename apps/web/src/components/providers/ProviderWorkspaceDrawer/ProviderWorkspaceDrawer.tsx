@@ -804,6 +804,14 @@ export function ProviderWorkspaceDrawer({
                 handleClearModelDiscoverySelection={editor.handleClearModelDiscoverySelection}
                 fetchModelDiscovery={editor.fetchModelDiscovery}
                 applySelectedDiscoveredModels={editor.applySelectedDiscoveredModels}
+                canRemoveMissingModels={editor.canRemoveMissingModels}
+                missingConfiguredModels={editor.missingConfiguredModels}
+                missingModelsSelected={editor.missingModelsSelected}
+                allMissingModelsSelected={editor.allMissingModelsSelected}
+                toggleMissingModelSelection={editor.toggleMissingModelSelection}
+                handleSelectAllMissingModels={editor.handleSelectAllMissingModels}
+                handleClearMissingModelSelection={editor.handleClearMissingModelSelection}
+                removeSelectedMissingModels={editor.removeSelectedMissingModels}
               />
             )}
 
