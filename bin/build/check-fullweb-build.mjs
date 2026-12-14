@@ -41,6 +41,37 @@ assert(
 );
 assert(read('index.html').includes('./assets/'), 'HTML must reference external assets');
 assert(!read('index.html').includes('data:image'), 'Full Web assets were inlined');
+const fullWebHtml = read('index.html');
+const fullWebLinks = fullWebHtml.match(/<link\b[^>]*>/gi) || [];
+const fullWebSvgFaviconLink = fullWebLinks.find(
+  (tag) => /\brel=["']icon["']/i.test(tag) && /\btype=["']image\/svg\+xml["']/i.test(tag)
+);
+const fullWebSvgFaviconHref = fullWebSvgFaviconLink?.match(
+  /\bhref="(\.\/assets\/favicon-[A-Za-z0-9_-]{8,}\.svg)"/
+)?.[1];
+assert(
+  fullWebSvgFaviconHref,
+  'Full Web must link a double-quoted hashed ./assets/favicon-<hash>.svg'
+);
+const fullWebSvgFaviconPath = path.join(dist, fullWebSvgFaviconHref.replace(/^\.\//, ''));
+assert(
+  existsSync(fullWebSvgFaviconPath),
+  `missing Full Web SVG favicon asset ${fullWebSvgFaviconHref}`
+);
+const canonicalFaviconSvg = readFileSync(
+  path.join(root, 'apps/web/src/assets/brand/favicon.svg')
+);
+assert.equal(
+  Buffer.compare(readFileSync(fullWebSvgFaviconPath), canonicalFaviconSvg),
+  0,
+  'Full Web SVG favicon must match canonical apps/web/src/assets/brand/favicon.svg'
+);
+const fullWebIcoFaviconLink = fullWebLinks.find(
+  (tag) =>
+    /\brel=["']icon["']/i.test(tag) &&
+    /\bhref=["']\/favicon\.ico(?:\?[^"']*)?["']/i.test(tag)
+);
+assert(fullWebIcoFaviconLink, 'Full Web must keep /favicon.ico fallback link');
 for (const item of Object.values(manifest)) {
   for (const file of [item.file, ...(item.css || []), ...(item.assets || [])])
     assert(existsSync(path.join(dist, file)), `missing dist resource ${file}`);
@@ -76,6 +107,26 @@ assert.equal(
   touchHref,
   'data:image/png;base64,' + appleTouchIcon.toString('base64'),
   'Panel Apple touch icon must embed the canonical PNG'
+);
+const faviconIco = readFileSync(
+  path.join(root, 'apps/manager-server/internal/httpapi/web/favicon.ico')
+);
+const iconLinks = (panel.match(/<link\b[^>]*>/gi) || []).filter((tag) =>
+  /\brel=["']icon["']/i.test(tag)
+);
+const svgIconLink = iconLinks.find((tag) => /\btype=["']image\/svg\+xml["']/i.test(tag));
+const icoIconLink = iconLinks.find((tag) => /\btype=["']image\/x-icon["']/i.test(tag));
+assert(svgIconLink, 'Panel must declare an SVG favicon');
+assert.equal(
+  svgIconLink.match(/\bhref=["']([^"']+)["']/i)?.[1],
+  'data:image/svg+xml;base64,' + canonicalFaviconSvg.toString('base64'),
+  'Panel SVG favicon must embed the canonical favicon.svg'
+);
+assert(icoIconLink, 'Panel must declare an ICO fallback favicon');
+assert.equal(
+  icoIconLink.match(/\bhref=["']([^"']+)["']/i)?.[1],
+  'data:image/x-icon;base64,' + faviconIco.toString('base64'),
+  'Panel ICO favicon must embed the canonical favicon.ico'
 );
 assert(
   !panel.includes('/usage-service/updates') && !panel.includes('/usage-service/runtime/updates'),
