@@ -39,6 +39,7 @@ import {
   applyAuthFileFieldsPatchToRecord,
   assertValidAuthFilesResponse,
   authFilesApi,
+  isValidAuthFileRecord,
   isValidAuthFilesResponse,
 } from './authFiles';
 import { sha256RawTextHex } from '@/utils/apiKeyHash';
@@ -461,8 +462,18 @@ describe('authFilesApi list normalization', () => {
     { files: [null] },
     { files: [[]] },
     { files: [{ name: 'shared.json' }, 'bad'] },
+    { files: [{}] },
+    { files: [{ name: '' }] },
+    { files: [{ name: '   ' }] },
+    { files: [{ name: 123 }] },
+    { files: [{ name: null }] },
+    { files: [{ name: 'shared.json', type: 'codex' }, {}] },
+    { files: [{ name: 'shared.json', type: 'codex' }, { name: '' }] },
+    { files: [{ name: 'shared.json', type: 'codex' }, { name: '   ' }] },
+    { files: [{ name: 'shared.json', type: 'codex' }, { name: 123 }] },
+    { files: [{ name: 'shared.json', type: 'codex' }, { name: null }] },
   ])(
-    'rejects malformed list, listStrict, and lookup payload %j without treating it as empty',
+    'rejects invalid list, listStrict, and lookup response %j without treating it as empty',
     async (payload) => {
       expect(isValidAuthFilesResponse(payload)).toBe(false);
       expect(() => assertValidAuthFilesResponse(payload)).toThrow(
@@ -481,6 +492,35 @@ describe('authFilesApi list normalization', () => {
       await expect(authFilesApi.listStrict()).rejects.toThrow('Invalid auth-files list response');
     }
   );
+
+  it('enforces the minimal valid credential record contract while preserving legacy compatibility', () => {
+    expect(isValidAuthFileRecord({ name: 'legacy.json' })).toBe(true);
+    expect(isValidAuthFileRecord({ name: '  spaced.json  ' })).toBe(true);
+    expect(isValidAuthFileRecord({ name: 'codex.json', type: 'codex' })).toBe(true);
+
+    for (const invalid of [
+      null,
+      undefined,
+      '',
+      'legacy.json',
+      123,
+      [],
+      {},
+      { name: '' },
+      { name: '   ' },
+      { name: 123 },
+      { name: null },
+    ]) {
+      expect(isValidAuthFileRecord(invalid)).toBe(false);
+    }
+
+    expect(isValidAuthFilesResponse({ files: [] })).toBe(true);
+    expect(assertValidAuthFilesResponse({ files: [] })).toEqual({ files: [] });
+    expect(isValidAuthFilesResponse({ files: [{ name: 'legacy.json' }] })).toBe(true);
+    expect(assertValidAuthFilesResponse({ files: [{ name: 'legacy.json' }] })).toEqual({
+      files: [{ name: 'legacy.json' }],
+    });
+  });
 
   it('validates listStrict responses across v8 /credentials and v0 /auth-files fallback', async () => {
     expect(isValidAuthFilesResponse({ files: [] })).toBe(true);

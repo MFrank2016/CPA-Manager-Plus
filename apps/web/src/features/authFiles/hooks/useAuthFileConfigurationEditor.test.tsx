@@ -970,8 +970,8 @@ describe('useAuthFileConfigurationEditor', () => {
       });
     });
     mocks.lookup.mockImplementation(async (target: { name: string }) => {
-      if (target.name === sibling.name) return [sibling];
-      if (target.name === file.name) return [file];
+      if (target.name === sibling.name || target.name === sibling.id) return [sibling];
+      if (target.name === file.name || target.name === file.id) return [file];
       return [];
     });
     let resolvePatch!: () => void;
@@ -1491,4 +1491,37 @@ describe('useAuthFileConfigurationEditor', () => {
       'error'
     );
   });
+
+  it.each([
+    [{ files: [{}] }],
+    [{ files: [{ name: '  ' }] }],
+    [{ files: [file, { name: '' }] }],
+  ])(
+    'fails closed without mutating or reconciling when preflight fallback returns invalid records %j',
+    async (invalidFallback) => {
+      mocks.lookup.mockResolvedValue([{}] as unknown as AuthFileItem[]);
+      mocks.list.mockResolvedValueOnce(invalidFallback as unknown as { files: AuthFileItem[] });
+      await act(async () => {
+        renderer = create(<Harness />);
+        await Promise.resolve();
+      });
+      await flush();
+
+      act(() => latest?.updateField('note', 'blocked-invalid-record'));
+      await act(async () => {
+        await latest?.save();
+      });
+
+      expect(mocks.list).toHaveBeenCalledTimes(1);
+      expect(mocks.patchFieldsWithPluginSourceFallback).not.toHaveBeenCalled();
+      expect(mocks.patchFieldsForAuthIndexes).not.toHaveBeenCalled();
+      expect(mocks.reconcileSource).not.toHaveBeenCalled();
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        expect.stringContaining('notification.update_failed: Invalid auth-files list response'),
+        'error'
+      );
+      expect(latest?.dirty).toBe(true);
+      expect(latest?.state?.saving).toBe(false);
+    }
+  );
 });

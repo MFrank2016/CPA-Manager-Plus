@@ -2,9 +2,16 @@ import type { AuthFileLookupTarget } from '@/services/api';
 import type { AuthFileItem, AuthFilesResponse } from '@/types';
 import { resolveCredentialIdentity } from '@/utils/authFileCredentialIdentity';
 import {
+  AUTH_FILES_INVALID_LOOKUP_RESPONSE_ERROR,
+  assertValidAuthFileInventoryResponse,
+  assertValidAuthFileLookupList,
+  isValidAuthFileRecord,
+} from '@/utils/authFileRecordValidation';
+import {
   getAuthFileStatusSelectionKey,
   readAuthFileStatusAccountId,
   readAuthFileStatusAccountSnapshot,
+  readAuthFileStatusAuthIndex,
   readAuthFileStatusCodexMember,
   readAuthFileStatusPhysicalName,
   readAuthFileStatusProvider,
@@ -13,27 +20,10 @@ import {
   type AuthFileStatusMutationTarget,
 } from '@/utils/authFileStatusMutation';
 
-const INVALID_LOOKUP_RESPONSE_ERROR = 'Invalid auth-files lookup response';
-const INVALID_LIST_RESPONSE_ERROR = 'Invalid auth-files list response';
-
-const isPlainAuthFileRecord = (value: unknown): value is Record<string, unknown> =>
-  Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-
-export const assertValidAuthFileLookupList = (value: unknown): AuthFileItem[] => {
-  if (!Array.isArray(value) || !value.every((entry) => isPlainAuthFileRecord(entry))) {
-    throw new Error(INVALID_LOOKUP_RESPONSE_ERROR);
-  }
-  return value as AuthFileItem[];
-};
-
-export const assertValidAuthFileInventoryResponse = (value: unknown): AuthFileItem[] => {
-  if (!isPlainAuthFileRecord(value) || !Array.isArray(value.files)) {
-    throw new Error(INVALID_LIST_RESPONSE_ERROR);
-  }
-  if (!value.files.every((entry) => isPlainAuthFileRecord(entry))) {
-    throw new Error(INVALID_LIST_RESPONSE_ERROR);
-  }
-  return value.files as AuthFileItem[];
+export {
+  assertValidAuthFileInventoryResponse,
+  assertValidAuthFileLookupList,
+  isValidAuthFileRecord,
 };
 
 export const getAuthFileSourceMemberKey = (file: AuthFileItem): string =>
@@ -49,6 +39,75 @@ export const getAuthFileSourceMemberKey = (file: AuthFileItem): string =>
 
 const getPhysicalSourceMembers = (files: AuthFileItem[], physicalName: string): AuthFileItem[] =>
   files.filter((file) => readAuthFileStatusPhysicalName(file) === physicalName);
+
+const getScopedQueryMemberFingerprint = (file: AuthFileItem): string =>
+  JSON.stringify([
+    getAuthFileSourceMemberKey(file),
+    readAuthFileStatusPhysicalName(file),
+    readAuthFileStatusRuntimeId(file),
+    readAuthFileStatusProvider(file),
+    readAuthFileStatusAccountId(file),
+    readAuthFileStatusAccountSnapshot(file),
+    readAuthFileStatusAuthIndex(file) ?? '',
+  ]);
+
+const buildFingerprintCounts = (files: AuthFileItem[]): Map<string, number> => {
+  const counts = new Map<string, number>();
+  files.forEach((file) => {
+    const fingerprint = getScopedQueryMemberFingerprint(file);
+    counts.set(fingerprint, (counts.get(fingerprint) ?? 0) + 1);
+  });
+  return counts;
+};
+
+const fingerprintsMatchOneToOne = (left: AuthFileItem[], right: AuthFileItem[]): boolean => {
+  if (left.length !== right.length) return false;
+  const leftCounts = buildFingerprintCounts(left);
+  const rightCounts = buildFingerprintCounts(right);
+  if (leftCounts.size !== rightCounts.size) return false;
+  for (const [fingerprint, count] of leftCounts.entries()) {
+    if (rightCounts.get(fingerprint) !== count) return false;
+  }
+  return true;
+};
+
+type ScopedRuntimeQuery = {
+  queryRuntimeId: string;
+  files: AuthFileItem[];
+};
+
+const areScopedQueriesConsistent = (
+  physicalFiles: AuthFileItem[],
+  physicalName: string,
+  runtimeQueries: ScopedRuntimeQuery[]
+): boolean => {
+  if (runtimeQueries.length === 0) return true;
+  const physicalMembers = getPhysicalSourceMembers(physicalFiles, physicalName);
+  const physicalMemberCounts = buildFingerprintCounts(physicalMembers);
+
+  return runtimeQueries.every(({ queryRuntimeId, files: scopedRuntimeFiles }) => {
+    const physicalMatchingQuery = physicalMembers.filter(
+      (file) => readAuthFileStatusRuntimeId(file) === queryRuntimeId
+    );
+    const runtimeMatchingQuery = scopedRuntimeFiles.filter(
+      (file) =>
+        readAuthFileStatusPhysicalName(file) === physicalName &&
+        readAuthFileStatusRuntimeId(file) === queryRuntimeId
+    );
+    if (!fingerprintsMatchOneToOne(physicalMatchingQuery, runtimeMatchingQuery)) {
+      return false;
+    }
+
+    const runtimePhysicalMembers = getPhysicalSourceMembers(scopedRuntimeFiles, physicalName);
+    const runtimePhysicalCounts = buildFingerprintCounts(runtimePhysicalMembers);
+    for (const [fingerprint, count] of runtimePhysicalCounts.entries()) {
+      if (count > (physicalMemberCounts.get(fingerprint) ?? 0)) {
+        return false;
+      }
+    }
+    return true;
+  });
+};
 
 const mergeAuthFileLookupSnapshots = (...snapshots: AuthFileItem[][]): AuthFileItem[] => {
   const seen = new Set<string>();
@@ -225,23 +284,33 @@ export const resolveAuthFileMutationSnapshot = async (
 
   const runFullFallback = async (): Promise<AuthFileMutationSnapshotResult> => {
     if (!options.listFullInventory) {
-      throw new Error(INVALID_LOOKUP_RESPONSE_ERROR);
+      throw new Error(AUTH_FILES_INVALID_LOOKUP_RESPONSE_ERROR);
     }
     const fullFiles = assertValidAuthFileInventoryResponse(await options.listFullInventory());
     return evaluateFullFallbackSnapshot(fullFiles, physicalName, target, allowIdentityOnlyMatch);
   };
 
+  let physicalFiles: AuthFileItem[];
   let scopedFiles: AuthFileItem[];
+  const runtimeQueries: ScopedRuntimeQuery[] = [];
   try {
     // Source scope preserves every sibling; runtime scope retains cross-source
     // collision evidence that used to come from the complete inventory.
-    const snapshots = await Promise.all([
+    const shouldQueryRuntimeId = Boolean(runtimeId && runtimeId !== physicalName);
+    const [nextPhysicalFiles, runtimeFiles] = await Promise.all([
       lookup({ name: physicalName }).then(assertValidAuthFileLookupList),
-      runtimeId && runtimeId !== physicalName
+      shouldQueryRuntimeId
         ? lookup({ name: runtimeId }).then(assertValidAuthFileLookupList)
-        : Promise.resolve([] as AuthFileItem[]),
+        : Promise.resolve(null as AuthFileItem[] | null),
     ]);
-    scopedFiles = mergeAuthFileLookupSnapshots(...snapshots);
+    physicalFiles = nextPhysicalFiles;
+    if (shouldQueryRuntimeId && runtimeFiles !== null) {
+      runtimeQueries.push({ queryRuntimeId: runtimeId, files: runtimeFiles });
+    }
+    scopedFiles =
+      runtimeFiles !== null
+        ? mergeAuthFileLookupSnapshots(physicalFiles, runtimeFiles)
+        : mergeAuthFileLookupSnapshots(physicalFiles);
     const initialResolution = resolveAuthFileStatusMutationTarget(scopedFiles, target);
     // Identity-only resolution discovers a current runtime ID for collision checks.
     // Callers must still resolve the original target before authorizing a mutation.
@@ -254,16 +323,37 @@ export const resolveAuthFileMutationSnapshot = async (
         ? readAuthFileStatusRuntimeId(observedResolution.target)
         : '';
     if (observedRuntimeId && observedRuntimeId !== physicalName && observedRuntimeId !== runtimeId) {
-      const observedFiles = assertValidAuthFileLookupList(
+      const observedRuntimeFiles = assertValidAuthFileLookupList(
         await lookup({ name: observedRuntimeId })
       );
-      scopedFiles = mergeAuthFileLookupSnapshots(scopedFiles, observedFiles);
+      runtimeQueries.push({ queryRuntimeId: observedRuntimeId, files: observedRuntimeFiles });
+      scopedFiles = mergeAuthFileLookupSnapshots(scopedFiles, observedRuntimeFiles);
     }
   } catch (scopedError: unknown) {
     if (!options.listFullInventory) {
       throw scopedError;
     }
     return runFullFallback();
+  }
+
+  if (!areScopedQueriesConsistent(physicalFiles, physicalName, runtimeQueries)) {
+    if (options.listFullInventory) {
+      return runFullFallback();
+    }
+    const hasCollision = hasAuthFileSourceSnapshotCollision(
+      scopedFiles,
+      physicalName,
+      target,
+      allowIdentityOnlyMatch
+    );
+    return {
+      files: hasCollision ? scopedFiles : [],
+      source: 'scoped',
+      usedFullFallback: false,
+      hasCollision,
+      confirmedAbsent: false,
+      canReplaceLocalSource: false,
+    };
   }
 
   const hasCollision = hasAuthFileSourceSnapshotCollision(
@@ -282,7 +372,6 @@ export const resolveAuthFileMutationSnapshot = async (
       canReplaceLocalSource: false,
     };
   }
-
   const scopedPhysicalMembers = getPhysicalSourceMembers(scopedFiles, physicalName);
   const resolution = resolveAuthFileStatusMutationTarget(scopedFiles, target);
   const observedResolution =

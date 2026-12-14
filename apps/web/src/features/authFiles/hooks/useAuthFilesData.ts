@@ -1812,17 +1812,19 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
           expectedFile: AuthFileItem,
           options: {
             allowIdentityOnlyMatch?: boolean;
-            allowFullFallback?: boolean;
+            listFullInventory?: () => Promise<AuthFilesResponse>;
           } = {}
         ) =>
           resolveAuthFileMutationSnapshot(getAuthFilePatchTarget(expectedFile), lookupFiles, {
-            listFullInventory:
-              options.allowFullFallback === false ? undefined : listFullInventoryStrict,
+            listFullInventory: options.listFullInventory,
             localSourceMembers: getAuthFileSourceMembers(filesRef.current, physicalName),
             hasLocalTarget: true,
             allowIdentityOnlyMatch: options.allowIdentityOnlyMatch === true,
           });
-        const preflightSnapshot = await lookupSourceAndIdentity(item);
+        const preflightRevision = filesRevisionRef.current;
+        const preflightSnapshot = await lookupSourceAndIdentity(item, {
+          listFullInventory: listFullInventoryStrict,
+        });
         if (credentialRefreshGenerationRef.current !== generation) return;
         const currentFiles = preflightSnapshot.files;
         const resolution = resolveAuthFileStatusMutationTarget(
@@ -1835,7 +1837,11 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
           resolution.failure !== null ||
           resolution.scope !== 'credential'
         ) {
-          if (preflightSnapshot.confirmedAbsent && preflightSnapshot.canReplaceLocalSource) {
+          if (
+            preflightSnapshot.confirmedAbsent &&
+            preflightSnapshot.canReplaceLocalSource &&
+            filesRevisionRef.current === preflightRevision
+          ) {
             commitFiles((previousFiles) =>
               replaceAuthFileSourceSnapshot(previousFiles, physicalName, currentFiles)
             );
@@ -1848,7 +1854,10 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
         const currentTarget = getAuthFilePatchTarget(currentFile);
         const baselineTimestamp = readCredentialRefreshTimestamp(currentFile);
         const baselinePlanType = readCredentialPlanType(currentFile);
-        if (preflightSnapshot.canReplaceLocalSource) {
+        if (
+          preflightSnapshot.canReplaceLocalSource &&
+          filesRevisionRef.current === preflightRevision
+        ) {
           commitFiles((previousFiles) =>
             replaceAuthFileSourceSnapshot(previousFiles, physicalName, currentFiles)
           );
@@ -1869,21 +1878,48 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
         } else {
           await authFilesApi.requestCredentialRefresh(currentTarget, sourceIdentities);
         }
+        if (credentialRefreshGenerationRef.current !== generation) return;
+
         const currentRuntimeId = readAuthFileStatusRuntimeId(currentFile);
         const pollAuthIndex = normalizePatchTargetAuthIndex(currentTarget.authIndex);
         const pollTarget =
           pollAuthIndex !== null
             ? { name: physicalName, authIndex: pollAuthIndex }
             : { name: currentRuntimeId || physicalName };
-        let latestSourceFiles: AuthFileItem[] | null = null;
-        let usedPollFullListFallback = false;
+        const pollState: {
+          latestSourceSnapshot: { files: AuthFileItem[]; revision: number } | null;
+          fullFallbackConsumed: boolean;
+        } = {
+          latestSourceSnapshot: null,
+          fullFallbackConsumed: false,
+        };
+
+        const recordLatestSourceSnapshot = (
+          observedFiles: AuthFileItem[],
+          readRevision: number
+        ) => {
+          if (filesRevisionRef.current === readRevision) {
+            pollState.latestSourceSnapshot = { files: observedFiles, revision: readRevision };
+          }
+        };
+
+        const consumePollFullInventoryStrict = async (): Promise<AuthFilesResponse> => {
+          if (pollState.fullFallbackConsumed) {
+            throw new Error('Poll full inventory fallback budget exhausted');
+          }
+          pollState.fullFallbackConsumed = true;
+          return listFullInventoryStrict();
+        };
+        const getPollFullInventoryFallback = () =>
+          pollState.fullFallbackConsumed ? undefined : consumePollFullInventoryStrict;
 
         const readPollFullListFallback =
           async (): Promise<AuthFileMutationSnapshotResult | null> => {
-            usedPollFullListFallback = true;
-            const fullFiles = assertValidAuthFileInventoryResponse(
-              await listFullInventoryStrict()
-            );
+            const pollFallback = getPollFullInventoryFallback();
+            if (!pollFallback) {
+              throw new Error('Poll full inventory fallback budget exhausted');
+            }
+            const fullFiles = assertValidAuthFileInventoryResponse(await pollFallback());
             if (credentialRefreshGenerationRef.current !== generation) return null;
             const hasCollision = hasAuthFileSourceSnapshotCollision(
               fullFiles,
@@ -1921,42 +1957,53 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
             const sourceRead = attempt === CREDENTIAL_REFRESH_POLL_ATTEMPTS - 1;
             let observedFiles: AuthFileItem[];
             let verifiedSnapshot: AuthFileMutationSnapshotResult | null = null;
+            let verifiedSnapshotReadRevision: number | null = null;
             if (sourceRead) {
+              const readRevision = filesRevisionRef.current;
               verifiedSnapshot = await lookupSourceAndIdentity(currentFile, {
                 allowIdentityOnlyMatch: true,
-                allowFullFallback: !usedPollFullListFallback,
+                listFullInventory: getPollFullInventoryFallback(),
               });
               if (credentialRefreshGenerationRef.current !== generation) return;
-              if (verifiedSnapshot.usedFullFallback) usedPollFullListFallback = true;
               if (verifiedSnapshot.hasCollision || !verifiedSnapshot.canReplaceLocalSource) {
                 continue;
               }
               observedFiles = verifiedSnapshot.files;
-              latestSourceFiles = observedFiles;
+              verifiedSnapshotReadRevision = readRevision;
+              recordLatestSourceSnapshot(observedFiles, readRevision);
             } else {
               try {
                 observedFiles = assertValidAuthFileLookupList(await lookupFiles(pollTarget));
               } catch (pollError: unknown) {
-                if (usedPollFullListFallback) throw pollError;
+                if (credentialRefreshGenerationRef.current !== generation) return;
+                if (pollState.fullFallbackConsumed) throw pollError;
+                const readRevision = filesRevisionRef.current;
                 verifiedSnapshot = await readPollFullListFallback();
                 if (!verifiedSnapshot) return;
                 if (verifiedSnapshot.hasCollision || !verifiedSnapshot.canReplaceLocalSource) {
                   continue;
                 }
                 observedFiles = verifiedSnapshot.files;
-                latestSourceFiles = observedFiles;
+                verifiedSnapshotReadRevision = readRevision;
+                recordLatestSourceSnapshot(observedFiles, readRevision);
               }
               if (credentialRefreshGenerationRef.current !== generation) return;
-              if (!verifiedSnapshot && observedFiles.length === 0 && !usedPollFullListFallback) {
+              if (!verifiedSnapshot && observedFiles.length === 0 && !pollState.fullFallbackConsumed) {
+                const readRevision = filesRevisionRef.current;
                 verifiedSnapshot = await readPollFullListFallback();
                 if (!verifiedSnapshot) return;
                 if (verifiedSnapshot.hasCollision || !verifiedSnapshot.canReplaceLocalSource) {
                   continue;
                 }
                 observedFiles = verifiedSnapshot.files;
-                latestSourceFiles = observedFiles;
+                verifiedSnapshotReadRevision = readRevision;
+                recordLatestSourceSnapshot(observedFiles, readRevision);
               }
-              if (verifiedSnapshot?.confirmedAbsent) {
+              if (
+                verifiedSnapshot?.confirmedAbsent &&
+                verifiedSnapshotReadRevision !== null &&
+                filesRevisionRef.current === verifiedSnapshotReadRevision
+              ) {
                 break;
               }
             }
@@ -1971,18 +2018,45 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
                 requestedAtMs
               )
             ) {
-              const finalSnapshot =
-                verifiedSnapshot ??
-                (await lookupSourceAndIdentity(currentFile, {
+              let finalSnapshot: AuthFileMutationSnapshotResult;
+              let finalReadRevision: number;
+              if (verifiedSnapshot && verifiedSnapshotReadRevision !== null) {
+                finalSnapshot = verifiedSnapshot;
+                finalReadRevision = verifiedSnapshotReadRevision;
+              } else {
+                finalReadRevision = filesRevisionRef.current;
+                finalSnapshot = await lookupSourceAndIdentity(currentFile, {
                   allowIdentityOnlyMatch: true,
-                  allowFullFallback: !usedPollFullListFallback,
-                }));
-              if (credentialRefreshGenerationRef.current !== generation) return;
-              if (finalSnapshot.usedFullFallback) usedPollFullListFallback = true;
+                  listFullInventory: getPollFullInventoryFallback(),
+                });
+                if (credentialRefreshGenerationRef.current !== generation) return;
+              }
+
+              let didRevisionRetry = false;
+              if (filesRevisionRef.current !== finalReadRevision) {
+                didRevisionRetry = true;
+                finalReadRevision = filesRevisionRef.current;
+                try {
+                  finalSnapshot = await lookupSourceAndIdentity(currentFile, {
+                    allowIdentityOnlyMatch: true,
+                    listFullInventory: getPollFullInventoryFallback(),
+                  });
+                } catch {
+                  if (credentialRefreshGenerationRef.current !== generation) return;
+                  break;
+                }
+                if (credentialRefreshGenerationRef.current !== generation) return;
+              }
+
+              if (filesRevisionRef.current !== finalReadRevision) {
+                break;
+              }
+
               if (finalSnapshot.hasCollision || !finalSnapshot.canReplaceLocalSource) {
+                if (didRevisionRetry) break;
                 continue;
               }
-              latestSourceFiles = finalSnapshot.files;
+
               const verifiedTarget = findCredentialRefreshTarget(finalSnapshot.files, currentFile);
               if (
                 !verifiedTarget ||
@@ -1993,8 +2067,19 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
                   requestedAtMs
                 )
               ) {
+                if (didRevisionRetry) break;
+                recordLatestSourceSnapshot(finalSnapshot.files, finalReadRevision);
                 continue;
               }
+
+              if (
+                credentialRefreshGenerationRef.current !== generation ||
+                filesRevisionRef.current !== finalReadRevision
+              ) {
+                break;
+              }
+
+              recordLatestSourceSnapshot(finalSnapshot.files, finalReadRevision);
               notifyCredentialSelectionChanged('credential-refreshed', [
                 getAuthFileSelectionKey(currentFile),
                 getAuthFileSelectionKey(verifiedTarget),
@@ -2009,14 +2094,19 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
               return;
             }
           } catch {
+            if (credentialRefreshGenerationRef.current !== generation) return;
             // CPA accepted the refresh request; transient status polling failures can retry.
           }
         }
 
         if (credentialRefreshGenerationRef.current !== generation) return;
-        if (latestSourceFiles) {
+        if (
+          pollState.latestSourceSnapshot !== null &&
+          filesRevisionRef.current === pollState.latestSourceSnapshot.revision
+        ) {
+          const snapshotFiles = pollState.latestSourceSnapshot.files;
           commitFiles((previousFiles) =>
-            replaceAuthFileSourceSnapshot(previousFiles, physicalName, latestSourceFiles)
+            replaceAuthFileSourceSnapshot(previousFiles, physicalName, snapshotFiles)
           );
         }
         showNotification(

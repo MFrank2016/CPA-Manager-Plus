@@ -25,6 +25,13 @@ import {
 } from '@/utils/authFileStatusMutation';
 import { sha256RawTextHex } from '@/utils/apiKeyHash';
 import { parseTimestampMs } from '@/utils/timestamp';
+import {
+  AUTH_FILES_INVALID_LIST_RESPONSE_ERROR,
+  AUTH_FILES_INVALID_LOOKUP_RESPONSE_ERROR,
+  assertValidAuthFilesResponse,
+  isValidAuthFileRecord,
+  isValidAuthFilesResponse,
+} from '@/utils/authFileRecordValidation';
 
 type StatusError = { status?: number };
 export type AuthFilesApiRequestScope = ApiClientRequestScope;
@@ -538,26 +545,12 @@ const mergeAuthFileEntries = (entries: AuthFileEntry[]): AuthFileEntry => {
   return merged;
 };
 
-export const AUTH_FILES_INVALID_LOOKUP_RESPONSE_ERROR = 'Invalid auth-files lookup response';
-export const AUTH_FILES_INVALID_LIST_RESPONSE_ERROR = 'Invalid auth-files list response';
-
-const isPlainAuthFileRecord = (value: unknown): value is Record<string, unknown> =>
-  Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-
-export const isValidAuthFilesResponse = (payload: unknown): payload is AuthFilesResponse => {
-  if (!isPlainAuthFileRecord(payload)) return false;
-  if (!Array.isArray(payload.files)) return false;
-  return payload.files.every((entry) => isPlainAuthFileRecord(entry));
-};
-
-export const assertValidAuthFilesResponse = (
-  payload: unknown,
-  message = AUTH_FILES_INVALID_LIST_RESPONSE_ERROR
-): AuthFilesResponse => {
-  if (!isValidAuthFilesResponse(payload)) {
-    throw new Error(message);
-  }
-  return payload;
+export {
+  AUTH_FILES_INVALID_LIST_RESPONSE_ERROR,
+  AUTH_FILES_INVALID_LOOKUP_RESPONSE_ERROR,
+  assertValidAuthFilesResponse,
+  isValidAuthFileRecord,
+  isValidAuthFilesResponse,
 };
 
 const dedupeAuthFilesResponse = (

@@ -294,6 +294,442 @@ describe('lookupAuthFileMutationSnapshot', () => {
       canReplaceLocalSource: false,
     });
   });
+
+  it.each<{ entries: unknown[] }>([
+    { entries: [{}] },
+    { entries: [{ name: '' }] },
+    { entries: [{ name: '   ' }] },
+    { entries: [{ name: 123 }] },
+    { entries: [{ name: null }] },
+    { entries: [credential, {}] },
+    { entries: [credential, { name: '   ' }] },
+  ])(
+    'rejects invalid credential records $entries in scoped lookup and full fallback without treating them as empty',
+    async ({ entries }) => {
+      const target = getAuthFilePatchTarget(credential);
+      const lookup = vi.fn(async () => entries as unknown as AuthFileItem[]);
+      const listFullInventory = vi.fn(
+        async () => ({ files: entries }) as unknown as { files: AuthFileItem[] }
+      );
+
+      await expect(
+        resolveAuthFileMutationSnapshot(target, lookup, {
+          listFullInventory,
+          localSourceMembers: [credential],
+        })
+      ).rejects.toThrow('Invalid auth-files list response');
+      expect(listFullInventory).toHaveBeenCalledTimes(1);
+
+      const validFallback = vi.fn(async () => ({ files: [credential, sibling] }));
+      const recovered = await resolveAuthFileMutationSnapshot(target, lookup, {
+        listFullInventory: validFallback,
+        localSourceMembers: [credential, sibling],
+      });
+      expect(validFallback).toHaveBeenCalledTimes(1);
+      expect(recovered).toMatchObject({
+        source: 'full-fallback',
+        usedFullFallback: true,
+        hasCollision: false,
+        canReplaceLocalSource: true,
+        files: [credential, sibling],
+      });
+    }
+  );
+
+  it('triggers one full-list fallback when physical lookup has target but runtime lookup is empty', async () => {
+    const target = getAuthFilePatchTarget(credential);
+    const lookup = vi.fn(async ({ name }: AuthFileLookupTarget) =>
+      name === 'shared.json' ? [credential] : []
+    );
+    const listFullInventory = vi.fn(async () => ({ files: [credential] }));
+
+    const recovered = await resolveAuthFileMutationSnapshot(target, lookup, {
+      listFullInventory,
+      localSourceMembers: [credential],
+    });
+
+    expect(listFullInventory).toHaveBeenCalledTimes(1);
+    expect(recovered).toMatchObject({
+      source: 'full-fallback',
+      usedFullFallback: true,
+      hasCollision: false,
+      confirmedAbsent: false,
+      canReplaceLocalSource: true,
+      files: [credential],
+    });
+
+    const collision = { ...sibling, name: 'other.json', id: credential.id };
+    const listCollision = vi.fn(async () => ({ files: [credential, collision] }));
+    const rejected = await resolveAuthFileMutationSnapshot(target, lookup, {
+      listFullInventory: listCollision,
+      localSourceMembers: [credential],
+    });
+
+    expect(listCollision).toHaveBeenCalledTimes(1);
+    expect(rejected).toMatchObject({
+      source: 'full-fallback',
+      usedFullFallback: true,
+      hasCollision: true,
+      confirmedAbsent: false,
+      canReplaceLocalSource: false,
+    });
+
+    const failClosed = await resolveAuthFileMutationSnapshot(target, lookup, {
+      localSourceMembers: [credential],
+    });
+    expect(failClosed).toEqual({
+      files: [],
+      source: 'scoped',
+      usedFullFallback: false,
+      hasCollision: false,
+      confirmedAbsent: false,
+      canReplaceLocalSource: false,
+    });
+  });
+
+  it('triggers one full-list fallback or fails closed when runtime lookup has target but physical lookup is empty', async () => {
+    const target = getAuthFilePatchTarget(credential);
+    const lookup = vi.fn(async ({ name }: AuthFileLookupTarget) =>
+      name === 'runtime-1' ? [credential] : []
+    );
+    const listFullInventory = vi.fn(async () => ({ files: [credential] }));
+
+    const recovered = await resolveAuthFileMutationSnapshot(target, lookup, {
+      listFullInventory,
+      localSourceMembers: [credential],
+    });
+    expect(listFullInventory).toHaveBeenCalledTimes(1);
+    expect(recovered).toMatchObject({
+      source: 'full-fallback',
+      usedFullFallback: true,
+      hasCollision: false,
+      canReplaceLocalSource: true,
+      files: [credential],
+    });
+
+    const failClosed = await resolveAuthFileMutationSnapshot(target, lookup, {
+      localSourceMembers: [credential],
+    });
+    expect(failClosed).toEqual({
+      files: [],
+      source: 'scoped',
+      usedFullFallback: false,
+      hasCollision: false,
+      confirmedAbsent: false,
+      canReplaceLocalSource: false,
+    });
+  });
+
+  it('triggers one full-list fallback or fails closed when observedRuntimeId lookup returns empty', async () => {
+    const replacement = { ...credential, id: 'runtime-new' };
+    const target = getAuthFilePatchTarget(credential);
+    const lookup = vi.fn(async ({ name }: AuthFileLookupTarget) =>
+      name === 'shared.json' ? [replacement] : []
+    );
+    const listFullInventory = vi.fn(async () => ({ files: [replacement] }));
+
+    const recovered = await resolveAuthFileMutationSnapshot(target, lookup, {
+      listFullInventory,
+      localSourceMembers: [credential],
+    });
+    expect(lookup.mock.calls).toEqual([
+      [{ name: 'shared.json' }],
+      [{ name: 'runtime-1' }],
+      [{ name: 'runtime-new' }],
+    ]);
+    expect(listFullInventory).toHaveBeenCalledTimes(1);
+    expect(recovered).toMatchObject({
+      source: 'full-fallback',
+      usedFullFallback: true,
+      hasCollision: false,
+      canReplaceLocalSource: true,
+      files: [replacement],
+    });
+
+    const failClosed = await resolveAuthFileMutationSnapshot(target, lookup, {
+      localSourceMembers: [credential],
+    });
+    expect(failClosed).toEqual({
+      files: [],
+      source: 'scoped',
+      usedFullFallback: false,
+      hasCollision: false,
+      confirmedAbsent: false,
+      canReplaceLocalSource: false,
+    });
+  });
+
+  it('catches conflicting identity fingerprints between physical and runtime queries', async () => {
+    const codexA: AuthFileItem = {
+      name: 'codex-team.json',
+      id: 'runtime-codex-1',
+      auth_index: 'auth-1',
+      type: 'codex',
+      account_id: 'ws-1',
+      display_account: 'Member A',
+    };
+    const codexB: AuthFileItem = {
+      ...codexA,
+      display_account: 'Member B',
+    };
+    const target = getAuthFilePatchTarget(codexA);
+    const lookup = vi.fn(async ({ name }: AuthFileLookupTarget) =>
+      name === 'codex-team.json' ? [codexA] : [codexB]
+    );
+    const listFullInventory = vi.fn(async () => ({ files: [codexA] }));
+
+    const recovered = await resolveAuthFileMutationSnapshot(target, lookup, {
+      listFullInventory,
+      localSourceMembers: [codexA],
+    });
+    expect(listFullInventory).toHaveBeenCalledTimes(1);
+    expect(recovered).toMatchObject({
+      source: 'full-fallback',
+      usedFullFallback: true,
+      hasCollision: false,
+      canReplaceLocalSource: true,
+      files: [codexA],
+    });
+
+    const failClosed = await resolveAuthFileMutationSnapshot(target, lookup, {
+      localSourceMembers: [codexA],
+    });
+    expect(failClosed).toEqual({
+      files: [],
+      source: 'scoped',
+      usedFullFallback: false,
+      hasCollision: false,
+      confirmedAbsent: false,
+      canReplaceLocalSource: false,
+    });
+  });
+
+  it.each<{
+    label: string;
+    conflictingPatch: Partial<AuthFileItem>;
+  }>([
+    { label: 'account', conflictingPatch: { account: 'other-member@example.com' } },
+    { label: 'account_id', conflictingPatch: { account_id: 'ws-2' } },
+    { label: 'auth_index', conflictingPatch: { auth_index: 'auth-999' } },
+    { label: 'provider', conflictingPatch: { type: 'gemini-cli' } },
+  ])(
+    'triggers bounded full-list fallback on physical vs runtime $label conflict instead of short-circuiting on merge collision',
+    async ({ conflictingPatch }) => {
+      const codexA: AuthFileItem = {
+        name: 'codex-team.json',
+        id: 'runtime-codex-1',
+        auth_index: 'auth-1',
+        type: 'codex',
+        account_id: 'ws-1',
+        account: 'member@example.com',
+      };
+      const conflictingRuntimeRow: AuthFileItem = {
+        ...codexA,
+        ...conflictingPatch,
+      };
+      const target = getAuthFilePatchTarget(codexA);
+      const lookup = vi.fn(async ({ name }: AuthFileLookupTarget) =>
+        name === 'codex-team.json' ? [codexA] : [conflictingRuntimeRow]
+      );
+
+      const cleanFallback = vi.fn(async () => ({ files: [codexA] }));
+      const recovered = await resolveAuthFileMutationSnapshot(target, lookup, {
+        listFullInventory: cleanFallback,
+        localSourceMembers: [codexA],
+      });
+      expect(cleanFallback).toHaveBeenCalledTimes(1);
+      expect(recovered).toMatchObject({
+        source: 'full-fallback',
+        usedFullFallback: true,
+        hasCollision: false,
+        canReplaceLocalSource: true,
+        files: [codexA],
+      });
+
+      const collidingFallback = vi.fn(async () => ({
+        files: [codexA, { ...conflictingRuntimeRow, name: 'other.json' }],
+      }));
+      const rejected = await resolveAuthFileMutationSnapshot(target, lookup, {
+        listFullInventory: collidingFallback,
+        localSourceMembers: [codexA],
+      });
+      expect(collidingFallback).toHaveBeenCalledTimes(1);
+      expect(rejected).toMatchObject({
+        source: 'full-fallback',
+        usedFullFallback: true,
+        hasCollision: true,
+        canReplaceLocalSource: false,
+      });
+
+      const failClosed = await resolveAuthFileMutationSnapshot(target, lookup, {
+        localSourceMembers: [codexA],
+      });
+      expect(failClosed).toMatchObject({
+        source: 'scoped',
+        usedFullFallback: false,
+        hasCollision: true,
+        confirmedAbsent: false,
+        canReplaceLocalSource: false,
+      });
+    }
+  );
+
+  it('triggers bounded full-list fallback on physical vs observedRuntimeId account conflict', async () => {
+    const replacement: AuthFileItem = { ...credential, id: 'runtime-new' };
+    const conflictingObserved: AuthFileItem = {
+      ...replacement,
+      account: 'other@example.com',
+    };
+    const target = getAuthFilePatchTarget(credential);
+    const lookup = vi.fn(async ({ name }: AuthFileLookupTarget) => {
+      if (name === 'shared.json') return [replacement];
+      if (name === 'runtime-1') return [];
+      return [conflictingObserved];
+    });
+
+    const cleanFallback = vi.fn(async () => ({ files: [replacement] }));
+    const recovered = await resolveAuthFileMutationSnapshot(target, lookup, {
+      listFullInventory: cleanFallback,
+      localSourceMembers: [credential],
+    });
+    expect(cleanFallback).toHaveBeenCalledTimes(1);
+    expect(recovered).toMatchObject({
+      source: 'full-fallback',
+      usedFullFallback: true,
+      hasCollision: false,
+      canReplaceLocalSource: true,
+      files: [replacement],
+    });
+
+    const failClosed = await resolveAuthFileMutationSnapshot(target, lookup, {
+      localSourceMembers: [credential],
+    });
+    expect(failClosed).toMatchObject({
+      source: 'scoped',
+      usedFullFallback: false,
+      hasCollision: true,
+      confirmedAbsent: false,
+      canReplaceLocalSource: false,
+    });
+  });
+
+  it('preserves consistent runtime-ID changes with zero full-list fallbacks while rejecting the stale target', async () => {
+    const replacement = { ...credential, id: 'runtime-new' };
+    const target = getAuthFilePatchTarget(credential);
+    const lookup = lookupInventory([replacement]);
+    const listFullInventory = vi.fn(async () => ({ files: [replacement] }));
+
+    const result = await resolveAuthFileMutationSnapshot(target, lookup, {
+      listFullInventory,
+      localSourceMembers: [credential],
+    });
+
+    expect(lookup.mock.calls).toEqual([
+      [{ name: 'shared.json' }],
+      [{ name: 'runtime-1' }],
+      [{ name: 'runtime-new' }],
+    ]);
+    expect(listFullInventory).not.toHaveBeenCalled();
+    expect(result).toMatchObject({
+      source: 'scoped',
+      usedFullFallback: false,
+      hasCollision: false,
+      confirmedAbsent: false,
+      canReplaceLocalSource: true,
+      files: [replacement],
+    });
+    expect(resolveAuthFileStatusMutationTarget(result.files, target).failure).toBe(
+      'runtime-id-changed'
+    );
+  });
+
+  it('incurs zero full-list fallbacks when physical and runtime queries agree', async () => {
+    const target = getAuthFilePatchTarget(credential);
+    const lookup = lookupInventory([credential, sibling]);
+    const listFullInventory = vi.fn(async () => ({ files: [credential, sibling] }));
+
+    const result = await resolveAuthFileMutationSnapshot(target, lookup, {
+      listFullInventory,
+      localSourceMembers: [credential, sibling],
+    });
+
+    expect(listFullInventory).not.toHaveBeenCalled();
+    expect(result).toMatchObject({
+      source: 'scoped',
+      usedFullFallback: false,
+      hasCollision: false,
+      confirmedAbsent: false,
+      canReplaceLocalSource: true,
+      files: [credential, sibling],
+    });
+  });
+
+  it('triggers one full-list fallback or fails closed when auth-index-only observedRuntimeId lookup is empty', async () => {
+    const target = { ...getAuthFilePatchTarget(credential), runtimeId: null };
+    const lookup = vi.fn(async ({ name }: AuthFileLookupTarget) =>
+      name === 'shared.json' ? [credential] : []
+    );
+    const listFullInventory = vi.fn(async () => ({ files: [credential] }));
+
+    const recovered = await resolveAuthFileMutationSnapshot(target, lookup, {
+      listFullInventory,
+      localSourceMembers: [credential],
+    });
+    expect(lookup.mock.calls).toEqual([[{ name: 'shared.json' }], [{ name: 'runtime-1' }]]);
+    expect(listFullInventory).toHaveBeenCalledTimes(1);
+    expect(recovered).toMatchObject({
+      source: 'full-fallback',
+      usedFullFallback: true,
+      hasCollision: false,
+      canReplaceLocalSource: true,
+      files: [credential],
+    });
+
+    const failClosed = await resolveAuthFileMutationSnapshot(target, lookup, {
+      localSourceMembers: [credential],
+    });
+    expect(failClosed).toEqual({
+      files: [],
+      source: 'scoped',
+      usedFullFallback: false,
+      hasCollision: false,
+      confirmedAbsent: false,
+      canReplaceLocalSource: false,
+    });
+  });
+
+  it('rejects runtime lookup returning a physical member absent from physical lookup', async () => {
+    const target = getAuthFilePatchTarget(credential);
+    const lookup = vi.fn(async ({ name }: AuthFileLookupTarget) =>
+      name === 'shared.json' ? [credential] : [credential, sibling]
+    );
+    const listFullInventory = vi.fn(async () => ({ files: [credential, sibling] }));
+
+    const recovered = await resolveAuthFileMutationSnapshot(target, lookup, {
+      listFullInventory,
+      localSourceMembers: [credential],
+    });
+    expect(listFullInventory).toHaveBeenCalledTimes(1);
+    expect(recovered).toMatchObject({
+      source: 'full-fallback',
+      usedFullFallback: true,
+      hasCollision: false,
+      canReplaceLocalSource: true,
+      files: [credential, sibling],
+    });
+
+    const failClosed = await resolveAuthFileMutationSnapshot(target, lookup, {
+      localSourceMembers: [credential],
+    });
+    expect(failClosed).toEqual({
+      files: [],
+      source: 'scoped',
+      usedFullFallback: false,
+      hasCollision: false,
+      confirmedAbsent: false,
+      canReplaceLocalSource: false,
+    });
+  });
 });
 
 describe('lookupAuthFileSourceSnapshot', () => {
@@ -393,4 +829,40 @@ describe('lookupAuthFileSourceSnapshot', () => {
       canReplaceLocalSource: false,
     });
   });
+
+  it.each<{ entries: unknown[] }>([
+    { entries: [{}] },
+    { entries: [{ name: '   ' }] },
+    { entries: [credential, { name: '' }] },
+  ])(
+    'rejects invalid credential records $entries in source lookup and full fallback',
+    async ({ entries }) => {
+      const lookup = vi.fn(async () => entries as unknown as AuthFileItem[]);
+      const listFullInventory = vi.fn(
+        async () => ({ files: entries }) as unknown as { files: AuthFileItem[] }
+      );
+
+      await expect(
+        lookupAuthFileSourceSnapshot('shared.json', lookup, {
+          listFullInventory,
+          localSourceMembers: [credential],
+        })
+      ).rejects.toThrow('Invalid auth-files list response');
+      expect(listFullInventory).toHaveBeenCalledTimes(1);
+
+      const validFallback = vi.fn(async () => ({ files: [credential] }));
+      const recovered = await lookupAuthFileSourceSnapshot('shared.json', lookup, {
+        listFullInventory: validFallback,
+        localSourceMembers: [credential],
+      });
+      expect(validFallback).toHaveBeenCalledTimes(1);
+      expect(recovered).toMatchObject({
+        source: 'full-fallback',
+        usedFullFallback: true,
+        hasCollision: false,
+        canReplaceLocalSource: true,
+        files: [credential],
+      });
+    }
+  );
 });

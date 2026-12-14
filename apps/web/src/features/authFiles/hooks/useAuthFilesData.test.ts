@@ -7329,4 +7329,764 @@ describe('useAuthFilesData scoped lookup trustworthiness and bounded full-list f
     );
     hook.unmount();
   });
+
+  it.each([
+    [{ files: [{}] }],
+    [{ files: [{ name: '' }] }],
+    [{ files: [{ name: '   ' }] }],
+    [
+      {
+        files: [
+          {
+            id: 'runtime-single',
+            name: 'single.json',
+            type: 'codex',
+            auth_index: 'auth-1',
+            account: 'single@example.com',
+          },
+          { name: '' },
+        ],
+      },
+    ],
+  ])(
+    'preserves local snapshot on invalid credential record responses %j across load, status, fields, refresh, and reconcile',
+    async (invalidListResponse) => {
+      const file = {
+        id: 'runtime-single',
+        name: 'single.json',
+        type: 'codex',
+        auth_index: 'auth-1',
+        account: 'single@example.com',
+        disabled: false,
+        note: 'initial',
+        last_refresh: '2026-12-10T00:00:00Z',
+      } as AuthFileItem;
+      const confirmedDisabled = { ...file, disabled: true };
+      const invalidLookup = invalidListResponse.files as unknown as AuthFileItem[];
+
+      mocks.list
+        .mockResolvedValueOnce({ files: [file] })
+        // loadFiles visible + silent invalid responses
+        .mockResolvedValueOnce(invalidListResponse as unknown as AuthFilesResponse)
+        .mockResolvedValueOnce(invalidListResponse as unknown as AuthFilesResponse)
+        // status read-back fallback invalid response
+        .mockResolvedValueOnce(invalidListResponse as unknown as AuthFilesResponse)
+        // fields read-back fallback invalid response
+        .mockResolvedValueOnce(invalidListResponse as unknown as AuthFilesResponse)
+        // refresh preflight fallback invalid response
+        .mockResolvedValueOnce(invalidListResponse as unknown as AuthFilesResponse)
+        // reconcile fallback invalid response
+        .mockResolvedValueOnce(invalidListResponse as unknown as AuthFilesResponse);
+
+      mocks.lookup
+        // status preflight (valid)
+        .mockResolvedValueOnce([file])
+        .mockResolvedValueOnce([file])
+        // status read-back (invalid -> triggers fallback)
+        .mockResolvedValueOnce(invalidLookup)
+        // fields preflight (valid)
+        .mockResolvedValueOnce([confirmedDisabled])
+        .mockResolvedValueOnce([confirmedDisabled])
+        // fields read-back (invalid -> triggers fallback)
+        .mockResolvedValueOnce(invalidLookup)
+        // refresh preflight (invalid -> triggers fallback)
+        .mockResolvedValueOnce(invalidLookup)
+        .mockResolvedValueOnce(invalidLookup)
+        // reconcile (invalid -> triggers fallback)
+        .mockResolvedValueOnce(invalidLookup);
+      mocks.setStatus.mockResolvedValue({ status: 'ok', disabled: true });
+
+      const hook = mountUseAuthFilesData();
+      await act(async () => {
+        await hook.getCurrent().loadFiles();
+      });
+      expect(hook.getCurrent().files).toEqual([file]);
+
+      await act(async () => {
+        await hook.getCurrent().loadFiles();
+        await hook.getCurrent().loadFiles({ silent: true });
+      });
+      expect(hook.getCurrent().files).toEqual([file]);
+      expect(hook.getCurrent().error).toBe('Invalid auth-files list response');
+
+      await act(async () => {
+        await hook.getCurrent().batchSetStatus([getAuthFilePatchTarget(file)], false);
+      });
+      expect(hook.getCurrent().files).toEqual([confirmedDisabled]);
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        'auth_files.batch_status_success:1',
+        'success'
+      );
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        'notification.refresh_failed: Invalid auth-files list response',
+        'warning'
+      );
+
+      await act(async () => {
+        const patchResult = await hook
+          .getCurrent()
+          .batchPatchFields([getAuthFilePatchTarget(confirmedDisabled)], { note: 'updated' });
+        expect(patchResult).toEqual({ success: 1, failed: 0, failedNames: [] });
+      });
+      expect(hook.getCurrent().files).toEqual([confirmedDisabled]);
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        'auth_files.batch_fields_success',
+        'success'
+      );
+
+      await act(async () => {
+        await hook.getCurrent().handleCredentialRefresh(confirmedDisabled);
+      });
+      expect(mocks.requestCredentialRefresh).not.toHaveBeenCalled();
+      expect(hook.getCurrent().files).toEqual([confirmedDisabled]);
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        'auth_files.credential_refresh_failed:single.json',
+        'error'
+      );
+
+      await expect(
+        act(async () => {
+          await hook.getCurrent().reconcileAuthFileSource('single.json');
+        })
+      ).rejects.toThrow('Invalid auth-files list response');
+      expect(hook.getCurrent().files).toEqual([confirmedDisabled]);
+      expect(mocks.list).toHaveBeenCalledTimes(7);
+      hook.unmount();
+    }
+  );
+
+  it('does not let an in-flight refresh preflight overwrite a newer committed revision', async () => {
+    const fileV1 = {
+      id: 'runtime-codex-1',
+      name: 'codex.json',
+      type: 'codex',
+      auth_index: 'auth-1',
+      account: 'user@example.com',
+      note: 'v1',
+      last_refresh: '2026-12-10T00:00:00Z',
+    } as AuthFileItem;
+    const otherV1 = {
+      id: 'runtime-other',
+      name: 'other.json',
+      type: 'codex',
+      auth_index: 'auth-9',
+      account: 'other@example.com',
+      note: 'other-v1',
+    } as AuthFileItem;
+    const fileV2 = { ...fileV1, note: 'v2' };
+    const otherV2 = { ...otherV1, note: 'other-v2' };
+    const fileV3 = { ...fileV2, last_refresh: '2026-12-15T00:00:00Z' };
+
+    const preflightPhysical = createDeferred<AuthFileItem[]>();
+    const preflightRuntime = createDeferred<AuthFileItem[]>();
+    const refreshRequest = createDeferred<void>();
+
+    mocks.list
+      .mockResolvedValueOnce({ files: [fileV1, otherV1] })
+      .mockResolvedValueOnce({ files: [fileV2, otherV2] });
+    mocks.lookup
+      .mockReturnValueOnce(preflightPhysical.promise)
+      .mockReturnValueOnce(preflightRuntime.promise)
+      .mockResolvedValueOnce([fileV3])
+      .mockResolvedValueOnce([fileV3])
+      .mockResolvedValueOnce([fileV3]);
+    mocks.requestCredentialRefresh.mockReturnValueOnce(refreshRequest.promise);
+
+    const hook = mountUseAuthFilesData();
+    await act(async () => {
+      await hook.getCurrent().loadFiles();
+    });
+
+    let refreshPromise!: Promise<void>;
+    await act(async () => {
+      refreshPromise = hook.getCurrent().handleCredentialRefresh(fileV1);
+      await Promise.resolve();
+    });
+
+    // Concurrent loadFiles advances revision while preflight is in flight.
+    await act(async () => {
+      await hook.getCurrent().loadFiles();
+    });
+    expect(hook.getCurrent().files).toEqual([fileV2, otherV2]);
+
+    // Stale preflight resolves with v1; newer v2 state must remain intact.
+    await act(async () => {
+      preflightPhysical.resolve([fileV1]);
+      preflightRuntime.resolve([fileV1]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(mocks.requestCredentialRefresh).toHaveBeenCalledTimes(1);
+    expect(hook.getCurrent().files).toEqual([fileV2, otherV2]);
+
+    await act(async () => {
+      refreshRequest.resolve();
+      await refreshPromise;
+    });
+    expect(hook.getCurrent().files).toEqual([fileV3, otherV2]);
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      'auth_files.credential_refresh_completed:codex.json',
+      'success'
+    );
+    hook.unmount();
+  });
+
+  it('does not let a stale confirmed-absent refresh preflight delete a newer committed revision', async () => {
+    const fileV1 = {
+      id: 'runtime-codex-1',
+      name: 'codex.json',
+      type: 'codex',
+      auth_index: 'auth-1',
+      account: 'user@example.com',
+      note: 'v1',
+      last_refresh: '2026-12-10T00:00:00Z',
+    } as AuthFileItem;
+    const otherV1 = {
+      id: 'runtime-other',
+      name: 'other.json',
+      type: 'codex',
+      auth_index: 'auth-9',
+      account: 'other@example.com',
+      note: 'other-v1',
+    } as AuthFileItem;
+    const fileV2 = { ...fileV1, note: 'v2-revived' };
+    const otherV2 = { ...otherV1, note: 'other-v2' };
+    const preflightFallback = createDeferred<AuthFilesResponse>();
+
+    mocks.list
+      .mockResolvedValueOnce({ files: [fileV1, otherV1] })
+      .mockReturnValueOnce(preflightFallback.promise)
+      .mockResolvedValueOnce({ files: [fileV2, otherV2] });
+    mocks.lookup.mockResolvedValueOnce([]).mockResolvedValueOnce([]);
+
+    const hook = mountUseAuthFilesData();
+    await act(async () => {
+      await hook.getCurrent().loadFiles();
+    });
+
+    let refreshPromise!: Promise<void>;
+    await act(async () => {
+      refreshPromise = hook.getCurrent().handleCredentialRefresh(fileV1);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Concurrent loadFiles advances revision before preflight confirmed-absent returns.
+    await act(async () => {
+      await hook.getCurrent().loadFiles();
+    });
+    expect(hook.getCurrent().files).toEqual([fileV2, otherV2]);
+
+    await act(async () => {
+      preflightFallback.resolve({ files: [otherV1] });
+      await refreshPromise;
+    });
+
+    expect(mocks.requestCredentialRefresh).not.toHaveBeenCalled();
+    expect(hook.getCurrent().files).toEqual([fileV2, otherV2]);
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      'auth_files.credential_refresh_failed:codex.json',
+      'error'
+    );
+    hook.unmount();
+  });
+
+  it('does not overwrite newer committed state B with an earlier cached poll fallback snapshot A on timeout', async () => {
+    vi.useFakeTimers();
+    const fileV0 = {
+      id: 'runtime-codex-1',
+      name: 'codex.json',
+      type: 'codex',
+      auth_index: 'auth-1',
+      account: 'user@example.com',
+      note: 'v0',
+      last_refresh: '2026-12-10T00:00:00Z',
+    } as AuthFileItem;
+    const otherV0 = {
+      id: 'runtime-other',
+      name: 'other.json',
+      type: 'codex',
+      auth_index: 'auth-9',
+      account: 'other@example.com',
+      note: 'other-v0',
+    } as AuthFileItem;
+    const fileSnapshotA = { ...fileV0, note: 'snapshot-A' };
+    const fileSnapshotB = { ...fileV0, note: 'snapshot-B' };
+    const otherSnapshotB = { ...otherV0, note: 'other-B' };
+    const onCredentialMutation = vi.fn();
+
+    mocks.list
+      .mockResolvedValueOnce({ files: [fileV0, otherV0] })
+      // Early poll fallback returns un-refreshed snapshot A.
+      .mockResolvedValueOnce({ files: [fileSnapshotA, otherV0] })
+      // Concurrent loadFiles commits newer snapshot B.
+      .mockResolvedValueOnce({ files: [fileSnapshotB, otherSnapshotB] });
+    mocks.lookup
+      // Preflight succeeds cleanly.
+      .mockResolvedValueOnce([fileV0])
+      .mockResolvedValueOnce([fileV0])
+      // Attempt 0 poll fails -> triggers poll full fallback (caches snapshot A).
+      .mockRejectedValueOnce(new Error('poll transient failure'))
+      // Subsequent poll attempts fail until timeout.
+      .mockRejectedValue(new Error('poll still failing'));
+
+    const hook = mountUseAuthFilesData(undefined, undefined, onCredentialMutation);
+    await act(async () => {
+      await hook.getCurrent().loadFiles();
+    });
+
+    let refreshPromise!: Promise<void>;
+    await act(async () => {
+      refreshPromise = hook.getCurrent().handleCredentialRefresh(fileV0);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Attempt 0's poll fallback has run and cached snapshot A; now concurrent loadFiles commits B.
+    expect(mocks.list).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      await hook.getCurrent().loadFiles();
+    });
+    expect(hook.getCurrent().files).toEqual([fileSnapshotB, otherSnapshotB]);
+
+    await act(async () => {
+      await vi.runAllTimersAsync();
+      await refreshPromise;
+    });
+
+    expect(mocks.list).toHaveBeenCalledTimes(3);
+    expect(hook.getCurrent().files).toEqual([fileSnapshotB, otherSnapshotB]);
+    expect(onCredentialMutation).not.toHaveBeenCalled();
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      'auth_files.credential_refresh_pending:codex.json',
+      'warning'
+    );
+    hook.unmount();
+  });
+
+  it('discards a stale final verification snapshot after a concurrent revision update and reconciles cleanly via one controlled re-read', async () => {
+    const fileV0 = {
+      id: 'runtime-codex-1',
+      name: 'codex.json',
+      type: 'codex',
+      auth_index: 'auth-1',
+      account: 'user@example.com',
+      note: 'v0',
+      last_refresh: '2026-12-10T00:00:00Z',
+    } as AuthFileItem;
+    const otherV0 = {
+      id: 'runtime-other',
+      name: 'other.json',
+      type: 'codex',
+      auth_index: 'auth-9',
+      account: 'other@example.com',
+      note: 'other-v0',
+    } as AuthFileItem;
+    const fileRefreshedStale = { ...fileV0, last_refresh: '2026-12-15T00:00:00Z' };
+    const fileConcurrentB = { ...fileV0, note: 'concurrent-B' };
+    const otherConcurrentB = { ...otherV0, note: 'other-B' };
+    const fileReconciled = {
+      ...fileConcurrentB,
+      last_refresh: '2026-12-15T00:00:00Z',
+    };
+    const verifyPhysical = createDeferred<AuthFileItem[]>();
+    const verifyRuntime = createDeferred<AuthFileItem[]>();
+    const onCredentialMutation = vi.fn();
+
+    mocks.list
+      .mockResolvedValueOnce({ files: [fileV0, otherV0] })
+      .mockResolvedValueOnce({ files: [fileConcurrentB, otherConcurrentB] });
+    mocks.lookup
+      // Preflight
+      .mockResolvedValueOnce([fileV0])
+      .mockResolvedValueOnce([fileV0])
+      // Attempt 0 poll observes completed refresh
+      .mockResolvedValueOnce([fileRefreshedStale])
+      // Final verification (in flight during concurrent loadFiles)
+      .mockReturnValueOnce(verifyPhysical.promise)
+      .mockReturnValueOnce(verifyRuntime.promise)
+      // Single controlled re-read reconciles latest revision
+      .mockResolvedValueOnce([fileReconciled])
+      .mockResolvedValueOnce([fileReconciled]);
+
+    const hook = mountUseAuthFilesData(undefined, undefined, onCredentialMutation);
+    await act(async () => {
+      await hook.getCurrent().loadFiles();
+    });
+
+    let refreshPromise!: Promise<void>;
+    await act(async () => {
+      refreshPromise = hook.getCurrent().handleCredentialRefresh(fileV0);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(mocks.lookup).toHaveBeenCalledTimes(5);
+
+    // Concurrent loadFiles advances revision while final verification is in flight.
+    await act(async () => {
+      await hook.getCurrent().loadFiles();
+    });
+    expect(hook.getCurrent().files).toEqual([fileConcurrentB, otherConcurrentB]);
+
+    // Resolve stale final verification -> must discard stale snapshot and run 1 controlled re-read.
+    await act(async () => {
+      verifyPhysical.resolve([fileRefreshedStale]);
+      verifyRuntime.resolve([fileRefreshedStale]);
+      await refreshPromise;
+    });
+
+    expect(mocks.lookup).toHaveBeenCalledTimes(7);
+    expect(hook.getCurrent().files).toEqual([fileReconciled, otherConcurrentB]);
+    expect(onCredentialMutation).toHaveBeenCalledWith({
+      kind: 'credential-refreshed',
+      selectionKeys: [getAuthFileSelectionKey(fileV0)],
+    });
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      'auth_files.credential_refresh_completed:codex.json',
+      'success'
+    );
+    hook.unmount();
+  });
+
+  it('falls through without committing or emitting stale completion notifications when the controlled re-read is still superseded or no longer valid', async () => {
+    const fileV0 = {
+      id: 'runtime-codex-1',
+      name: 'codex.json',
+      type: 'codex',
+      auth_index: 'auth-1',
+      account: 'user@example.com',
+      note: 'v0',
+      last_refresh: '2026-12-10T00:00:00Z',
+    } as AuthFileItem;
+    const otherV0 = {
+      id: 'runtime-other',
+      name: 'other.json',
+      type: 'codex',
+      auth_index: 'auth-9',
+      account: 'other@example.com',
+      note: 'other-v0',
+    } as AuthFileItem;
+    const fileRefreshedStale = { ...fileV0, last_refresh: '2026-12-15T00:00:00Z' };
+    const fileConcurrentB = { ...fileV0, note: 'concurrent-B' };
+    const otherConcurrentB = { ...otherV0, note: 'other-B' };
+    const fileConcurrentC = { ...fileV0, note: 'concurrent-C' };
+    const otherConcurrentC = { ...otherV0, note: 'other-C' };
+    const fileReconciledB = { ...fileConcurrentB, last_refresh: '2026-12-15T00:00:00Z' };
+    const verifyPhysical = createDeferred<AuthFileItem[]>();
+    const verifyRuntime = createDeferred<AuthFileItem[]>();
+    const retryPhysical = createDeferred<AuthFileItem[]>();
+    const retryRuntime = createDeferred<AuthFileItem[]>();
+    const onCredentialMutation = vi.fn();
+
+    mocks.list
+      .mockResolvedValueOnce({ files: [fileV0, otherV0] })
+      .mockResolvedValueOnce({ files: [fileConcurrentB, otherConcurrentB] })
+      .mockResolvedValueOnce({ files: [fileConcurrentC, otherConcurrentC] });
+    mocks.lookup
+      .mockResolvedValueOnce([fileV0])
+      .mockResolvedValueOnce([fileV0])
+      .mockResolvedValueOnce([fileRefreshedStale])
+      .mockReturnValueOnce(verifyPhysical.promise)
+      .mockReturnValueOnce(verifyRuntime.promise)
+      .mockReturnValueOnce(retryPhysical.promise)
+      .mockReturnValueOnce(retryRuntime.promise);
+
+    const hook = mountUseAuthFilesData(undefined, undefined, onCredentialMutation);
+    await act(async () => {
+      await hook.getCurrent().loadFiles();
+    });
+
+    let refreshPromise!: Promise<void>;
+    await act(async () => {
+      refreshPromise = hook.getCurrent().handleCredentialRefresh(fileV0);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      await hook.getCurrent().loadFiles();
+    });
+    expect(hook.getCurrent().files).toEqual([fileConcurrentB, otherConcurrentB]);
+
+    await act(async () => {
+      verifyPhysical.resolve([fileRefreshedStale]);
+      verifyRuntime.resolve([fileRefreshedStale]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(mocks.lookup).toHaveBeenCalledTimes(7);
+
+    // Second concurrent update supersedes the controlled re-read too.
+    await act(async () => {
+      await hook.getCurrent().loadFiles();
+    });
+    expect(hook.getCurrent().files).toEqual([fileConcurrentC, otherConcurrentC]);
+
+    await act(async () => {
+      retryPhysical.resolve([fileReconciledB]);
+      retryRuntime.resolve([fileReconciledB]);
+      await refreshPromise;
+    });
+
+    expect(mocks.lookup).toHaveBeenCalledTimes(7);
+    expect(hook.getCurrent().files).toEqual([fileConcurrentC, otherConcurrentC]);
+    expect(onCredentialMutation).not.toHaveBeenCalled();
+    expect(mocks.showNotification).not.toHaveBeenCalledWith(
+      'auth_files.credential_refresh_completed:codex.json',
+      'success'
+    );
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      'auth_files.credential_refresh_pending:codex.json',
+      'warning'
+    );
+    hook.unmount();
+  });
+
+  it('does not leak refresh state or notifications across a connection generation switch during verification', async () => {
+    const file = {
+      id: 'runtime-codex-1',
+      name: 'codex.json',
+      type: 'codex',
+      auth_index: 'auth-1',
+      account: 'user@example.com',
+      last_refresh: '2026-12-10T00:00:00Z',
+    } as AuthFileItem;
+    const refreshed = { ...file, last_refresh: '2026-12-15T00:00:00Z' };
+    const verifyPhysical = createDeferred<AuthFileItem[]>();
+    const verifyRuntime = createDeferred<AuthFileItem[]>();
+    const onCredentialMutation = vi.fn();
+
+    mocks.list.mockResolvedValueOnce({ files: [file] });
+    mocks.lookup
+      .mockResolvedValueOnce([file])
+      .mockResolvedValueOnce([file])
+      .mockResolvedValueOnce([refreshed])
+      .mockReturnValueOnce(verifyPhysical.promise)
+      .mockReturnValueOnce(verifyRuntime.promise);
+
+    const hook = mountUseAuthFilesData('http://cpa-a.local:8317', undefined, onCredentialMutation);
+    await act(async () => {
+      await hook.getCurrent().loadFiles();
+    });
+
+    let refreshPromise!: Promise<void>;
+    await act(async () => {
+      refreshPromise = hook.getCurrent().handleCredentialRefresh(file);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(mocks.lookup).toHaveBeenCalledTimes(5);
+
+    hook.rerender('http://cpa-b.local:8317');
+    expect(hook.getCurrent().files).toEqual([]);
+
+    await act(async () => {
+      verifyPhysical.resolve([refreshed]);
+      verifyRuntime.resolve([refreshed]);
+      await refreshPromise;
+    });
+
+    expect(hook.getCurrent().files).toEqual([]);
+    expect(hook.getCurrent().credentialRefreshing).toEqual({});
+    expect(onCredentialMutation).not.toHaveBeenCalled();
+    expect(mocks.showNotification).not.toHaveBeenCalled();
+    hook.unmount();
+  });
+
+  it('consumes the single poll fallback budget before request when internal verification fallback rejects across consecutive poll candidates', async () => {
+    vi.useFakeTimers();
+    const file = {
+      id: 'runtime-codex-1',
+      name: 'codex.json',
+      type: 'codex',
+      auth_index: 'auth-1',
+      account: 'user@example.com',
+      last_refresh: '2026-12-10T00:00:00Z',
+    } as AuthFileItem;
+    const refreshed = { ...file, last_refresh: '2026-12-15T00:00:00Z' };
+    const onCredentialMutation = vi.fn();
+
+    mocks.list
+      // 1. initial loadFiles
+      .mockResolvedValueOnce({ files: [file] })
+      // 2. preflight full fallback (independent of poll budget)
+      .mockResolvedValueOnce({ files: [file] })
+      // 3. single poll-phase full fallback rejects on first verification candidate
+      .mockRejectedValueOnce(new Error('inventory timeout'))
+      // Should never be reached in this poll cycle
+      .mockResolvedValue({ files: [refreshed] });
+
+    let lookupCall = 0;
+    mocks.lookup.mockImplementation(async (target: { name: string; authIndex?: string | null }) => {
+      lookupCall += 1;
+      // Preflight scoped lookups fail so preflight uses its own fallback slot.
+      if (lookupCall <= 2) {
+        throw new Error('preflight scoped failure');
+      }
+      // Poll target lookups return refreshed candidate on every attempt.
+      if (target.authIndex === 'auth-1') {
+        return [refreshed];
+      }
+      // Verification lookupSourceAndIdentity scoped lookups fail every time.
+      throw new Error('verification scoped failure');
+    });
+
+    const hook = mountUseAuthFilesData(undefined, undefined, onCredentialMutation);
+    await act(async () => {
+      await hook.getCurrent().loadFiles();
+    });
+
+    let refreshPromise!: Promise<void>;
+    await act(async () => {
+      refreshPromise = hook.getCurrent().handleCredentialRefresh(file);
+      await vi.runAllTimersAsync();
+      await refreshPromise;
+    });
+
+    // 1 initial load + 1 preflight fallback + at most 1 poll-phase fallback across all 15 attempts.
+    expect(mocks.list).toHaveBeenCalledTimes(3);
+    expect(mocks.requestCredentialRefresh).toHaveBeenCalledTimes(1);
+    expect(hook.getCurrent().files).toEqual([file]);
+    expect(onCredentialMutation).not.toHaveBeenCalled();
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      'auth_files.credential_refresh_pending:codex.json',
+      'warning'
+    );
+    hook.unmount();
+  });
+
+  it('consumes the single poll fallback budget when internal verification fallback returns an invalid record response', async () => {
+    vi.useFakeTimers();
+    const file = {
+      id: 'runtime-codex-1',
+      name: 'codex.json',
+      type: 'codex',
+      auth_index: 'auth-1',
+      account: 'user@example.com',
+      last_refresh: '2026-12-10T00:00:00Z',
+    } as AuthFileItem;
+    const refreshed = { ...file, last_refresh: '2026-12-15T00:00:00Z' };
+
+    mocks.list
+      .mockResolvedValueOnce({ files: [file] })
+      // Single poll-phase full fallback returns invalid record entry.
+      .mockResolvedValueOnce({ files: [{}] } as unknown as AuthFilesResponse)
+      // Must never be called on later attempts.
+      .mockResolvedValue({ files: [refreshed] });
+
+    let lookupCall = 0;
+    mocks.lookup.mockImplementation(async (target: { name: string; authIndex?: string | null }) => {
+      lookupCall += 1;
+      if (lookupCall <= 2) return [file];
+      if (target.authIndex === 'auth-1') return [refreshed];
+      return [{}] as unknown as AuthFileItem[];
+    });
+
+    const hook = mountUseAuthFilesData();
+    await act(async () => {
+      await hook.getCurrent().loadFiles();
+    });
+
+    let refreshPromise!: Promise<void>;
+    await act(async () => {
+      refreshPromise = hook.getCurrent().handleCredentialRefresh(file);
+      await vi.runAllTimersAsync();
+      await refreshPromise;
+    });
+
+    expect(mocks.list).toHaveBeenCalledTimes(2);
+    expect(hook.getCurrent().files).toEqual([file]);
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      'auth_files.credential_refresh_pending:codex.json',
+      'warning'
+    );
+    hook.unmount();
+  });
+
+  it('falls through without clobbering newer state when controlled re-read observes collision or uncompleted state', async () => {
+    const fileV0 = {
+      id: 'runtime-codex-1',
+      name: 'codex.json',
+      type: 'codex',
+      auth_index: 'auth-1',
+      account: 'user@example.com',
+      note: 'v0',
+      last_refresh: '2026-12-10T00:00:00Z',
+    } as AuthFileItem;
+    const otherV0 = {
+      id: 'runtime-other',
+      name: 'other.json',
+      type: 'codex',
+      auth_index: 'auth-9',
+      account: 'other@example.com',
+      note: 'other-v0',
+    } as AuthFileItem;
+    const fileRefreshedStale = { ...fileV0, last_refresh: '2026-12-15T00:00:00Z' };
+    const fileConcurrentB = { ...fileV0, note: 'concurrent-B' };
+    const otherConcurrentB = { ...otherV0, note: 'other-B' };
+    const collision = {
+      id: 'runtime-codex-1',
+      name: 'collision.json',
+      type: 'codex',
+      auth_index: 'auth-2',
+      account: 'collision@example.com',
+    } as AuthFileItem;
+    const verifyPhysical = createDeferred<AuthFileItem[]>();
+    const verifyRuntime = createDeferred<AuthFileItem[]>();
+    const onCredentialMutation = vi.fn();
+
+    mocks.list
+      .mockResolvedValueOnce({ files: [fileV0, otherV0] })
+      .mockResolvedValueOnce({ files: [fileConcurrentB, otherConcurrentB] });
+    mocks.lookup
+      .mockResolvedValueOnce([fileV0])
+      .mockResolvedValueOnce([fileV0])
+      .mockResolvedValueOnce([fileRefreshedStale])
+      .mockReturnValueOnce(verifyPhysical.promise)
+      .mockReturnValueOnce(verifyRuntime.promise)
+      // Controlled re-read observes a cross-source collision.
+      .mockResolvedValueOnce([fileConcurrentB])
+      .mockResolvedValueOnce([fileConcurrentB, collision]);
+
+    const hook = mountUseAuthFilesData(undefined, undefined, onCredentialMutation);
+    await act(async () => {
+      await hook.getCurrent().loadFiles();
+    });
+
+    let refreshPromise!: Promise<void>;
+    await act(async () => {
+      refreshPromise = hook.getCurrent().handleCredentialRefresh(fileV0);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      await hook.getCurrent().loadFiles();
+    });
+    expect(hook.getCurrent().files).toEqual([fileConcurrentB, otherConcurrentB]);
+
+    await act(async () => {
+      verifyPhysical.resolve([fileRefreshedStale]);
+      verifyRuntime.resolve([fileRefreshedStale]);
+      await refreshPromise;
+    });
+
+    expect(mocks.lookup).toHaveBeenCalledTimes(7);
+    expect(hook.getCurrent().files).toEqual([fileConcurrentB, otherConcurrentB]);
+    expect(onCredentialMutation).not.toHaveBeenCalled();
+    expect(mocks.showNotification).not.toHaveBeenCalledWith(
+      'auth_files.credential_refresh_completed:codex.json',
+      'success'
+    );
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      'auth_files.credential_refresh_pending:codex.json',
+      'warning'
+    );
+    hook.unmount();
+  });
 });
