@@ -5163,6 +5163,99 @@ describe('AccountsPage replacement flows', () => {
     expect(getAccountListItemTexts(renderer)).toHaveLength(3);
   });
 
+  it('hydrates legacy single-value plan storage, syncs multi-select URL/history, and updates mobile filter summary', async () => {
+    const windowEvents = new EventTarget();
+    const location = { hash: '#/accounts' };
+    const storage = new Map<string, string>([
+      ['cpamp_accounts_workspace_ui_v1', JSON.stringify({ planFilter: 'pro' })],
+    ]);
+    vi.stubGlobal('window', {
+      location,
+      localStorage: {
+        getItem: (key: string) => storage.get(key) ?? null,
+        setItem: (key: string, value: string) => storage.set(key, value),
+        removeItem: (key: string) => storage.delete(key),
+        clear: () => storage.clear(),
+      },
+      addEventListener: windowEvents.addEventListener.bind(windowEvents),
+      removeEventListener: windowEvents.removeEventListener.bind(windowEvents),
+    });
+
+    const claudePro = {
+      name: 'claude-pro-sync.json',
+      type: 'claude',
+      provider: 'claude',
+      account: 'claude-pro@example.com',
+      id_token: { planType: 'plan_pro' },
+      disabled: false,
+    } as AuthFileItem;
+    const codexPlus = {
+      ...makeCodexFile('codex-plus-sync.json', 'codex-plus-sync', 'codex-plus@example.com'),
+      planType: 'plus',
+    } as AuthFileItem;
+    const codexFree = {
+      ...makeCodexFile('codex-free-sync.json', 'codex-free-sync', 'codex-free@example.com'),
+      planType: 'free',
+    } as AuthFileItem;
+    mocks.files = [claudePro, codexPlus, codexFree];
+
+    try {
+      const renderer = await renderAccountsPage();
+      const getPlanSelect = () => {
+        const select = renderer.root
+          .findAllByType(MultiSelect)
+          .find((node) => node.props.ariaLabel === 'accounts.plan_filter');
+        if (!select) throw new Error('Accounts plan filter not found');
+        return select;
+      };
+
+      // Legacy single-value localStorage string 'pro' migrates smoothly to ['pro']
+      expect(getPlanSelect().props.values).toEqual(['pro']);
+      expect(getAccountListItemTexts(renderer)).toHaveLength(1);
+      expect(getAccountListItemTexts(renderer)[0]).toContain('claude-pro-sync.json');
+
+      // Selecting a second plan persists array in localStorage, updates URL and mobile filter summary
+      mocks.navigate.mockClear();
+      await act(async () => {
+        getPlanSelect().props.onChange(['pro', 'plus']);
+        await Promise.resolve();
+      });
+      expect(JSON.parse(storage.get('cpamp_accounts_workspace_ui_v1') ?? '{}').planFilter).toEqual([
+        'pro',
+        'plus',
+      ]);
+      expect(mocks.navigate).toHaveBeenCalledWith(
+        { pathname: '/accounts', search: '?plan=pro%2Cplus' },
+        { replace: true }
+      );
+      expect(treeText(renderer)).toContain('Pro, Plus');
+
+      // History navigation via hashchange applies legacy single-value URL and ?plan=all reset
+      mocks.location = { pathname: '/accounts', search: '?plan=plus' };
+      location.hash = '#/accounts?plan=plus';
+      await act(async () => {
+        renderer.update(<AccountsPage />);
+        windowEvents.dispatchEvent(new Event('hashchange'));
+        await Promise.resolve();
+      });
+      expect(getPlanSelect().props.values).toEqual(['plus']);
+      expect(getAccountListItemTexts(renderer)).toHaveLength(1);
+      expect(getAccountListItemTexts(renderer)[0]).toContain('codex-plus-sync.json');
+
+      mocks.location = { pathname: '/accounts', search: '?plan=all' };
+      location.hash = '#/accounts?plan=all';
+      await act(async () => {
+        renderer.update(<AccountsPage />);
+        windowEvents.dispatchEvent(new Event('hashchange'));
+        await Promise.resolve();
+      });
+      expect(getPlanSelect().props.values).toEqual([]);
+      expect(getAccountListItemTexts(renderer)).toHaveLength(3);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('updates the accounts view query when switching views', async () => {
     const renderer = await renderAccountsPage();
 

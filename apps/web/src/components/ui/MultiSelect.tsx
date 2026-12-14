@@ -99,6 +99,9 @@ export function MultiSelect({
   const selectId = id ?? generatedId;
   const listboxId = `${selectId}-listbox`;
   const [open, setOpen] = useState(false);
+  if (disabled && open) {
+    setOpen(false);
+  }
   const [highlightedIndex, setHighlightedIndex] = useState(-1);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -132,8 +135,9 @@ export function MultiSelect({
       const fallbackIndex = firstSelectedOptionIndex >= 0 ? firstSelectedOptionIndex + 1 : 0;
       setHighlightedIndex(initialIndex ?? fallbackIndex);
       setOpen(true);
+      focusTrigger();
     },
-    [disabled, options, selectId, selectedSet]
+    [disabled, focusTrigger, options, selectId, selectedSet]
   );
 
   const closeDropdown = useCallback(
@@ -165,8 +169,15 @@ export function MultiSelect({
       setOpen(false);
     };
 
-    const handleKeyDown = (event: KeyboardEvent) => {
+    const handleFocusIn = (event: FocusEvent) => {
+      const target = event.target as Node | null;
+      if (wrapRef.current?.contains(target) || dropdownRef.current?.contains(target)) return;
+      setOpen(false);
+    };
+
+    const handleDocumentKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        event.preventDefault();
         event.stopPropagation();
         closeDropdown(true);
       }
@@ -180,14 +191,16 @@ export function MultiSelect({
     };
 
     document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('focusin', handleFocusIn);
+    document.addEventListener('keydown', handleDocumentKeyDown, true);
     document.addEventListener(SELECT_OPEN_EVENT, handleOtherSelectOpen);
     window.addEventListener('resize', updatePosition);
     window.addEventListener('scroll', updatePosition, true);
 
     return () => {
       document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('focusin', handleFocusIn);
+      document.removeEventListener('keydown', handleDocumentKeyDown, true);
       document.removeEventListener(SELECT_OPEN_EVENT, handleOtherSelectOpen);
       window.removeEventListener('resize', updatePosition);
       window.removeEventListener('scroll', updatePosition, true);
@@ -218,10 +231,24 @@ export function MultiSelect({
     closeDropdown(true);
   }, [closeDropdown, onChange]);
 
+  const handleOptionMouseDown = useCallback((event: ReactMouseEvent<HTMLDivElement>) => {
+    // Keep DOM focus anchored on the combobox trigger across portal pointer interactions.
+    event.preventDefault();
+  }, []);
+
+  const handleOptionClick = useCallback(
+    (optionValue: string, itemIndex: number) => {
+      setHighlightedIndex(itemIndex);
+      toggleOption(optionValue);
+      focusTrigger();
+    },
+    [focusTrigger, toggleOption]
+  );
+
   const handleClear = (event: ReactMouseEvent<HTMLButtonElement>) => {
     event.stopPropagation();
     onChange([]);
-    focusTrigger();
+    closeDropdown(true);
   };
 
   const moveHighlight = useCallback(
@@ -232,8 +259,8 @@ export function MultiSelect({
     [resolvedHighlightedIndex, totalItemCount]
   );
 
-  const handleTriggerKeyDown = useCallback(
-    (event: ReactKeyboardEvent<HTMLButtonElement>) => {
+  const handleKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLElement>) => {
       if (disabled) return;
 
       switch (event.key) {
@@ -316,12 +343,11 @@ export function MultiSelect({
       aria-label={ariaLabel}
       className={[styles.dropdown, dropdownClassName].filter(Boolean).join(' ')}
       style={dropdownStyle ?? undefined}
+      onKeyDown={handleKeyDown}
     >
-      <button
+      <div
         id={`${selectId}-option-0`}
-        type="button"
         role="option"
-        tabIndex={-1}
         aria-selected={values.length === 0}
         className={[
           styles.option,
@@ -330,8 +356,12 @@ export function MultiSelect({
         ]
           .filter(Boolean)
           .join(' ')}
+        onMouseDown={handleOptionMouseDown}
         onMouseEnter={() => setHighlightedIndex(0)}
-        onClick={selectAll}
+        onClick={() => {
+          setHighlightedIndex(0);
+          selectAll();
+        }}
       >
         <span
           className={[styles.checkbox, values.length === 0 ? styles.checkboxChecked : '']
@@ -342,7 +372,7 @@ export function MultiSelect({
           {values.length === 0 ? <IconCheck size={12} /> : null}
         </span>
         <span className={styles.optionLabel}>{allLabel}</span>
-      </button>
+      </div>
 
       {options.length > 0 ? <div className={styles.divider} aria-hidden="true" /> : null}
 
@@ -351,12 +381,10 @@ export function MultiSelect({
         const selected = selectedSet.has(option.value);
         const highlighted = resolvedHighlightedIndex === itemIndex;
         return (
-          <button
+          <div
             key={option.value}
             id={`${selectId}-option-${itemIndex}`}
-            type="button"
             role="option"
-            tabIndex={-1}
             aria-selected={selected}
             className={[
               styles.option,
@@ -365,8 +393,9 @@ export function MultiSelect({
             ]
               .filter(Boolean)
               .join(' ')}
+            onMouseDown={handleOptionMouseDown}
             onMouseEnter={() => setHighlightedIndex(itemIndex)}
-            onClick={() => toggleOption(option.value)}
+            onClick={() => handleOptionClick(option.value, itemIndex)}
           >
             <span
               className={[styles.checkbox, selected ? styles.checkboxChecked : '']
@@ -377,7 +406,7 @@ export function MultiSelect({
               {selected ? <IconCheck size={12} /> : null}
             </span>
             <span className={styles.optionLabel}>{option.label}</span>
-          </button>
+          </div>
         );
       })}
     </div>
@@ -406,18 +435,19 @@ export function MultiSelect({
           ref={triggerRef}
           id={selectId}
           type="button"
+          role="combobox"
           disabled={disabled}
           aria-label={ariaLabel}
           aria-haspopup="listbox"
           aria-expanded={isOpen}
-          aria-controls={listboxId}
+          aria-controls={isOpen ? listboxId : undefined}
           aria-activedescendant={activeDescendantId}
           title={summaryText}
           className={[styles.trigger, size === 'sm' ? styles.triggerSm : '']
             .filter(Boolean)
             .join(' ')}
           onClick={() => (isOpen ? closeDropdown(false) : openDropdown())}
-          onKeyDown={handleTriggerKeyDown}
+          onKeyDown={handleKeyDown}
         >
           <span className={styles.triggerText}>{summaryText}</span>
           <span className={styles.triggerMeta}>
