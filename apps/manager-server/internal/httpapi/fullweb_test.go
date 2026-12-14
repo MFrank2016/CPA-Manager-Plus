@@ -43,18 +43,24 @@ func TestBrandResourcesUsePinnedBlobsWithoutAuthorityOrAuthentication(t *testing
 		if hex.EncodeToString(sum[:]) != asset.Blob {
 			t.Fatalf("blob mismatch %s", asset.Path)
 		}
-		for _, method := range []string{"GET", "HEAD"} {
-			r := httptest.NewRequest(method, asset.Path, nil)
-			w := httptest.NewRecorder()
-			ProtectBrandResources(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("fell through") })).ServeHTTP(w, r)
-			if w.Code != 200 || w.Header().Get("Content-Type") != asset.MIME || w.Header().Get("Cache-Control") != asset.CacheControl || w.Header().Get("Location") != "" {
-				t.Fatal(w.Code, w.Header())
-			}
-			if method == "HEAD" && w.Body.Len() != 0 {
-				t.Fatal("HEAD has body")
-			}
-			if method == "GET" && !strings.EqualFold(hex.EncodeToString(w.Body.Bytes()), hex.EncodeToString(data)) {
-				t.Fatal("asset body changed")
+		targets := []string{asset.Path}
+		if asset.Path == "/favicon.ico" {
+			targets = append(targets, "/favicon.ico?v=2")
+		}
+		for _, target := range targets {
+			for _, method := range []string{"GET", "HEAD"} {
+				r := httptest.NewRequest(method, target, nil)
+				w := httptest.NewRecorder()
+				ProtectBrandResources(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("fell through") })).ServeHTTP(w, r)
+				if w.Code != 200 || w.Header().Get("Content-Type") != asset.MIME || w.Header().Get("Cache-Control") != asset.CacheControl || w.Header().Get("Location") != "" {
+					t.Fatal(w.Code, w.Header())
+				}
+				if method == "HEAD" && w.Body.Len() != 0 {
+					t.Fatal("HEAD has body")
+				}
+				if method == "GET" && !strings.EqualFold(hex.EncodeToString(w.Body.Bytes()), hex.EncodeToString(data)) {
+					t.Fatal("asset body changed")
+				}
 			}
 		}
 	}
