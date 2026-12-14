@@ -393,7 +393,7 @@ function collectAnchoredNodes(root: unknown): Map<string, YamlNode> {
   if (!isNode(root)) return anchored;
   visit(root, (_key, node) => {
     if (isNode(node) && typeof node.anchor === 'string' && node.anchor) {
-      anchored.set(node.anchor, node);
+      anchored.set(node.anchor, node.clone() as YamlNode);
     }
   });
   return anchored;
@@ -412,12 +412,49 @@ function restoreDisplacedAnchors(doc: YamlDocument, anchoredNodes: Map<string, Y
       const cloned = originalNode.clone() as YamlNode;
       visit(cloned, (_k, n) => {
         if (isNode(n) && typeof n.anchor === 'string' && n.anchor) {
-          restoredAnchors.add(n.anchor);
+          if (restoredAnchors.has(n.anchor)) {
+            n.anchor = undefined;
+          } else {
+            restoredAnchors.add(n.anchor);
+          }
         }
       });
       return cloned;
     },
   });
+}
+
+function detachAncestorAnchors(doc: YamlDocument, path: YamlPath): void {
+  for (let length = 1; length < path.length; length += 1) {
+    const ancestor = doc.getIn(path.slice(0, length), true);
+    if (isNode(ancestor) && typeof ancestor.anchor === 'string' && ancestor.anchor) {
+      const anchorName = ancestor.anchor;
+      const snapshot = ancestor.clone() as YamlNode;
+      ancestor.anchor = undefined;
+      restoreDisplacedAnchors(doc, new Map([[anchorName, snapshot]]));
+    }
+  }
+}
+
+function safeSetIn(doc: YamlDocument, path: YamlPath, value: unknown): void {
+  detachAncestorAnchors(doc, path);
+  const existing = doc.getIn(path, true);
+  const displacedAnchors = collectAnchoredNodes(existing);
+  if (displacedAnchors.size > 0) {
+    const nextNode = isNode(value) ? value : doc.createNode(value);
+    doc.setIn(path, nextNode);
+    restoreDisplacedAnchors(doc, displacedAnchors);
+    return;
+  }
+  doc.setIn(path, value);
+}
+
+function safeDeleteIn(doc: YamlDocument, path: YamlPath): void {
+  detachAncestorAnchors(doc, path);
+  const existing = doc.getIn(path, true);
+  const displacedAnchors = collectAnchoredNodes(existing);
+  doc.deleteIn(path);
+  restoreDisplacedAnchors(doc, displacedAnchors);
 }
 
 function materializeEffectiveMapAtPath(
@@ -439,16 +476,11 @@ function materializeEffectiveMapAtPath(
     original === undefined || isAlias(original) || yamlMapHasMergeKey(original);
   if (!originallyInherited) return;
 
-  // Preserve any anchors defined on or inside the replaced node so external
-  // aliases remain valid and keep their original unedited effective values.
-  const currentNode = doc.getIn(path, true);
-  const displacedAnchors = collectAnchoredNodes(currentNode);
-
-  // Detach only the edited branch from aliases/merge inheritance. Track the
+  // Detach only the edited branch from aliases/merge inheritance while
+  // preserving any anchors defined on or inside the replaced node. Track the
   // detachment for this save transaction so a later sibling write cannot
   // resurrect values that an earlier dirty field already deleted.
-  doc.setIn(path, doc.createNode(effectiveMap));
-  restoreDisplacedAnchors(doc, displacedAnchors);
+  safeSetIn(doc, path, doc.createNode(effectiveMap));
   materializedPaths.add(key);
 }
 
@@ -581,34 +613,34 @@ function ensureMapInDoc(doc: YamlDocument, path: YamlPath): void {
   const existing = doc.getIn(path, true);
   if (isMap(existing)) return;
   // Use a YAML node here; plain objects are not treated as collections by subsequent `setIn`.
-  doc.setIn(path, doc.createNode({}));
+  safeSetIn(doc, path, doc.createNode({}));
 }
 
 function deleteIfMapEmpty(doc: YamlDocument, path: YamlPath): void {
   const value = doc.getIn(path, true);
   if (!isMap(value)) return;
-  if (value.items.length === 0) doc.deleteIn(path);
+  if (value.items.length === 0) safeDeleteIn(doc, path);
 }
 
 function setBooleanInDoc(doc: YamlDocument, path: YamlPath, value: boolean): void {
   if (value) {
-    doc.setIn(path, true);
+    safeSetIn(doc, path, true);
     return;
   }
-  if (docHas(doc, path)) doc.setIn(path, false);
+  if (docHas(doc, path)) safeSetIn(doc, path, false);
 }
 
 function setStringInDoc(doc: YamlDocument, path: YamlPath, value: unknown): void {
   const safe = typeof value === 'string' ? value : '';
   const trimmed = safe.trim();
   if (trimmed !== '') {
-    doc.setIn(path, safe);
+    safeSetIn(doc, path, safe);
     return;
   }
   // Preserve existing empty-string keys to avoid dropping template blocks/comments.
   // Only keep the key when it already exists in the YAML.
   if (docHas(doc, path)) {
-    doc.setIn(path, '');
+    safeSetIn(doc, path, '');
   }
 }
 
@@ -618,16 +650,16 @@ function setDisableImageGenerationInDoc(
   value: DisableImageGenerationMode
 ): void {
   if (value === 'chat' || value === 'passthrough') {
-    doc.setIn(path, value);
+    safeSetIn(doc, path, value);
     return;
   }
 
   if (value === 'true') {
-    doc.setIn(path, true);
+    safeSetIn(doc, path, true);
     return;
   }
 
-  if (docHas(doc, path)) doc.setIn(path, false);
+  if (docHas(doc, path)) safeSetIn(doc, path, false);
 }
 
 function serializeStringListForYaml(items?: string[]): string[] {
@@ -754,10 +786,10 @@ export function getVisualConfigValidationErrors(
 
 function deleteLegacyApiKeysProvider(doc: YamlDocument): void {
   if (docHas(doc, ['auth', 'providers', 'config-api-key', 'api-key-entries'])) {
-    doc.deleteIn(['auth', 'providers', 'config-api-key', 'api-key-entries']);
+    safeDeleteIn(doc, ['auth', 'providers', 'config-api-key', 'api-key-entries']);
   }
   if (docHas(doc, ['auth', 'providers', 'config-api-key', 'api-keys'])) {
-    doc.deleteIn(['auth', 'providers', 'config-api-key', 'api-keys']);
+    safeDeleteIn(doc, ['auth', 'providers', 'config-api-key', 'api-keys']);
   }
   deleteIfMapEmpty(doc, ['auth', 'providers', 'config-api-key']);
   deleteIfMapEmpty(doc, ['auth', 'providers']);
@@ -1465,11 +1497,11 @@ export function useVisualConfig(runtime: VisualConfigRuntime = {}) {
       const deletePathPreservingMergeOverride = (p: YamlPath) => {
         materializeParents(p);
         if (yamlMapHasMergeKey(containerNodeFor(p)) && effectiveHas(p)) {
-          doc.setIn(p, null);
+          safeSetIn(doc, p, null);
           return;
         }
         if (docHas(doc, p)) {
-          doc.deleteIn(p);
+          safeDeleteIn(doc, p);
           pruneEmptyParents(p);
         }
       };
@@ -1513,20 +1545,20 @@ export function useVisualConfig(runtime: VisualConfigRuntime = {}) {
       const setCompatValue = (path: YamlPath, value: unknown) => {
         const target = mappedPath(path);
         ensureParents(target);
-        doc.setIn(target, value);
+        safeSetIn(doc, target, value);
         dropCompatibilityAlternatives(path, target);
       };
       const setCompatBoolean = (path: YamlPath, value: boolean) => {
         const target = mappedPath(path);
         if (useV8Layout && !pathsEqual(target, path)) {
           ensureParents(target);
-          doc.setIn(target, value);
+          safeSetIn(doc, target, value);
           dropCompatibilityAlternatives(path, target);
           return;
         }
         if (!value && hasCompat(path)) {
           ensureParents(target);
-          doc.setIn(target, false);
+          safeSetIn(doc, target, false);
           dropCompatibilityAlternatives(path, target);
           return;
         }
@@ -1539,14 +1571,14 @@ export function useVisualConfig(runtime: VisualConfigRuntime = {}) {
         if (useV8Layout && !pathsEqual(target, path)) {
           if (safe.trim() !== '' || hasCompat(path)) {
             ensureParents(target);
-            doc.setIn(target, safe);
+            safeSetIn(doc, target, safe);
           }
           dropCompatibilityAlternatives(path, target);
           return;
         }
         if (safe.trim() === '' && hasCompat(path)) {
           ensureParents(target);
-          doc.setIn(target, '');
+          safeSetIn(doc, target, '');
           dropCompatibilityAlternatives(path, target);
           return;
         }
@@ -1565,7 +1597,7 @@ export function useVisualConfig(runtime: VisualConfigRuntime = {}) {
         const parsed = Number(trimmed);
         if (!Number.isFinite(parsed)) return;
         ensureParents(target);
-        doc.setIn(target, parsed);
+        safeSetIn(doc, target, parsed);
         dropCompatibilityAlternatives(path, target);
       };
       const setCompatDisableImageGeneration = (
@@ -1575,7 +1607,8 @@ export function useVisualConfig(runtime: VisualConfigRuntime = {}) {
         const target = mappedPath(path);
         if (useV8Layout && !pathsEqual(target, path)) {
           ensureParents(target);
-          doc.setIn(
+          safeSetIn(
+            doc,
             target,
             value === 'chat' || value === 'passthrough'
               ? value
@@ -1588,7 +1621,7 @@ export function useVisualConfig(runtime: VisualConfigRuntime = {}) {
         }
         if (value === 'false' && hasCompat(path)) {
           ensureParents(target);
-          doc.setIn(target, false);
+          safeSetIn(doc, target, false);
           dropCompatibilityAlternatives(path, target);
           return;
         }
@@ -2022,7 +2055,13 @@ export function useVisualConfig(runtime: VisualConfigRuntime = {}) {
           deleteCompatIfMapEmpty(['payload']);
         }
 
-      return doc.toString({ indent: 2, lineWidth: 120, minContentWidth: 0 });
+      const output = doc.toString({ indent: 2, lineWidth: 120, minContentWidth: 0 });
+      const reparsed = parseDocument(output, YAML_EFFECTIVE_PARSE_OPTIONS);
+      if (reparsed.errors.length > 0) {
+        throw new Error(reparsed.errors[0]?.message ?? 'Generated invalid YAML');
+      }
+      parseYaml(output, YAML_EFFECTIVE_PARSE_OPTIONS);
+      return output;
     },
     [codexIdentityConfuseSupported, dirtyFields, visualValues]
   );

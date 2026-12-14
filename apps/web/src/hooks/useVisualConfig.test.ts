@@ -1879,4 +1879,123 @@ describe('useVisualConfig', () => {
     expect(harness.getCurrent().visualValues.redisUsageQueueRetentionSeconds).toBe('');
     harness.unmount();
   });
+
+  it('detaches scalar anchors on in-place mutation so sibling aliases keep their original values', () => {
+    const harness = mountUseVisualConfig();
+    const yaml = [
+      'observability:',
+      '  logs:',
+      '    debug: &flag false',
+      '    request-log: *flag',
+      '',
+    ].join('\n');
+
+    act(() => {
+      expect(harness.getCurrent().loadVisualValuesFromYaml(yaml).ok).toBe(true);
+    });
+    expect(harness.getCurrent().visualValues.debug).toBe(false);
+    expect(harness.getCurrent().visualValues.requestLog).toBe(false);
+
+    act(() => {
+      harness.getCurrent().setVisualValues({ debug: true });
+    });
+
+    const updated = harness.getCurrent().applyVisualChangesToYaml(yaml);
+    const effective = parseYaml(updated, { merge: true }) as {
+      observability?: { logs?: { debug?: boolean; 'request-log'?: boolean } };
+    };
+    expect(effective.observability?.logs?.debug).toBe(true);
+    expect(effective.observability?.logs?.['request-log']).toBe(false);
+
+    // Subsequent edit on the same anchored config should also succeed cleanly.
+    act(() => {
+      expect(harness.getCurrent().loadVisualValuesFromYaml(updated).ok).toBe(true);
+    });
+    expect(harness.getCurrent().visualValues.debug).toBe(true);
+    expect(harness.getCurrent().visualValues.requestLog).toBe(false);
+
+    act(() => {
+      harness.getCurrent().setVisualValues({ requestLog: true });
+    });
+    const updatedAgain = harness.getCurrent().applyVisualChangesToYaml(updated);
+    const effectiveAgain = parseYaml(updatedAgain, { merge: true }) as {
+      observability?: { logs?: { debug?: boolean; 'request-log'?: boolean } };
+    };
+    expect(effectiveAgain.observability?.logs?.debug).toBe(true);
+    expect(effectiveAgain.observability?.logs?.['request-log']).toBe(true);
+    harness.unmount();
+  });
+
+  it('preserves alias integrity when migrating and deleting a historical root field with an anchor', () => {
+    const harness = mountUseVisualConfig();
+    const yaml = [
+      'server:',
+      '  port: 8317',
+      'debug: &flag false',
+      'request-log: *flag',
+      '',
+    ].join('\n');
+
+    act(() => {
+      expect(harness.getCurrent().loadVisualValuesFromYaml(yaml).ok).toBe(true);
+    });
+    expect(harness.getCurrent().visualValues.debug).toBe(false);
+    expect(harness.getCurrent().visualValues.requestLog).toBe(false);
+
+    act(() => {
+      harness.getCurrent().setVisualValues({ debug: true });
+    });
+
+    const updated = harness.getCurrent().applyVisualChangesToYaml(yaml);
+    const effective = parseYaml(updated, { merge: true }) as {
+      observability?: { logs?: { debug?: boolean } };
+      debug?: unknown;
+      'request-log'?: boolean;
+    };
+    expect(effective.observability?.logs?.debug).toBe(true);
+    expect(effective.debug).toBeUndefined();
+    expect(effective['request-log']).toBe(false);
+    harness.unmount();
+  });
+
+  it('preserves anchored collections and empty-pruned parents referenced by external aliases', () => {
+    const harness = mountUseVisualConfig();
+    const yaml = [
+      'access:',
+      '  api-keys: &client_keys',
+      '    - sk-old-1',
+      'backup-api-keys: *client_keys',
+      'observability:',
+      '  logs: &logs_block',
+      '    logs-max-total-size-mb: 100',
+      'backup-logs: *logs_block',
+      '',
+    ].join('\n');
+
+    act(() => {
+      expect(harness.getCurrent().loadVisualValuesFromYaml(yaml).ok).toBe(true);
+    });
+    expect(harness.getCurrent().visualValues.apiKeysText).toBe('sk-old-1');
+    expect(harness.getCurrent().visualValues.logsMaxTotalSizeMb).toBe('100');
+
+    act(() => {
+      harness.getCurrent().setVisualValues({
+        apiKeysText: 'sk-new-1\nsk-new-2',
+        logsMaxTotalSizeMb: '',
+      });
+    });
+
+    const updated = harness.getCurrent().applyVisualChangesToYaml(yaml);
+    const effective = parseYaml(updated, { merge: true }) as {
+      access?: { 'api-keys'?: string[] };
+      'backup-api-keys'?: string[];
+      observability?: unknown;
+      'backup-logs'?: Record<string, unknown>;
+    };
+    expect(effective.access?.['api-keys']).toEqual(['sk-new-1', 'sk-new-2']);
+    expect(effective['backup-api-keys']).toEqual(['sk-old-1']);
+    expect(effective.observability).toBeUndefined();
+    expect(effective['backup-logs']).toEqual({ 'logs-max-total-size-mb': 100 });
+    harness.unmount();
+  });
 });
