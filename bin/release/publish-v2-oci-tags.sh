@@ -1,10 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Manage immutable exact-version tags, rerun reuse, and post-publication
-# floating beta/beta-full aliases for v2 Beta Embedded OCI images across
-# ghcr.io/cpamp-hq/cpamp, docker.io/seakee/cpamp, and transitional
-# docker.io/seakee/cpa-manager-plus (never touching 1.x :latest/:1/:1.x).
+# Manage immutable exact-version tags, rerun reuse, digest-preserving recovery,
+# absent-tag probing, and post-publication floating beta/beta-full aliases for
+# v2 Beta Embedded OCI images across ghcr.io/cpamp-hq/cpamp,
+# docker.io/seakee/cpamp, and transitional docker.io/seakee/cpa-manager-plus
+# (never touching 1.x :latest/:1/:1.x).
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --reconcile-beta-aliases)
+      REGISTRY_OPERATION=aliases
+      shift
+      ;;
+    *)
+      echo "STOP: unknown argument: $1" >&2
+      exit 1
+      ;;
+  esac
+done
 
 : "${RELEASE_TAG:?RELEASE_TAG is required}"
 : "${VERSION_TAG:?VERSION_TAG is required}"
@@ -42,7 +56,13 @@ fi
 candidate_dir="${RUNNER_TEMP}/v2-embedded-candidate"
 pairing_file="${candidate_dir}/embedded-release-pairing.json"
 case "${REGISTRY_OPERATION}" in
-  publish) ;;
+  publish|recover)
+    if [ ! -s "${pairing_file}" ]; then
+      echo "STOP: missing verified pairing file for ${REGISTRY_OPERATION}: ${pairing_file}" >&2
+      exit 1
+    fi
+    ;;
+  probe-absent) ;;
   reuse|aliases)
     mkdir -p "${candidate_dir}"
     release_json="${RUNNER_TEMP}/v2-published-release.json"
@@ -78,32 +98,36 @@ case "${REGISTRY_OPERATION}" in
     ;;
 esac
 
-jq -e --arg version "${VERSION_TAG}" --arg sha "${GITHUB_SHA}" '
-  .schema_version == 2 and
-  (.version == $version or .version == ("v" + $version)) and
-  .source_commit == $sha and
-  .platforms == ["linux/amd64", "linux/arm64"] and
-  (.images | type == "object" and (keys | sort == ["full", "slim"])) and
-  (.images as $imgs |
-    ["slim", "full"] | all(
-      . as $role |
-      ($imgs[$role].manifest_digest | strings | test("^sha256:[0-9a-f]{64}$")) and
-      ($imgs[$role].platforms | type == "object" and (keys | sort == ["linux/amd64", "linux/arm64"])) and
-      ($imgs[$role].platforms["linux/amd64"].manifest_digest | strings | test("^sha256:[0-9a-f]{64}$")) and
-      ($imgs[$role].platforms["linux/arm64"].manifest_digest | strings | test("^sha256:[0-9a-f]{64}$")) and
-      ($imgs[$role].platforms["linux/amd64"].manifest_digest != $imgs[$role].platforms["linux/arm64"].manifest_digest)
-    )
-  ) and
-  .images.slim.manifest_digest != .images.full.manifest_digest and
-  .images.slim.platforms["linux/amd64"].manifest_digest != .images.full.platforms["linux/amd64"].manifest_digest and
-  .images.slim.platforms["linux/arm64"].manifest_digest != .images.full.platforms["linux/arm64"].manifest_digest
-' "${pairing_file}" > /dev/null
-slim_digest="$(jq -er '.images.slim.manifest_digest' "${pairing_file}")"
-full_digest="$(jq -er '.images.full.manifest_digest' "${pairing_file}")"
-if ! [[ "${slim_digest}" =~ ^sha256:[0-9a-f]{64}$ && "${full_digest}" =~ ^sha256:[0-9a-f]{64}$ ]] ||
-   [ "${slim_digest}" = "${full_digest}" ]; then
-  echo "STOP: invalid or non-distinct manifest digests in ${pairing_file}" >&2
-  exit 1
+slim_digest=""
+full_digest=""
+if [ "${REGISTRY_OPERATION}" != probe-absent ]; then
+  jq -e --arg version "${VERSION_TAG}" --arg sha "${GITHUB_SHA}" '
+    .schema_version == 2 and
+    (.version == $version or .version == ("v" + $version)) and
+    .source_commit == $sha and
+    .platforms == ["linux/amd64", "linux/arm64"] and
+    (.images | type == "object" and (keys | sort == ["full", "slim"])) and
+    (.images as $imgs |
+      ["slim", "full"] | all(
+        . as $role |
+        ($imgs[$role].manifest_digest | strings | test("^sha256:[0-9a-f]{64}$")) and
+        ($imgs[$role].platforms | type == "object" and (keys | sort == ["linux/amd64", "linux/arm64"])) and
+        ($imgs[$role].platforms["linux/amd64"].manifest_digest | strings | test("^sha256:[0-9a-f]{64}$")) and
+        ($imgs[$role].platforms["linux/arm64"].manifest_digest | strings | test("^sha256:[0-9a-f]{64}$")) and
+        ($imgs[$role].platforms["linux/amd64"].manifest_digest != $imgs[$role].platforms["linux/arm64"].manifest_digest)
+      )
+    ) and
+    .images.slim.manifest_digest != .images.full.manifest_digest and
+    .images.slim.platforms["linux/amd64"].manifest_digest != .images.full.platforms["linux/amd64"].manifest_digest and
+    .images.slim.platforms["linux/arm64"].manifest_digest != .images.full.platforms["linux/arm64"].manifest_digest
+  ' "${pairing_file}" > /dev/null
+  slim_digest="$(jq -er '.images.slim.manifest_digest' "${pairing_file}")"
+  full_digest="$(jq -er '.images.full.manifest_digest' "${pairing_file}")"
+  if ! [[ "${slim_digest}" =~ ^sha256:[0-9a-f]{64}$ && "${full_digest}" =~ ^sha256:[0-9a-f]{64}$ ]] ||
+     [ "${slim_digest}" = "${full_digest}" ]; then
+    echo "STOP: invalid or non-distinct manifest digests in ${pairing_file}" >&2
+    exit 1
+  fi
 fi
 
 if ! command -v skopeo >/dev/null 2>&1; then
@@ -166,6 +190,47 @@ remote_digest() {
 }
 
 repos=(ghcr.io/cpamp-hq/cpamp docker.io/seakee/cpamp docker.io/seakee/cpa-manager-plus)
+if [ "${REGISTRY_OPERATION}" = probe-absent ]; then
+  for repo in "${repos[@]}"; do
+    for exact_tag in "${VERSION_TAG}" "${VERSION_TAG}-full"; do
+      dest="${repo}:${exact_tag}"
+      rc=0
+      actual="$(remote_digest "${dest}")" || rc=$?
+      if [ "${rc}" -eq 3 ]; then
+        echo "Confirmed absent: ${dest}"
+      elif [ "${rc}" -eq 0 ]; then
+        echo "STOP: immutable exact tag ${dest} already exists (${actual}) without verified failed-run pairing evidence; refusing non-reproducible rebuild" >&2
+        exit 1
+      else
+        echo "STOP: unable to prove immutable tag state for ${dest} (exit ${rc})" >&2
+        exit 1
+      fi
+    done
+  done
+  echo "Confirmed all six exact-version v2 Beta tags are absent."
+  exit 0
+fi
+
+if [ "${REGISTRY_OPERATION}" = aliases ]; then
+  # Verify every exact target tag exists with the exact published digest before
+  # mutating any floating :beta / :beta-full alias.
+  for repo in "${repos[@]}"; do
+    for exact_spec in "slim:${VERSION_TAG}:${slim_digest}" "full:${VERSION_TAG}-full:${full_digest}"; do
+      role="${exact_spec%%:*}"
+      rest="${exact_spec#*:}"
+      exact_tag="${rest%%:*}"
+      expected_digest="${rest#*:}"
+      exact_ref="${repo}:${exact_tag}"
+      rc=0
+      actual="$(remote_digest "${exact_ref}")" || rc=$?
+      if [ "${rc}" -ne 0 ] || [ "${actual}" != "${expected_digest}" ]; then
+        echo "STOP: exact ${role} tag ${exact_ref} failed preflight before alias reconciliation (exit ${rc}, actual=${actual:-missing}, expected=${expected_digest})" >&2
+        exit 1
+      fi
+    done
+  done
+fi
+
 slim_tag="${VERSION_TAG}"
 full_tag="${VERSION_TAG}-full"
 slim_source="oci-archive:${candidate_dir}/slim.oci.tar"
@@ -180,12 +245,18 @@ elif [ "${REGISTRY_OPERATION}" = publish ]; then
   test -s "${full_source#oci-archive:}"
 fi
 
-targets=() digests=() sources=() writes=()
+targets=() digests=() sources=() roles=() target_repos=() writes=()
 for repo in "${repos[@]}"; do
   targets+=("${repo}:${slim_tag}" "${repo}:${full_tag}")
   digests+=("${slim_digest}" "${full_digest}")
   sources+=("${slim_source}" "${full_source}")
+  roles+=(slim full)
+  target_repos+=("${repo}" "${repo}")
 done
+
+found_count=0
+slim_verified_source=""
+full_verified_source=""
 
 # Preflight every immutable destination before issuing even one copy.
 for i in "${!targets[@]}"; do
@@ -207,8 +278,14 @@ for i in "${!targets[@]}"; do
       echo "STOP: immutable tag ${dest} has ${actual}, expected ${digests[i]}" >&2
       exit 1
     fi
+    found_count=$((found_count + 1))
+    if [ "${roles[i]}" = slim ] && [ -z "${slim_verified_source}" ]; then
+      slim_verified_source="docker://${target_repos[i]}@${slim_digest}"
+    elif [ "${roles[i]}" = full ] && [ -z "${full_verified_source}" ]; then
+      full_verified_source="docker://${target_repos[i]}@${full_digest}"
+    fi
     echo "Immutable tag ${dest} already matches ${actual}; not writing it."
-  elif [ "${rc}" -eq 3 ] && [ "${REGISTRY_OPERATION}" = publish ]; then
+  elif [ "${rc}" -eq 3 ] && { [ "${REGISTRY_OPERATION}" = publish ] || [ "${REGISTRY_OPERATION}" = recover ]; }; then
     writes+=("${i}")
   else
     echo "STOP: unable to prove immutable tag state for ${dest} (exit ${rc})" >&2
@@ -219,6 +296,42 @@ done
 if [ "${REGISTRY_OPERATION}" = reuse ]; then
   echo "Verified all six published exact-version tags; reusing release assets without writes."
   exit 0
+fi
+
+if [ "${REGISTRY_OPERATION}" = recover ]; then
+  if [ "${#writes[@]}" -eq 0 ]; then
+    if [ -n "${OCI_RECOVERY_STATUS_FILE:-}" ]; then
+      printf 'reused\n' > "${OCI_RECOVERY_STATUS_FILE}"
+    fi
+    echo "Verified all six published exact-version tags against failed-run pairing; reusing without rebuild or writes."
+    exit 0
+  fi
+  if [ "${found_count}" -eq 0 ]; then
+    if [ "${ALLOW_REBUILD_WHEN_ALL_ABSENT:-false}" = "true" ]; then
+      if [ -n "${OCI_RECOVERY_STATUS_FILE:-}" ]; then
+        printf 'all_absent\n' > "${OCI_RECOVERY_STATUS_FILE}"
+      fi
+      echo "All six exact-version tags are absent; caller may run a single fresh OCI build from immutable commit."
+      exit 0
+    fi
+    echo "STOP: all six exact-version tags are absent for failed-run pairing and fresh rebuild is not permitted" >&2
+    exit 1
+  fi
+  for i in ${writes[@]+"${writes[@]}"}; do
+    if [ "${roles[i]}" = slim ]; then
+      if [ -z "${slim_verified_source}" ]; then
+        echo "STOP: partial OCI publication lacks a verified registry source for missing slim tag ${targets[i]}; refusing non-reproducible rebuild over already-published exact tags" >&2
+        exit 1
+      fi
+      sources[i]="${slim_verified_source}"
+    else
+      if [ -z "${full_verified_source}" ]; then
+        echo "STOP: partial OCI publication lacks a verified registry source for missing full tag ${targets[i]}; refusing non-reproducible rebuild over already-published exact tags" >&2
+        exit 1
+      fi
+      sources[i]="${full_verified_source}"
+    fi
+  done
 fi
 
 legacy_latest_ref=docker.io/seakee/cpa-manager-plus:latest
@@ -240,5 +353,8 @@ post_latest_digest="$(remote_digest "${legacy_latest_ref}")"
 if [ "${post_latest_digest}" != "${pre_latest_digest}" ]; then
   echo "STOP: ${legacy_latest_ref} changed (${pre_latest_digest} -> ${post_latest_digest})" >&2
   exit 1
+fi
+if [ "${REGISTRY_OPERATION}" = recover ] && [ -n "${OCI_RECOVERY_STATUS_FILE:-}" ]; then
+  printf 'recovered_by_digest\n' > "${OCI_RECOVERY_STATUS_FILE}"
 fi
 echo "Verified all six v2 Beta targets (${REGISTRY_OPERATION}); ${legacy_latest_ref} stayed at ${post_latest_digest}."

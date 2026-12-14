@@ -89,7 +89,7 @@ jobs:
           process.stdout.write(v2ReleaseLinePolicy(process.argv[2]).channel);
           NODE
           )"
-            if [ "${channel}" != "beta" ]; then
+            if [ "${channel}" != "beta" ] && [ "${dry_run}" != "true" ]; then
               echo "v2 release publishing only allows v2.x.y-beta.N tags; v2 Stable and RC remain fail-closed" >&2
               exit 1
             fi
@@ -99,7 +99,7 @@ jobs:
             exit 1
           fi
           if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${EVENT_REF}" != "refs/heads/main" ]; then
-            if [ "${EVENT_REF}" != "refs/heads/v2" ] || [ "${dry_run}" != "true" ] || [ "${release_major}" != "2" ]; then
+            if [ "${EVENT_REF}" != "refs/heads/v2" ] || [ "${dry_run}" != "true" ] || [ "${release_major}" != "2" ] || [ "${channel}" != "beta" ]; then
               echo "Release dispatch requires main, or v2 for a v2 Beta dry-run only." >&2
               exit 1
             fi
@@ -138,6 +138,7 @@ jobs:
           RELEASE_SHA: ${{ github.sha }}
           DRY_RUN: ${{ steps.context.outputs.dry_run }}
           RELEASE_MAJOR: ${{ steps.context.outputs.release_major }}
+          RELEASE_CHANNEL: ${{ steps.context.outputs.channel }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -euo pipefail
@@ -152,13 +153,18 @@ jobs:
           fi
           if [ "${RELEASE_MAJOR}" = "2" ]; then
             # Resolve source from the same stage policy used by the context and
-            # topology validator. The Beta-only publication gate above remains closed.
+            # topology validator. Live RC/Stable publication remains fail-closed.
             v2_source_ref="$(node --input-type=module - "${RELEASE_TAG}" <<'NODE'
           import { v2ReleaseLinePolicy } from './bin/release/release-line-policy.mjs';
-          process.stdout.write(v2ReleaseLinePolicy(process.argv[2]).sourceRef);
+          const policy = v2ReleaseLinePolicy(process.argv[2]);
+          process.stderr.write(`v2 policy: ${JSON.stringify(policy)}\n`);
+          process.stdout.write(policy.sourceRef);
           NODE
           )"
             validation_args+=(--allow-v2-beta --v2-ref "${v2_source_ref}")
+            if [ "${DRY_RUN}" = "true" ] && [ "${RELEASE_CHANNEL}" != "beta" ]; then
+              validation_args+=(--allow-v2-channel-dry-run)
+            fi
             if [ "${DRY_RUN}" != "true" ] && [ "${RUN_ATTEMPT}" -gt 1 ]; then
               validation_args+=(--allow-v2-ancestor)
             fi
@@ -207,6 +213,9 @@ jobs:
             notes_args=(--tag "${RELEASE_TAG}" --mode notes --allow-v2-beta)
             if [ "${DRY_RUN}" = "true" ]; then
               notes_args+=(--dry-run)
+              if [ "${RELEASE_CHANNEL}" != "beta" ]; then
+                notes_args+=(--allow-v2-channel-dry-run)
+              fi
             fi
             node bin/release/validate-release.mjs "${notes_args[@]}"
           fi
@@ -214,6 +223,7 @@ jobs:
         env:
           VERSION: ${{ needs.preflight.outputs.release_tag }}
           DRY_RUN: ${{ needs.preflight.outputs.dry_run }}
+          RELEASE_CHANNEL: ${{ needs.preflight.outputs.channel }}
       - name: Build native release packages
         run: |
           set -euo pipefail
@@ -847,16 +857,6 @@ jobs:
             --verify-compose "${candidate_dir}/docker-compose.v2-embedded.yml" \
             --verify-pairing "${candidate_dir}/embedded-release-pairing.json"
 
-      - name: Publish or reuse immutable v2 Beta image tags
-        if: env.RELEASE_MAJOR == '2' && env.DRY_RUN != 'true'
-        shell: bash
-        env:
-          GHCR_USERNAME: ${{ github.actor }}
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-        run: bash bin/release/publish-v2-oci-tags.sh
-
       - name: Upload Embedded candidate evidence
         if: env.RELEASE_MAJOR == '2' && (env.DRY_RUN == 'true' || needs.inspect_github_release.outputs.state != 'artifact')
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -869,6 +869,16 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 7
+
+      - name: Publish or reuse immutable v2 Beta image tags
+        if: env.RELEASE_MAJOR == '2' && env.DRY_RUN != 'true'
+        shell: bash
+        env:
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: bash bin/release/publish-v2-oci-tags.sh
 
       - name: Upload reused Embedded release pairing
         if: env.RELEASE_MAJOR == '2' && env.DRY_RUN != 'true' && needs.inspect_github_release.outputs.state == 'artifact'
@@ -923,6 +933,7 @@ jobs:
       state: ${{ steps.v2_release_state.outputs.state }}
     env:
       RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+      RELEASE_CHANNEL: ${{ needs.preflight.outputs.channel }}
       DRY_RUN: ${{ needs.preflight.outputs.dry_run }}
       EPHEMERAL_SLOT_KEY: ${{ needs.build_release_assets.outputs.ephemeral_slot_key }}
     steps:
@@ -966,6 +977,9 @@ jobs:
           mode_flags=(--dry-run false --allow-v2-beta)
           if [ "${DRY_RUN}" = "true" ]; then
             mode_flags=(--dry-run --allow-v2-beta)
+            if [ "${RELEASE_CHANNEL}" != "beta" ]; then
+              mode_flags+=(--allow-v2-channel-dry-run)
+            fi
             if [ "${EPHEMERAL_SLOT_KEY:-false}" = "true" ]; then
               ephemeral_slot_args+=(--allow-ephemeral-slot-key --slot-public-key "${RUNNER_TEMP}/ephemeral-slot-signing-key.pub.json")
             fi
@@ -1044,12 +1058,24 @@ jobs:
           if [ "${DRY_RUN}" = "true" ] && [ "${EPHEMERAL_SLOT_KEY:-false}" = "true" ]; then
             ephemeral_slot_args+=(--allow-ephemeral-slot-key --slot-public-key "${RUNNER_TEMP}/ephemeral-slot-signing-key.pub.json")
           fi
-          node bin/release/publish-update-index.mjs --dry-run --allow-v2-beta-dry-run \
-            ${ephemeral_slot_args[@]+"${ephemeral_slot_args[@]}"} \
-            --candidate dist/release/release-info.json --candidate-assets-dir dist/release \
-            > "${RUNNER_TEMP}/versions.json"
+          if [ "${RELEASE_CHANNEL}" = "beta" ]; then
+            node bin/release/publish-update-index.mjs --dry-run --allow-v2-beta-dry-run \
+              --v2-channel beta \
+              ${ephemeral_slot_args[@]+"${ephemeral_slot_args[@]}"} \
+              --candidate dist/release/release-info.json --candidate-assets-dir dist/release \
+              --plan-output "${RUNNER_TEMP}/v2-channel-plan.json" \
+              > "${RUNNER_TEMP}/versions.json"
+          else
+            node bin/release/publish-update-index.mjs --dry-run --allow-v2-channel-dry-run \
+              --v2-channel "${RELEASE_CHANNEL}" \
+              ${ephemeral_slot_args[@]+"${ephemeral_slot_args[@]}"} \
+              --candidate dist/release/release-info.json --candidate-assets-dir dist/release \
+              --plan-output "${RUNNER_TEMP}/v2-channel-plan.json" \
+              > "${RUNNER_TEMP}/versions.json"
+          fi
           test -s "${RUNNER_TEMP}/v2-asset-verification.json"
           test -s "${RUNNER_TEMP}/versions.json"
+          test -s "${RUNNER_TEMP}/v2-channel-plan.json"
 
       - name: Upload v2 dry-run bundle and channel evidence
         if: env.DRY_RUN == 'true'
@@ -1059,6 +1085,7 @@ jobs:
           path: |
             dist/release
             ${{ runner.temp }}/versions.json
+            ${{ runner.temp }}/v2-channel-plan.json
             ${{ runner.temp }}/v2-asset-verification.json
           if-no-files-found: error
           retention-days: 7
@@ -1521,12 +1548,13 @@ jobs:
     uses: ./.github/workflows/update-index-publish.yml
     with:
       allow_v2_beta: ${{ needs.preflight.outputs.release_major == '2' }}
+      v2_channel: ${{ needs.preflight.outputs.release_major == '2' && needs.preflight.outputs.channel || '' }}
     secrets: inherit
 
   reconcile_v2_beta_aliases:
     name: Reconcile v2 Beta image aliases
     needs: [preflight, publish_github_release, publish_update_index]
-    if: needs.preflight.outputs.release_major == '2' && needs.preflight.outputs.dry_run != 'true'
+    if: needs.preflight.outputs.release_major == '2' && needs.preflight.outputs.channel == 'beta' && needs.preflight.outputs.dry_run != 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
