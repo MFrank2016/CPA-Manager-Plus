@@ -35,7 +35,12 @@ vi.mock('./client', () => ({
   }),
 }));
 
-import { applyAuthFileFieldsPatchToRecord, authFilesApi } from './authFiles';
+import {
+  applyAuthFileFieldsPatchToRecord,
+  assertValidAuthFilesResponse,
+  authFilesApi,
+  isValidAuthFilesResponse,
+} from './authFiles';
 import { sha256RawTextHex } from '@/utils/apiKeyHash';
 
 beforeEach(() => {
@@ -431,12 +436,87 @@ describe('authFilesApi list normalization', () => {
     expect(mocks.get).toHaveBeenCalledTimes(1);
   });
 
-  it('returns an empty array for blank lookup names and null payloads', async () => {
+  it('returns an empty array for blank lookup names and valid empty payloads', async () => {
     await expect(authFilesApi.lookup({ name: '   ' })).resolves.toEqual([]);
     expect(mocks.get).not.toHaveBeenCalled();
 
-    mocks.get.mockResolvedValueOnce(null);
+    mocks.get.mockResolvedValueOnce({ files: [] });
     await expect(authFilesApi.lookup({ name: 'shared.json' })).resolves.toEqual([]);
+  });
+
+  it.each([
+    null,
+    undefined,
+    '',
+    'bad',
+    123,
+    true,
+    [],
+    {},
+    { files: null },
+    { files: undefined },
+    { files: 'bad' },
+    { files: {} },
+    { files: 123 },
+    { files: [null] },
+    { files: [[]] },
+    { files: [{ name: 'shared.json' }, 'bad'] },
+  ])(
+    'rejects malformed list, listStrict, and lookup payload %j without treating it as empty',
+    async (payload) => {
+      expect(isValidAuthFilesResponse(payload)).toBe(false);
+      expect(() => assertValidAuthFilesResponse(payload)).toThrow(
+        'Invalid auth-files list response'
+      );
+
+      mocks.get.mockResolvedValueOnce(payload);
+      await expect(authFilesApi.list()).rejects.toThrow('Invalid auth-files list response');
+
+      mocks.get.mockResolvedValueOnce(payload);
+      await expect(authFilesApi.lookup({ name: 'shared.json' })).rejects.toThrow(
+        'Invalid auth-files lookup response'
+      );
+
+      mocks.get.mockResolvedValueOnce(payload);
+      await expect(authFilesApi.listStrict()).rejects.toThrow('Invalid auth-files list response');
+    }
+  );
+
+  it('validates listStrict responses across v8 /credentials and v0 /auth-files fallback', async () => {
+    expect(isValidAuthFilesResponse({ files: [] })).toBe(true);
+    expect(isValidAuthFilesResponse({ files: [{ name: 'shared.json' }] })).toBe(true);
+
+    mocks.get.mockResolvedValueOnce({ files: [] });
+    await expect(authFilesApi.list()).resolves.toEqual({ files: [], total: 0 });
+
+    mocks.get.mockResolvedValueOnce({ files: [] });
+    await expect(authFilesApi.listStrict()).resolves.toEqual({ files: [], total: 0 });
+    const requestScope = {
+      apiBase: 'http://legacy-cpa.local:8317',
+      managementKey: 'legacy-key',
+    };
+    mocks.get
+      .mockRejectedValueOnce(Object.assign(new Error('Not Found'), { status: 404 }))
+      .mockResolvedValueOnce({ files: [{ name: 'legacy.json', type: 'codex' }] });
+    const fallback = await authFilesApi.listStrict(requestScope);
+    expect(fallback.files.map((item) => item.name)).toEqual(['legacy.json']);
+
+    mocks.get
+      .mockRejectedValueOnce(Object.assign(new Error('Method Not Allowed'), { status: 405 }))
+      .mockResolvedValueOnce({});
+    await expect(authFilesApi.listStrict(requestScope)).rejects.toThrow(
+      'Invalid auth-files list response'
+    );
+
+    mocks.get
+      .mockRejectedValueOnce(Object.assign(new Error('Not Found'), { status: 404 }))
+      .mockResolvedValueOnce(null);
+    await expect(authFilesApi.lookup({ name: 'legacy.json' }, requestScope)).rejects.toThrow(
+      'Invalid auth-files lookup response'
+    );
+
+    mocks.get.mockRejectedValueOnce(Object.assign(new Error('Unauthorized'), { status: 401 }));
+    await expect(authFilesApi.listStrict()).rejects.toThrow('Unauthorized');
   });
 
   it('preserves same-name auth file rows when authIndex differs', async () => {

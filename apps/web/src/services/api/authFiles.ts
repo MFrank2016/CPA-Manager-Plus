@@ -538,8 +538,34 @@ const mergeAuthFileEntries = (entries: AuthFileEntry[]): AuthFileEntry => {
   return merged;
 };
 
-const dedupeAuthFilesResponse = (payload: AuthFilesResponse): AuthFilesResponse => {
-  const files = Array.isArray(payload?.files) ? payload.files : [];
+export const AUTH_FILES_INVALID_LOOKUP_RESPONSE_ERROR = 'Invalid auth-files lookup response';
+export const AUTH_FILES_INVALID_LIST_RESPONSE_ERROR = 'Invalid auth-files list response';
+
+const isPlainAuthFileRecord = (value: unknown): value is Record<string, unknown> =>
+  Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
+export const isValidAuthFilesResponse = (payload: unknown): payload is AuthFilesResponse => {
+  if (!isPlainAuthFileRecord(payload)) return false;
+  if (!Array.isArray(payload.files)) return false;
+  return payload.files.every((entry) => isPlainAuthFileRecord(entry));
+};
+
+export const assertValidAuthFilesResponse = (
+  payload: unknown,
+  message = AUTH_FILES_INVALID_LIST_RESPONSE_ERROR
+): AuthFilesResponse => {
+  if (!isValidAuthFilesResponse(payload)) {
+    throw new Error(message);
+  }
+  return payload;
+};
+
+const dedupeAuthFilesResponse = (
+  payload: unknown,
+  invalidMessage = AUTH_FILES_INVALID_LIST_RESPONSE_ERROR
+): AuthFilesResponse => {
+  const validPayload = assertValidAuthFilesResponse(payload, invalidMessage);
+  const files = validPayload.files;
   const grouped = new Map<string, AuthFileEntry[]>();
 
   files.forEach((entry) => {
@@ -570,7 +596,7 @@ const dedupeAuthFilesResponse = (payload: AuthFilesResponse): AuthFilesResponse 
   });
 
   return {
-    ...payload,
+    ...validPayload,
     files: normalizedFiles,
     total: normalizedFiles.length,
   };
@@ -1174,7 +1200,7 @@ const buildAuthFileStatusPayload = (
 const readAuthFilesEndpoint = async (
   requestScope?: AuthFilesApiRequestScope,
   params?: Record<string, string>
-): Promise<AuthFilesResponse> => {
+): Promise<unknown> => {
   const v8Config: ScopedApiRequestConfig = {
     ...(requestScope
       ? createScopedV8ApiRequestConfig(requestScope)
@@ -1204,7 +1230,12 @@ const readAuthFilesEndpoint = async (
 export const authFilesApi = {
   list: async (requestScope?: AuthFilesApiRequestScope) => {
     const response = await readAuthFilesEndpoint(requestScope);
-    return dedupeAuthFilesResponse(response);
+    return dedupeAuthFilesResponse(response, AUTH_FILES_INVALID_LIST_RESPONSE_ERROR);
+  },
+
+  listStrict: async (requestScope?: AuthFilesApiRequestScope) => {
+    const response = await readAuthFilesEndpoint(requestScope);
+    return dedupeAuthFilesResponse(response, AUTH_FILES_INVALID_LIST_RESPONSE_ERROR);
   },
 
   lookup: async (
@@ -1222,9 +1253,10 @@ export const authFilesApi = {
       ...(authIndex ? { auth_index: authIndex } : {}),
     };
     const response = await readAuthFilesEndpoint(requestScope, params);
+    const normalized = dedupeAuthFilesResponse(response, AUTH_FILES_INVALID_LOOKUP_RESPONSE_ERROR);
     // Older CPA builds may ignore lookup parameters. Always filter the response
     // locally so a caller cannot mistake a full inventory for a scoped result.
-    return filterAuthFileLookupResponse(dedupeAuthFilesResponse(response).files, {
+    return filterAuthFileLookupResponse(normalized.files, {
       name,
       ...(authIndex ? { authIndex } : {}),
     });

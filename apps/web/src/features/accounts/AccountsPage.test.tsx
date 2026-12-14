@@ -1022,6 +1022,7 @@ vi.mock('@/services/api', () => ({
   },
   authFilesApi: {
     list: mocks.authFilesList,
+    listStrict: mocks.authFilesList,
     lookup: mocks.authFilesLookup,
     setStatus: mocks.authFilesSetStatus,
     setStatusWithFallback: mocks.authFilesSetStatus,
@@ -24598,6 +24599,182 @@ describe('AccountsPage replacement flows', () => {
           }),
         ])
       );
+    });
+  });
+
+  describe('scoped lookup trustworthiness and bounded fallback in real AccountsPage flow', () => {
+    it('preserves rendered account card and warns when status toggle read-back lookup returns null and full fallback is invalid', async () => {
+      mocks.useRealAuthFilesData = true;
+      mocks.location = { pathname: '/accounts', search: '?layout=grid' };
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: '',
+        requestMonitoringAvailable: false,
+        serverCodexInspectionAvailable: false,
+      };
+      const file = {
+        ...makeCodexFile('resilient-null.json', 'auth-null', 'null-guard@example.com'),
+        id: 'resilient-null.json',
+        disabled: false,
+        unavailable: false,
+        status: 'active',
+      };
+      const selectionKey = getAuthFileSelectionKey(file);
+      mocks.authFilesList
+        .mockResolvedValueOnce({ files: [file] })
+        .mockResolvedValueOnce(null as unknown as { files: AuthFileItem[] });
+      mocks.authFilesLookup
+        .mockResolvedValueOnce([file])
+        .mockResolvedValueOnce(null as unknown as AuthFileItem[]);
+      mocks.authFilesSetStatus.mockResolvedValueOnce({
+        status: 'ok',
+        disabled: true,
+        mutationScope: 'credential',
+      });
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+      const readCard = () => findAccountCardByKey(renderer, selectionKey);
+      const readChecked = () =>
+        readCard().findByType(ToggleSwitch).findByType('input').props.checked as boolean;
+
+      expect(readChecked()).toBe(true);
+      await act(async () => {
+        readCard().findByType(ToggleSwitch).props.onChange(false);
+        await Promise.resolve();
+      });
+      await flushPromises();
+      await flushPromises();
+
+      expect(mocks.authFilesList).toHaveBeenCalledTimes(2);
+      expect(readChecked()).toBe(false);
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        'auth_files.batch_status_success:1',
+        'success'
+      );
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        'notification.refresh_failed: Invalid auth-files list response',
+        'warning'
+      );
+    });
+
+    it('reconciles rendered account card cleanly when status toggle lookup returns null and bounded full fallback is valid', async () => {
+      mocks.useRealAuthFilesData = true;
+      mocks.location = { pathname: '/accounts', search: '?layout=grid' };
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: '',
+        requestMonitoringAvailable: false,
+        serverCodexInspectionAvailable: false,
+      };
+      const file = {
+        ...makeCodexFile('resilient-recover.json', 'auth-recover', 'recover@example.com'),
+        id: 'resilient-recover.json',
+        disabled: false,
+        unavailable: false,
+        status: 'active',
+      };
+      const disabledFile = { ...file, disabled: true };
+      const selectionKey = getAuthFileSelectionKey(file);
+      mocks.authFilesList
+        .mockResolvedValueOnce({ files: [file] })
+        .mockResolvedValueOnce({ files: [disabledFile] });
+      mocks.authFilesLookup
+        .mockResolvedValueOnce([file])
+        .mockResolvedValueOnce(null as unknown as AuthFileItem[]);
+      mocks.authFilesSetStatus.mockResolvedValueOnce({
+        status: 'ok',
+        disabled: true,
+        mutationScope: 'credential',
+      });
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+      const readCard = () => findAccountCardByKey(renderer, selectionKey);
+      const readChecked = () =>
+        readCard().findByType(ToggleSwitch).findByType('input').props.checked as boolean;
+
+      expect(readChecked()).toBe(true);
+      await act(async () => {
+        readCard().findByType(ToggleSwitch).props.onChange(false);
+        await Promise.resolve();
+      });
+      await flushPromises();
+      await flushPromises();
+
+      expect(mocks.authFilesList).toHaveBeenCalledTimes(2);
+      expect(readChecked()).toBe(false);
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        'auth_files.batch_status_success:1',
+        'success'
+      );
+      expect(mocks.showNotification).not.toHaveBeenCalledWith(
+        expect.stringContaining('notification.refresh_failed'),
+        'warning'
+      );
+    });
+
+    it('preserves both sibling cards on a shared physical source when post-toggle scoped lookup returns only one member', async () => {
+      mocks.useRealAuthFilesData = true;
+      mocks.location = { pathname: '/accounts', search: '?layout=grid' };
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: '',
+        requestMonitoringAvailable: false,
+        serverCodexInspectionAvailable: false,
+      };
+      const member1 = {
+        ...makeCodexFile('shared-pair.json', 'auth-1', 'first-pair@example.com'),
+        id: 'runtime-pair-1',
+        disabled: false,
+        unavailable: false,
+        status: 'active',
+      };
+      const member2 = {
+        ...makeCodexFile('shared-pair.json', 'auth-2', 'second-pair@example.com'),
+        id: 'runtime-pair-2',
+        disabled: false,
+        unavailable: false,
+        status: 'active',
+      };
+      const updatedMember1 = { ...member1, disabled: true };
+      const key1 = getAuthFileSelectionKey(member1);
+      const key2 = getAuthFileSelectionKey(member2);
+
+      mocks.authFilesList
+        .mockResolvedValueOnce({ files: [member1, member2] })
+        .mockResolvedValueOnce({ files: [updatedMember1, member2] });
+      mocks.authFilesLookup
+        .mockResolvedValueOnce([member1, member2])
+        .mockResolvedValueOnce([member1])
+        .mockResolvedValueOnce([updatedMember1]);
+      mocks.authFilesSetStatus.mockResolvedValueOnce({
+        status: 'ok',
+        disabled: true,
+        mutationScope: 'credential',
+      });
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+      const card1 = findAccountCardByKey(renderer, key1);
+      expect(findAccountCardByKey(renderer, key2)).toBeTruthy();
+
+      await act(async () => {
+        card1.findByType(ToggleSwitch).props.onChange(false);
+        await Promise.resolve();
+      });
+      await flushPromises();
+      await flushPromises();
+
+      expect(mocks.authFilesList).toHaveBeenCalledTimes(2);
+      expect(
+        findAccountCardByKey(renderer, key1).findByType(ToggleSwitch).findByType('input').props
+          .checked
+      ).toBe(false);
+      expect(
+        findAccountCardByKey(renderer, key2).findByType(ToggleSwitch).findByType('input').props
+          .checked
+      ).toBe(true);
     });
   });
 });

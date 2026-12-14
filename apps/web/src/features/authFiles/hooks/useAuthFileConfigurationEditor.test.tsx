@@ -36,6 +36,7 @@ vi.mock('@/services/api', async (importOriginal) => {
       ...actual.authFilesApi,
       downloadText: mocks.downloadText,
       list: mocks.list,
+      listStrict: mocks.list,
       lookup: mocks.lookup,
       patchFieldsWithPluginSourceFallback: mocks.patchFieldsWithPluginSourceFallback,
       patchFieldsForAuthIndexes: mocks.patchFieldsForAuthIndexes,
@@ -475,6 +476,7 @@ describe('useAuthFileConfigurationEditor', () => {
 
   it('fails closed when the credential identity disappears before saving', async () => {
     mocks.lookup.mockResolvedValue([]);
+    mocks.list.mockResolvedValue({ files: [] });
     await act(async () => {
       renderer = create(<Harness />);
       await Promise.resolve();
@@ -486,7 +488,7 @@ describe('useAuthFileConfigurationEditor', () => {
       await latest?.save();
     });
 
-    expect(mocks.list).not.toHaveBeenCalled();
+    expect(mocks.list).toHaveBeenCalledTimes(1);
     expect(mocks.patchFieldsWithPluginSourceFallback).not.toHaveBeenCalled();
     expect(mocks.reconcileSource).not.toHaveBeenCalled();
     expect(mocks.showNotification).toHaveBeenCalledWith(
@@ -1312,4 +1314,181 @@ describe('useAuthFileConfigurationEditor', () => {
       );
     }
   );
+
+  it('recovers via one bounded full-list fallback when preflight lookup returns an invalid payload', async () => {
+    mocks.lookup.mockResolvedValue(null as unknown as AuthFileItem[]);
+    mocks.list.mockResolvedValueOnce({ files: [file] });
+    await act(async () => {
+      renderer = create(<Harness />);
+      await Promise.resolve();
+    });
+    await flush();
+
+    act(() => latest?.updateField('note', 'recovered-via-fallback'));
+    setDownloadedRecord({
+      type: 'xai',
+      auth_index: 'auth-1',
+      account_id: 'account-1',
+      note: 'recovered-via-fallback',
+    });
+    await act(async () => {
+      await latest?.save();
+    });
+
+    expect(mocks.list).toHaveBeenCalledTimes(1);
+    expect(mocks.patchFieldsWithPluginSourceFallback).toHaveBeenCalledTimes(1);
+    expect(mocks.reconcileSource).toHaveBeenCalledWith('xai.json');
+    expect(mocks.showNotification).toHaveBeenCalledWith('accounts.config_saved_success', 'success');
+    expect(latest?.dirty).toBe(false);
+  });
+
+  it('fails closed without mutating or reconciling when both preflight lookup and full fallback return invalid payloads', async () => {
+    mocks.lookup.mockResolvedValue({} as unknown as AuthFileItem[]);
+    mocks.list.mockResolvedValueOnce({} as unknown as { files: AuthFileItem[] });
+    await act(async () => {
+      renderer = create(<Harness />);
+      await Promise.resolve();
+    });
+    await flush();
+
+    act(() => latest?.updateField('note', 'blocked-save'));
+    await act(async () => {
+      await latest?.save();
+    });
+
+    expect(mocks.list).toHaveBeenCalledTimes(1);
+    expect(mocks.patchFieldsWithPluginSourceFallback).not.toHaveBeenCalled();
+    expect(mocks.patchFieldsForAuthIndexes).not.toHaveBeenCalled();
+    expect(mocks.reconcileSource).not.toHaveBeenCalled();
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      expect.stringContaining('notification.update_failed'),
+      'error'
+    );
+    expect(latest?.dirty).toBe(true);
+    expect(latest?.state?.saving).toBe(false);
+  });
+
+  it('fails closed without saving when bounded full-list fallback detects a real identity collision', async () => {
+    const collision = {
+      name: 'other.json',
+      id: 'runtime-xai-1',
+      type: 'xai',
+      provider: 'xai',
+      authIndex: 'auth-2',
+    } as AuthFileItem;
+    mocks.lookup.mockRejectedValue(new Error('Invalid auth-files lookup response'));
+    mocks.list.mockResolvedValueOnce({ files: [file, collision] });
+    await act(async () => {
+      renderer = create(<Harness />);
+      await Promise.resolve();
+    });
+    await flush();
+
+    act(() => latest?.updateField('note', 'blocked-collision'));
+    await act(async () => {
+      await latest?.save();
+    });
+
+    expect(mocks.list).toHaveBeenCalledTimes(1);
+    expect(mocks.patchFieldsWithPluginSourceFallback).not.toHaveBeenCalled();
+    expect(mocks.reconcileSource).not.toHaveBeenCalled();
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      expect.stringContaining('notification.update_failed'),
+      'error'
+    );
+    expect(latest?.dirty).toBe(true);
+    expect(latest?.state?.saving).toBe(false);
+  });
+
+  it('triggers bounded full-list fallback for shared JSON-array preflight when scoped lookup omits a sibling', async () => {
+    const member1 = {
+      name: 'shared.json',
+      id: 'runtime-1',
+      type: 'xai',
+      provider: 'xai',
+      authIndex: 'auth-1',
+      account_id: 'account-1',
+    } as AuthFileItem;
+    const member2 = {
+      name: 'shared.json',
+      id: 'runtime-2',
+      type: 'xai',
+      provider: 'xai',
+      authIndex: 'auth-2',
+      account_id: 'account-2',
+    } as AuthFileItem;
+    mocks.downloadText.mockResolvedValue(
+      JSON.stringify([
+        { type: 'xai', auth_index: 'auth-1', account_id: 'account-1', note: 'first' },
+        { type: 'xai', auth_index: 'auth-2', account_id: 'account-2', note: 'second' },
+      ])
+    );
+    mocks.lookup.mockResolvedValue([member1]);
+    mocks.list.mockResolvedValueOnce({ files: [member1, member2] });
+
+    await act(async () => {
+      renderer = create(<Harness activeFile={member1} sourceMemberCount={2} />);
+      await Promise.resolve();
+    });
+    await flush();
+
+    act(() => latest?.updateField('note', 'updated-first'));
+    setDownloadedRecord({
+      type: 'xai',
+      auth_index: 'auth-1',
+      account_id: 'account-1',
+      note: 'updated-first',
+    });
+
+    await act(async () => {
+      await latest?.save();
+    });
+
+    expect(mocks.list).toHaveBeenCalledTimes(1);
+    expect(mocks.patchFieldsWithPluginSourceFallback).toHaveBeenCalledWith(
+      expect.objectContaining({ name: 'shared.json', authIndex: 'auth-1' }),
+      { note: 'updated-first' },
+      [
+        expect.objectContaining({ name: 'shared.json', authIndex: 'auth-1' }),
+        expect.objectContaining({ name: 'shared.json', authIndex: 'auth-2' }),
+      ]
+    );
+    expect(mocks.reconcileSource).toHaveBeenCalledWith('shared.json');
+  });
+
+  it('preserves frozen read-only baseline and warns when post-save download and source reconcile both fail on invalid lookup', async () => {
+    mocks.reconcileSource.mockRejectedValueOnce(new Error('Invalid auth-files list response'));
+    await act(async () => {
+      renderer = create(<Harness />);
+      await Promise.resolve();
+    });
+    await flush();
+
+    act(() => latest?.updateField('note', 'saved-under-reconcile-failure'));
+    mocks.downloadText.mockRejectedValueOnce(new Error('raw download failed'));
+
+    await act(async () => {
+      await latest?.save();
+    });
+
+    expect(latest?.dirty).toBe(false);
+    expect(latest?.draft?.note).toBe('saved-under-reconcile-failure');
+    expect(latest?.state?.error).toBe('raw download failed');
+    expect(latest?.canSave).toBe(false);
+    act(() => latest?.updateField('note', 'blocked-while-frozen'));
+    expect(latest?.draft?.note).toBe('saved-under-reconcile-failure');
+    expect(mocks.showNotification).toHaveBeenCalledWith('accounts.config_saved_success', 'success');
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      expect.stringContaining('notification.download_failed'),
+      'warning'
+    );
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      expect.stringContaining('notification.load_failed: Invalid auth-files list response'),
+      'warning'
+    );
+    expect(mocks.showNotification).not.toHaveBeenCalledWith(
+      expect.stringContaining('notification.update_failed'),
+      'error'
+    );
+  });
 });

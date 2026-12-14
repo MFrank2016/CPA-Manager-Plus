@@ -20,7 +20,7 @@ import {
   type AuthFileConfigurationDraft,
   type AuthFileConfigurationErrors,
 } from '@/features/authFiles/model/authFileConfiguration';
-import { lookupAuthFileMutationSnapshot } from '@/features/authFiles/model/authFileMutationSnapshot';
+import { resolveAuthFileMutationSnapshot } from '@/features/authFiles/model/authFileMutationSnapshot';
 import {
   getAuthFilePatchTarget,
   getAuthFileSelectionKey,
@@ -332,24 +332,39 @@ export function useAuthFileConfigurationEditor(
     );
 
     try {
-      const currentFiles = await lookupAuthFileMutationSnapshot(
+      const listFullInventoryStrict = async () =>
+        typeof authFilesApi.listStrict === 'function'
+          ? requestScope
+            ? await authFilesApi.listStrict(requestScope)
+            : await authFilesApi.listStrict()
+          : requestScope
+            ? await authFilesApi.list(requestScope)
+            : await authFilesApi.list();
+      const snapshot = await resolveAuthFileMutationSnapshot(
         getAuthFilePatchTarget(targetSnapshot),
         (target: AuthFileLookupTarget) =>
-          requestScope ? authFilesApi.lookup(target, requestScope) : authFilesApi.lookup(target)
+          requestScope ? authFilesApi.lookup(target, requestScope) : authFilesApi.lookup(target),
+        {
+          listFullInventory: listFullInventoryStrict,
+          localSourceMembers: [targetSnapshot],
+          expectedSourceMemberCount: normalizedSourceMemberCount,
+          hasLocalTarget: true,
+        }
       );
       if (!isCurrentTarget()) return;
+      const currentFiles = snapshot.files;
       const resolution = resolveAuthFileStatusMutationTarget(
         currentFiles,
         getAuthFilePatchTarget(targetSnapshot)
       );
       if (
+        snapshot.hasCollision ||
         !resolution.target ||
         resolution.failure !== null ||
         (resolution.scope !== 'credential' && resolution.scope !== 'expanded-child')
       ) {
         throw new Error(t('auth_files.status_mutation_scope_ambiguous', { name: fileName }));
       }
-
       const patchTarget = getAuthFilePatchTarget(resolution.target);
       const targetPhysicalName = readAuthFileStatusPhysicalName(resolution.target);
       const sourceIdentities = currentFiles
@@ -474,6 +489,7 @@ export function useAuthFileConfigurationEditor(
     canSave,
     currentScopeKey,
     normalizedConnectionKey,
+    normalizedSourceMemberCount,
     onSaved,
     patchResult.patch,
     reconcileSource,

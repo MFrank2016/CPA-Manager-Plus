@@ -1,7 +1,7 @@
 import { act, createElement, useLayoutEffect } from 'react';
 import { create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { AuthFileItem } from '@/types';
+import type { AuthFileItem, AuthFilesResponse } from '@/types';
 
 const { mocks } = vi.hoisted(() => {
   return {
@@ -78,6 +78,7 @@ vi.mock('@/stores/useAuthStore', () => ({
 vi.mock('@/services/api', () => ({
   authFilesApi: {
     list: mocks.list,
+    listStrict: mocks.list,
     lookup: mocks.lookup,
     downloadText: mocks.downloadText,
     saveJsonObject: mocks.saveJsonObject,
@@ -100,6 +101,7 @@ import {
   buildPastedAuthJsonPayloads,
   prepareAuthFilesForUpload,
   useAuthFilesData,
+  type AuthFilesBatchPatchResult,
   type AuthFilesCredentialMutation,
 } from './useAuthFilesData';
 import {
@@ -4169,7 +4171,7 @@ describe('useAuthFilesData status targeting', () => {
     hook.unmount();
   });
 
-  it('keeps an optimistic single-credential status patch and warns when post-mutation read-back fails', async () => {
+  it('keeps an optimistic single-credential status patch and warns when post-mutation read-back and bounded fallback both fail', async () => {
     const file = {
       id: 'runtime-single',
       name: 'single.json',
@@ -4178,7 +4180,9 @@ describe('useAuthFilesData status targeting', () => {
       account: 'single@example.com',
       disabled: false,
     } as AuthFileItem;
-    mocks.list.mockResolvedValueOnce({ files: [file] });
+    mocks.list
+      .mockResolvedValueOnce({ files: [file] })
+      .mockRejectedValueOnce(new Error('lookup timeout'));
     mocks.lookup
       .mockResolvedValueOnce([file])
       .mockResolvedValueOnce([file])
@@ -4191,7 +4195,7 @@ describe('useAuthFilesData status targeting', () => {
       await hook.getCurrent().batchSetStatus([getAuthFilePatchTarget(file)], false);
     });
 
-    expect(mocks.list).toHaveBeenCalledTimes(1);
+    expect(mocks.list).toHaveBeenCalledTimes(2);
     expect(hook.getCurrent().files).toEqual([{ ...file, disabled: true }]);
     expect(mocks.showNotification).toHaveBeenCalledWith('auth_files.batch_status_success:1', 'success');
     expect(mocks.showNotification).toHaveBeenCalledWith(
@@ -5322,7 +5326,7 @@ describe('useAuthFilesData batchPatchFields', () => {
     hook.unmount();
   });
 
-  it('warns without discarding success when single-credential field read-back fails', async () => {
+  it('warns without discarding success when single-credential field read-back and bounded fallback both fail', async () => {
     const file = {
       id: 'runtime-single',
       name: 'single.json',
@@ -5330,7 +5334,9 @@ describe('useAuthFilesData batchPatchFields', () => {
       auth_index: 'auth-1',
       account: 'single@example.com',
     } as AuthFileItem;
-    mocks.list.mockResolvedValueOnce({ files: [file] });
+    mocks.list
+      .mockResolvedValueOnce({ files: [file] })
+      .mockRejectedValueOnce(new Error('lookup timeout'));
     mocks.lookup
       .mockResolvedValueOnce([file])
       .mockResolvedValueOnce([file])
@@ -5345,7 +5351,8 @@ describe('useAuthFilesData batchPatchFields', () => {
       expect(result).toEqual({ success: 1, failed: 0, failedNames: [] });
     });
 
-    expect(mocks.list).toHaveBeenCalledTimes(1);
+    expect(mocks.list).toHaveBeenCalledTimes(2);
+    expect(hook.getCurrent().files).toEqual([file]);
     expect(mocks.showNotification).toHaveBeenCalledWith('auth_files.batch_fields_success', 'success');
     expect(mocks.showNotification).toHaveBeenCalledWith(
       'notification.refresh_failed: lookup timeout',
@@ -6602,6 +6609,724 @@ describe('useAuthFilesData reconcileAuthFileSource', () => {
     });
 
     expect(hook.getCurrent().files).toEqual([newFile]);
+    hook.unmount();
+  });
+});
+
+describe('useAuthFilesData scoped lookup trustworthiness and bounded full-list fallback', () => {
+  it('preserves local snapshot, warns, and keeps status success when post-mutation lookup returns null and full fallback is invalid', async () => {
+    const file = {
+      id: 'runtime-single',
+      name: 'single.json',
+      type: 'codex',
+      auth_index: 'auth-1',
+      account: 'single@example.com',
+      disabled: false,
+    } as AuthFileItem;
+    mocks.list
+      .mockResolvedValueOnce({ files: [file] })
+      .mockResolvedValueOnce(null as unknown as { files: AuthFileItem[] });
+    mocks.lookup
+      .mockResolvedValueOnce([file])
+      .mockResolvedValueOnce([file])
+      .mockResolvedValueOnce(null as unknown as AuthFileItem[]);
+    mocks.setStatus.mockResolvedValue({ status: 'ok', disabled: true });
+    const hook = mountUseAuthFilesData();
+
+    await act(async () => {
+      await hook.getCurrent().loadFiles();
+      await hook.getCurrent().batchSetStatus([getAuthFilePatchTarget(file)], false);
+    });
+
+    expect(mocks.list).toHaveBeenCalledTimes(2);
+    expect(hook.getCurrent().files).toEqual([{ ...file, disabled: true }]);
+    expect(mocks.showNotification).toHaveBeenCalledWith('auth_files.batch_status_success:1', 'success');
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      'notification.refresh_failed: Invalid auth-files list response',
+      'warning'
+    );
+    hook.unmount();
+  });
+
+  it('reconciles cleanly via bounded full-list fallback when status read-back lookup returns null and full fallback is valid', async () => {
+    const file = {
+      id: 'runtime-single',
+      name: 'single.json',
+      type: 'codex',
+      auth_index: 'auth-1',
+      account: 'single@example.com',
+      disabled: false,
+    } as AuthFileItem;
+    const updatedFile = { ...file, disabled: true, status_message: 'disabled-by-server' };
+    const unrelated = {
+      id: 'runtime-unrelated',
+      name: 'unrelated.json',
+      type: 'codex',
+      auth_index: 'auth-9',
+      account: 'other@example.com',
+      disabled: false,
+    } as AuthFileItem;
+    mocks.list
+      .mockResolvedValueOnce({ files: [file, unrelated] })
+      .mockResolvedValueOnce({ files: [updatedFile, unrelated] });
+    mocks.lookup
+      .mockResolvedValueOnce([file])
+      .mockResolvedValueOnce([file])
+      .mockResolvedValueOnce(null as unknown as AuthFileItem[]);
+    mocks.setStatus.mockResolvedValue({ status: 'ok', disabled: true });
+    const hook = mountUseAuthFilesData();
+
+    await act(async () => {
+      await hook.getCurrent().loadFiles();
+      await hook.getCurrent().batchSetStatus([getAuthFilePatchTarget(file)], false);
+    });
+
+    expect(mocks.list).toHaveBeenCalledTimes(2);
+    expect(hook.getCurrent().files).toEqual([updatedFile, unrelated]);
+    expect(mocks.showNotification).toHaveBeenCalledWith('auth_files.batch_status_success:1', 'success');
+    expect(mocks.showNotification).not.toHaveBeenCalledWith(
+      expect.stringContaining('notification.refresh_failed'),
+      'warning'
+    );
+    hook.unmount();
+  });
+
+  it('preserves original status failure classification even when bounded full-list read-back succeeds after mutation error', async () => {
+    const file = {
+      id: 'runtime-single',
+      name: 'single.json',
+      type: 'codex',
+      auth_index: 'auth-1',
+      account: 'single@example.com',
+      disabled: false,
+    } as AuthFileItem;
+    const appliedOnServer = { ...file, disabled: true };
+    mocks.list
+      .mockResolvedValueOnce({ files: [file] })
+      .mockResolvedValueOnce({ files: [appliedOnServer] });
+    mocks.lookup
+      .mockResolvedValueOnce([file])
+      .mockResolvedValueOnce([file])
+      .mockResolvedValueOnce(null as unknown as AuthFileItem[]);
+    mocks.setStatus.mockRejectedValueOnce(new Error('network reset after server write'));
+    const hook = mountUseAuthFilesData();
+
+    await act(async () => {
+      await hook.getCurrent().loadFiles();
+      await hook.getCurrent().batchSetStatus([getAuthFilePatchTarget(file)], false);
+    });
+
+    expect(mocks.list).toHaveBeenCalledTimes(2);
+    expect(hook.getCurrent().files).toEqual([appliedOnServer]);
+    expect(mocks.showNotification).toHaveBeenCalledWith('auth_files.batch_status_partial', 'warning');
+    expect(mocks.showNotification).not.toHaveBeenCalledWith(
+      'auth_files.batch_status_success:1',
+      'success'
+    );
+    hook.unmount();
+  });
+
+  it('preserves local snapshot and warns when fields save read-back lookup returns {} and full fallback is invalid', async () => {
+    const file = {
+      id: 'runtime-single',
+      name: 'single.json',
+      type: 'codex',
+      auth_index: 'auth-1',
+      account: 'single@example.com',
+      note: 'before',
+    } as AuthFileItem;
+    mocks.list
+      .mockResolvedValueOnce({ files: [file] })
+      .mockResolvedValueOnce({} as unknown as { files: AuthFileItem[] });
+    mocks.lookup
+      .mockResolvedValueOnce([file])
+      .mockResolvedValueOnce([file])
+      .mockResolvedValueOnce({} as unknown as AuthFileItem[]);
+    const hook = mountUseAuthFilesData();
+
+    await act(async () => {
+      await hook.getCurrent().loadFiles();
+      const result = await hook
+        .getCurrent()
+        .batchPatchFields([getAuthFilePatchTarget(file)], { note: 'after' });
+      expect(result).toEqual({ success: 1, failed: 0, failedNames: [] });
+    });
+
+    expect(mocks.list).toHaveBeenCalledTimes(2);
+    expect(hook.getCurrent().files).toEqual([file]);
+    expect(mocks.showNotification).toHaveBeenCalledWith('auth_files.batch_fields_success', 'success');
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      'notification.refresh_failed: Invalid auth-files list response',
+      'warning'
+    );
+    hook.unmount();
+  });
+
+  it('preserves local snapshot without mutating when fields preflight lookup returns {} and full fallback is invalid', async () => {
+    const file = {
+      id: 'runtime-single',
+      name: 'single.json',
+      type: 'codex',
+      auth_index: 'auth-1',
+      account: 'single@example.com',
+    } as AuthFileItem;
+    mocks.list
+      .mockResolvedValueOnce({ files: [file] })
+      .mockResolvedValueOnce({ files: 'bad' } as unknown as { files: AuthFileItem[] });
+    mocks.lookup.mockResolvedValue({} as unknown as AuthFileItem[]);
+    const hook = mountUseAuthFilesData();
+
+    await act(async () => {
+      await hook.getCurrent().loadFiles();
+      const result = await hook
+        .getCurrent()
+        .batchPatchFields([getAuthFilePatchTarget(file)], { priority: 5 });
+      expect(result).toEqual({ success: 0, failed: 1, failedNames: ['single.json'] });
+    });
+
+    expect(mocks.list).toHaveBeenCalledTimes(2);
+    expect(mocks.patchFieldsWithPluginSourceFallback).not.toHaveBeenCalled();
+    expect(hook.getCurrent().files).toEqual([file]);
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      'notification.update_failed: Invalid auth-files list response',
+      'error'
+    );
+    hook.unmount();
+  });
+
+  it('preserves local snapshot on refresh preflight when lookup returns null and full fallback is invalid', async () => {
+    const file = {
+      id: 'runtime-codex-1',
+      name: 'codex.json',
+      type: 'codex',
+      auth_index: 'auth-1',
+      account: 'user@example.com',
+      last_refresh: '2026-12-10T00:00:00Z',
+    } as AuthFileItem;
+    mocks.list
+      .mockResolvedValueOnce({ files: [file] })
+      .mockResolvedValueOnce({} as unknown as { files: AuthFileItem[] });
+    mocks.lookup.mockResolvedValue(null as unknown as AuthFileItem[]);
+    const hook = mountUseAuthFilesData();
+
+    await act(async () => {
+      await hook.getCurrent().loadFiles();
+      await hook.getCurrent().handleCredentialRefresh(file);
+    });
+
+    expect(mocks.list).toHaveBeenCalledTimes(2);
+    expect(mocks.requestCredentialRefresh).not.toHaveBeenCalled();
+    expect(hook.getCurrent().files).toEqual([file]);
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      'auth_files.credential_refresh_failed:codex.json',
+      'error'
+    );
+    hook.unmount();
+  });
+
+  it('runs one bounded full-list fallback on refresh poll when lookup returns invalid payloads and preserves local snapshot if fallback is also invalid', async () => {
+    vi.useFakeTimers();
+    const file = {
+      id: 'runtime-codex-1',
+      name: 'codex.json',
+      type: 'codex',
+      auth_index: 'auth-1',
+      account: 'user@example.com',
+      last_refresh: '2026-12-10T00:00:00Z',
+    } as AuthFileItem;
+    mocks.list
+      .mockResolvedValueOnce({ files: [file] })
+      .mockResolvedValueOnce(null as unknown as { files: AuthFileItem[] });
+    mocks.lookup
+      .mockResolvedValueOnce([file])
+      .mockResolvedValueOnce([file])
+      .mockResolvedValue(null as unknown as AuthFileItem[]);
+    const hook = mountUseAuthFilesData();
+
+    await act(async () => {
+      await hook.getCurrent().loadFiles();
+    });
+    let refreshPromise!: Promise<void>;
+    await act(async () => {
+      refreshPromise = hook.getCurrent().handleCredentialRefresh(file);
+      await vi.runAllTimersAsync();
+      await refreshPromise;
+    });
+
+    // 1 initial load + at most 1 bounded fallback during the entire poll cycle
+    expect(mocks.list).toHaveBeenCalledTimes(2);
+    expect(mocks.requestCredentialRefresh).toHaveBeenCalledTimes(1);
+    expect(hook.getCurrent().files).toEqual([file]);
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      'auth_files.credential_refresh_pending:codex.json',
+      'warning'
+    );
+    hook.unmount();
+  });
+
+  it('completes refresh via one bounded full-list fallback when poll lookup returns invalid payload and full fallback returns refreshed credential', async () => {
+    const file = {
+      id: 'runtime-codex-1',
+      name: 'codex.json',
+      type: 'codex',
+      auth_index: 'auth-1',
+      account: 'user@example.com',
+      last_refresh: '2026-12-10T00:00:00Z',
+    } as AuthFileItem;
+    const refreshed = { ...file, last_refresh: '2026-12-15T00:00:00Z' };
+    mocks.list
+      .mockResolvedValueOnce({ files: [file] })
+      .mockResolvedValueOnce({ files: [refreshed] });
+    mocks.lookup
+      .mockResolvedValueOnce([file])
+      .mockResolvedValueOnce([file])
+      .mockResolvedValueOnce({} as unknown as AuthFileItem[]);
+    const hook = mountUseAuthFilesData();
+
+    await act(async () => {
+      await hook.getCurrent().loadFiles();
+      await hook.getCurrent().handleCredentialRefresh(file);
+    });
+
+    expect(mocks.list).toHaveBeenCalledTimes(2);
+    expect(hook.getCurrent().files).toEqual([refreshed]);
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      'auth_files.credential_refresh_completed:codex.json',
+      'success'
+    );
+    hook.unmount();
+  });
+
+  it('triggers bounded full-list fallback and preserves all siblings when shared-source scoped lookup returns only a partial member across status, fields, refresh, and reconcile', async () => {
+    const member1 = {
+      id: 'runtime-shared-1',
+      name: 'shared.json',
+      type: 'codex',
+      auth_index: 'auth-1',
+      account: 'first@example.com',
+      disabled: false,
+      note: 'before',
+      last_refresh: '2026-12-10T00:00:00Z',
+    } as AuthFileItem;
+    const member2 = {
+      id: 'runtime-shared-2',
+      name: 'shared.json',
+      type: 'codex',
+      auth_index: 'auth-2',
+      account: 'second@example.com',
+      disabled: false,
+      note: 'keep-me',
+      last_refresh: '2026-12-10T00:00:00Z',
+    } as AuthFileItem;
+    const unrelated = {
+      id: 'runtime-other',
+      name: 'other.json',
+      type: 'codex',
+      auth_index: 'auth-9',
+      account: 'other@example.com',
+      disabled: false,
+    } as AuthFileItem;
+    const statusUpdated1 = { ...member1, disabled: true };
+    const fieldUpdated1 = { ...statusUpdated1, note: 'after' };
+    const refreshed1 = { ...fieldUpdated1, last_refresh: '2026-12-15T00:00:00Z' };
+    const reconciled1 = { ...refreshed1, priority: 7 };
+
+    mocks.list
+      .mockResolvedValueOnce({ files: [member1, member2, unrelated] })
+      // 1. status post-mutation fallback
+      .mockResolvedValueOnce({ files: [statusUpdated1, member2, unrelated] })
+      // 2. fields post-mutation fallback
+      .mockResolvedValueOnce({ files: [fieldUpdated1, member2, unrelated] })
+      // 3. refresh verification fallback
+      .mockResolvedValueOnce({ files: [refreshed1, member2, unrelated] })
+      // 4. reconcileAuthFileSource fallback
+      .mockResolvedValueOnce({ files: [reconciled1, member2, unrelated] });
+
+    mocks.lookup
+      // status preflight (complete)
+      .mockResolvedValueOnce([member1, member2])
+      .mockResolvedValueOnce([member1])
+      // status post-mutation read-back (partial: only member1!)
+      .mockResolvedValueOnce([statusUpdated1])
+      // fields preflight (complete)
+      .mockResolvedValueOnce([statusUpdated1, member2])
+      .mockResolvedValueOnce([statusUpdated1])
+      // fields post-mutation read-back (partial: only member1!)
+      .mockResolvedValueOnce([fieldUpdated1])
+      // refresh preflight (complete)
+      .mockResolvedValueOnce([fieldUpdated1, member2])
+      .mockResolvedValueOnce([fieldUpdated1])
+      // refresh poll attempt 0 (returns refreshed1)
+      .mockResolvedValueOnce([refreshed1])
+      // refresh verification lookupSourceAndIdentity (partial: omits member2!)
+      .mockResolvedValueOnce([refreshed1])
+      .mockResolvedValueOnce([refreshed1])
+      // reconcileAuthFileSource (partial: omits member2!)
+      .mockResolvedValueOnce([reconciled1]);
+    mocks.setStatus.mockResolvedValue({ status: 'ok', disabled: true });
+
+    const hook = mountUseAuthFilesData();
+
+    await act(async () => {
+      await hook.getCurrent().loadFiles();
+      await hook.getCurrent().batchSetStatus([getAuthFilePatchTarget(member1)], false);
+    });
+    expect(hook.getCurrent().files).toEqual([statusUpdated1, member2, unrelated]);
+
+    await act(async () => {
+      await hook
+        .getCurrent()
+        .batchPatchFields([getAuthFilePatchTarget(statusUpdated1)], { note: 'after' });
+    });
+    expect(hook.getCurrent().files).toEqual([fieldUpdated1, member2, unrelated]);
+
+    await act(async () => {
+      await hook.getCurrent().handleCredentialRefresh(fieldUpdated1);
+    });
+    expect(hook.getCurrent().files).toEqual([refreshed1, member2, unrelated]);
+
+    await act(async () => {
+      await hook.getCurrent().reconcileAuthFileSource('shared.json');
+    });
+    expect(hook.getCurrent().files).toEqual([reconciled1, member2, unrelated]);
+    expect(mocks.list).toHaveBeenCalledTimes(5);
+    hook.unmount();
+  });
+
+  it('fails closed and preserves confirmed snapshot when bounded full-list fallback still has a real identity collision', async () => {
+    const file = {
+      id: 'runtime-single',
+      name: 'single.json',
+      type: 'codex',
+      auth_index: 'auth-1',
+      account: 'single@example.com',
+      disabled: false,
+    } as AuthFileItem;
+    const collision = {
+      id: 'runtime-single',
+      name: 'other.json',
+      type: 'codex',
+      auth_index: 'auth-2',
+      account: 'other@example.com',
+      disabled: false,
+    } as AuthFileItem;
+    mocks.list
+      .mockResolvedValueOnce({ files: [file] })
+      // status post-mutation fallback returns collision
+      .mockResolvedValueOnce({ files: [{ ...file, disabled: true }, collision] })
+      // reconcileAuthFileSource fallback returns collision
+      .mockResolvedValueOnce({ files: [{ ...file, disabled: true }, collision] });
+    mocks.lookup
+      .mockResolvedValueOnce([file])
+      .mockResolvedValueOnce([file])
+      .mockResolvedValueOnce(null as unknown as AuthFileItem[])
+      .mockResolvedValueOnce(null as unknown as AuthFileItem[]);
+    mocks.setStatus.mockResolvedValue({ status: 'ok', disabled: true });
+    const hook = mountUseAuthFilesData();
+
+    await act(async () => {
+      await hook.getCurrent().loadFiles();
+      await hook.getCurrent().batchSetStatus([getAuthFilePatchTarget(file)], false);
+    });
+
+    // Preserves optimistic confirmed snapshot instead of overwriting with colliding inventory
+    expect(hook.getCurrent().files).toEqual([{ ...file, disabled: true }]);
+    expect(mocks.showNotification).toHaveBeenCalledWith('auth_files.batch_status_success:1', 'success');
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      'notification.refresh_failed: auth_files.status_mutation_scope_ambiguous:single.json',
+      'warning'
+    );
+
+    await expect(
+      act(async () => {
+        await hook.getCurrent().reconcileAuthFileSource('single.json');
+      })
+    ).rejects.toThrow('auth_files.status_mutation_scope_ambiguous:single.json');
+    expect(hook.getCurrent().files).toEqual([{ ...file, disabled: true }]);
+    hook.unmount();
+  });
+
+  it('removes a source cleanly when authoritative bounded full-list fallback confirms real deletion', async () => {
+    const file = {
+      id: 'runtime-single',
+      name: 'deleted.json',
+      type: 'codex',
+      auth_index: 'auth-1',
+      account: 'deleted@example.com',
+      disabled: false,
+    } as AuthFileItem;
+    const unrelated = {
+      id: 'runtime-unrelated',
+      name: 'keep.json',
+      type: 'codex',
+      auth_index: 'auth-2',
+      account: 'keep@example.com',
+      disabled: false,
+    } as AuthFileItem;
+    mocks.list
+      .mockResolvedValueOnce({ files: [file, unrelated] })
+      .mockResolvedValueOnce({ files: [unrelated] });
+    mocks.lookup.mockResolvedValueOnce([]);
+    const hook = mountUseAuthFilesData();
+
+    await act(async () => {
+      await hook.getCurrent().loadFiles();
+      await hook.getCurrent().reconcileAuthFileSource('deleted.json');
+    });
+
+    expect(mocks.list).toHaveBeenCalledTimes(2);
+    expect(hook.getCurrent().files).toEqual([unrelated]);
+    hook.unmount();
+  });
+
+  it('preserves local snapshot and throws without deleting when reconcileAuthFileSource gets invalid lookup and invalid fallback', async () => {
+    const file = {
+      id: 'runtime-single',
+      name: 'config.json',
+      type: 'codex',
+      auth_index: 'auth-1',
+      account: 'config@example.com',
+      note: 'confirmed',
+    } as AuthFileItem;
+    mocks.list
+      .mockResolvedValueOnce({ files: [file] })
+      .mockResolvedValueOnce({} as unknown as { files: AuthFileItem[] });
+    mocks.lookup.mockResolvedValueOnce(null as unknown as AuthFileItem[]);
+    const hook = mountUseAuthFilesData();
+
+    await act(async () => {
+      await hook.getCurrent().loadFiles();
+    });
+    await expect(
+      act(async () => {
+        await hook.getCurrent().reconcileAuthFileSource('config.json');
+      })
+    ).rejects.toThrow('Invalid auth-files list response');
+
+    expect(mocks.list).toHaveBeenCalledTimes(2);
+    expect(hook.getCurrent().files).toEqual([file]);
+    hook.unmount();
+  });
+
+  it('fails closed on fields and refresh when bounded full-list fallback contains a real identity collision', async () => {
+    const file = {
+      id: 'runtime-single',
+      name: 'single.json',
+      type: 'codex',
+      auth_index: 'auth-1',
+      account: 'single@example.com',
+      note: 'confirmed',
+      last_refresh: '2026-12-10T00:00:00Z',
+    } as AuthFileItem;
+    const collision = {
+      id: 'runtime-single',
+      name: 'other.json',
+      type: 'codex',
+      auth_index: 'auth-2',
+      account: 'other@example.com',
+    } as AuthFileItem;
+    const refreshed = { ...file, last_refresh: '2026-12-15T00:00:00Z' };
+    mocks.list
+      .mockResolvedValueOnce({ files: [file] })
+      // fields post-mutation fallback collision
+      .mockResolvedValueOnce({ files: [{ ...file, note: 'changed' }, collision] })
+      // refresh preflight fallback collision
+      .mockResolvedValueOnce({ files: [refreshed, collision] });
+    mocks.lookup
+      // fields preflight (clean)
+      .mockResolvedValueOnce([file])
+      .mockResolvedValueOnce([file])
+      // fields post-mutation read-back (invalid -> triggers fallback)
+      .mockResolvedValueOnce({} as unknown as AuthFileItem[])
+      // refresh preflight (invalid -> triggers fallback)
+      .mockResolvedValueOnce(null as unknown as AuthFileItem[])
+      .mockResolvedValueOnce(null as unknown as AuthFileItem[]);
+    const hook = mountUseAuthFilesData();
+
+    await act(async () => {
+      await hook.getCurrent().loadFiles();
+      const patchResult = await hook
+        .getCurrent()
+        .batchPatchFields([getAuthFilePatchTarget(file)], { note: 'changed' });
+      expect(patchResult).toEqual({ success: 1, failed: 0, failedNames: [] });
+    });
+
+    expect(hook.getCurrent().files).toEqual([file]);
+    expect(mocks.showNotification).toHaveBeenCalledWith('auth_files.batch_fields_success', 'success');
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      'notification.refresh_failed: auth_files.status_mutation_scope_ambiguous:single.json',
+      'warning'
+    );
+
+    await act(async () => {
+      await hook.getCurrent().handleCredentialRefresh(file);
+    });
+    expect(mocks.requestCredentialRefresh).not.toHaveBeenCalled();
+    expect(hook.getCurrent().files).toEqual([file]);
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      'auth_files.credential_refresh_failed:single.json',
+      'error'
+    );
+    hook.unmount();
+  });
+
+  it('removes a deleted source cleanly during status, fields, and refresh when authoritative full fallback confirms absence', async () => {
+    const statusFile = {
+      id: 'runtime-status',
+      name: 'gone-status.json',
+      type: 'codex',
+      auth_index: 'auth-1',
+      account: 'status@example.com',
+      disabled: false,
+    } as AuthFileItem;
+    const fieldsFile = {
+      id: 'runtime-fields',
+      name: 'gone-fields.json',
+      type: 'codex',
+      auth_index: 'auth-2',
+      account: 'fields@example.com',
+    } as AuthFileItem;
+    const refreshFile = {
+      id: 'runtime-refresh',
+      name: 'gone-refresh.json',
+      type: 'codex',
+      auth_index: 'auth-3',
+      account: 'refresh@example.com',
+      last_refresh: '2026-12-10T00:00:00Z',
+    } as AuthFileItem;
+    const keep = {
+      id: 'runtime-keep',
+      name: 'keep.json',
+      type: 'codex',
+      auth_index: 'auth-9',
+      account: 'keep@example.com',
+    } as AuthFileItem;
+
+    mocks.list
+      .mockResolvedValueOnce({ files: [statusFile, fieldsFile, refreshFile, keep] })
+      // status post-mutation fallback confirms gone-status.json deleted
+      .mockResolvedValueOnce({ files: [fieldsFile, refreshFile, keep] })
+      // fields post-mutation fallback confirms gone-fields.json deleted
+      .mockResolvedValueOnce({ files: [refreshFile, keep] })
+      // refresh poll fallback confirms gone-refresh.json deleted
+      .mockResolvedValueOnce({ files: [keep] });
+    mocks.lookup
+      // status preflight
+      .mockResolvedValueOnce([statusFile])
+      .mockResolvedValueOnce([statusFile])
+      // status post-mutation empty -> triggers full fallback
+      .mockResolvedValueOnce([])
+      // fields preflight
+      .mockResolvedValueOnce([fieldsFile])
+      .mockResolvedValueOnce([fieldsFile])
+      // fields post-mutation empty -> triggers full fallback
+      .mockResolvedValueOnce([])
+      // refresh preflight
+      .mockResolvedValueOnce([refreshFile])
+      .mockResolvedValueOnce([refreshFile])
+      // refresh poll empty -> triggers full fallback
+      .mockResolvedValueOnce([]);
+    mocks.setStatus.mockResolvedValue({ status: 'ok', disabled: true });
+    const hook = mountUseAuthFilesData();
+
+    await act(async () => {
+      await hook.getCurrent().loadFiles();
+      await hook.getCurrent().batchSetStatus([getAuthFilePatchTarget(statusFile)], false);
+    });
+    expect(hook.getCurrent().files).toEqual([fieldsFile, refreshFile, keep]);
+
+    await act(async () => {
+      await hook
+        .getCurrent()
+        .batchPatchFields([getAuthFilePatchTarget(fieldsFile)], { priority: 2 });
+    });
+    expect(hook.getCurrent().files).toEqual([refreshFile, keep]);
+
+    await act(async () => {
+      await hook.getCurrent().handleCredentialRefresh(refreshFile);
+    });
+    expect(hook.getCurrent().files).toEqual([keep]);
+    expect(mocks.list).toHaveBeenCalledTimes(4);
+    hook.unmount();
+  });
+
+  it('preserves local files when loadFiles or silent refresh receives malformed list payloads', async () => {
+    const existing = {
+      id: 'runtime-1',
+      name: 'codex-a.json',
+      type: 'codex',
+      auth_index: 'auth-1',
+      account: 'a@example.com',
+    } as AuthFileItem;
+
+    mocks.list
+      .mockResolvedValueOnce({ files: [existing] })
+      .mockResolvedValueOnce(null as unknown as AuthFilesResponse)
+      .mockResolvedValueOnce({} as unknown as AuthFilesResponse)
+      .mockResolvedValueOnce({ files: null } as unknown as AuthFilesResponse)
+      .mockResolvedValueOnce({ files: [null] } as unknown as AuthFilesResponse);
+
+    const hook = mountUseAuthFilesData();
+    await act(async () => {
+      await hook.getCurrent().loadFiles();
+    });
+    expect(hook.getCurrent().files).toEqual([existing]);
+
+    for (const silent of [false, true, false, true]) {
+      await act(async () => {
+        await hook.getCurrent().loadFiles(silent ? { silent: true } : undefined);
+      });
+      expect(hook.getCurrent().files).toEqual([existing]);
+    }
+
+    expect(hook.getCurrent().error).toBe('Invalid auth-files list response');
+    hook.unmount();
+  });
+
+  it('preserves local files and reports refresh warning when multi-target batchPatchFields read-back receives malformed list payload', async () => {
+    const first = {
+      id: 'runtime-1',
+      name: 'codex-a.json',
+      type: 'codex',
+      auth_index: 'auth-1',
+      account: 'a@example.com',
+    } as AuthFileItem;
+    const second = {
+      id: 'runtime-2',
+      name: 'codex-b.json',
+      type: 'codex',
+      auth_index: 'auth-2',
+      account: 'b@example.com',
+    } as AuthFileItem;
+
+    mocks.list
+      .mockResolvedValueOnce({ files: [first, second] })
+      // multi-target preflight
+      .mockResolvedValueOnce({ files: [first, second] })
+      // multi-target post-mutation loadFiles({ throwOnError: true }) malformed response
+      .mockResolvedValueOnce({ files: null } as unknown as AuthFilesResponse);
+    mocks.patchFieldsWithPluginSourceFallback.mockResolvedValue({ status: 'ok' });
+
+    const hook = mountUseAuthFilesData();
+    await act(async () => {
+      await hook.getCurrent().loadFiles();
+    });
+
+    let result: AuthFilesBatchPatchResult | null = null;
+    await act(async () => {
+      result = await hook
+        .getCurrent()
+        .batchPatchFields([getAuthFilePatchTarget(first), getAuthFilePatchTarget(second)], {
+          priority: 5,
+        });
+    });
+
+    expect(result).toEqual({ success: 2, failed: 0, failedNames: [] });
+    expect(hook.getCurrent().files).toEqual([first, second]);
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      'notification.refresh_failed: Invalid auth-files list response',
+      'warning'
+    );
     hook.unmount();
   });
 });
