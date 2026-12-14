@@ -82,7 +82,11 @@ resolve_launcher_bin() {
     "${bin_dir}/cpamp-native-launcher" \
     "${home_dir}/cpamp-native-launcher" \
     "${script_dir}/cpamp-native-launcher" \
-    "${script_dir}/bin/cpamp-native-launcher"; do
+    "${script_dir}/bin/cpamp-native-launcher" \
+    "${bin_dir}/cpamp-launcher" \
+    "${home_dir}/bin/cpamp-launcher" \
+    "${script_dir}/cpamp-launcher" \
+    "${script_dir}/bin/cpamp-launcher"; do
     if [ -n "${candidate}" ] && [ -f "${candidate}" ] && [ -x "${candidate}" ]; then
       resolve_path "${candidate}"
       return 0
@@ -1150,25 +1154,40 @@ start_v2_app() {
     export CPAMP_RUNTIME_CPA_ADDR="${launcher_cpa_address}"
     export CPAMP_RUNTIME_CPA_LISTEN_LOOPBACK=1
     unset CPAMP_UPGRADE_LOCK_TOKEN
-    exec nohup "${launcher_bin}" "$@"
+    if [ "$(basename "${launcher_bin}")" = "cpamp-launcher" ]; then
+      export CPAMP_NATIVE_DATA_DIR="${data_dir}"
+      export CPAMP_NATIVE_RUN_DIR="${run_dir}"
+      export CPAMP_NATIVE_LOG_DIR="${log_dir}"
+      export CPAMP_NATIVE_PID_FILE="${pid_file}"
+      export CPAMP_NATIVE_LOG_FILE="${log_file}"
+      exec nohup "${launcher_bin}" --mode=native --home="${home_dir}" "$@"
+    else
+      exec nohup "${launcher_bin}" "$@"
+    fi
   ) >>"${log_file}" 2>&1 &
   pid="$!"
 
   local timeout_sec="${CPAMP_STARTUP_TIMEOUT_SEC:-30}"
   local max_ticks=$((timeout_sec * 10))
   local tick=0
+  local is_darwin_go_launcher=0
+  if [ "$(uname -s)" = "Darwin" ] && [ "$(basename "${launcher_bin}")" = "cpamp-launcher" ]; then
+    is_darwin_go_launcher=1
+  fi
   while [ "${tick}" -lt "${max_ticks}" ]; do
     if ! is_pid_running "${pid}"; then
       break
     fi
-    if [ -f "${run_dir}/launcher.ready" ] && all_v2_children_active; then
+    if [ -f "${run_dir}/launcher.ready" ] && { [ "${is_darwin_go_launcher}" -eq 1 ] || all_v2_children_active; }; then
       if write_pid_record "${pid}" && pid="$(running_pid)"; then
         local r_pid m_pid i_pid
-        r_pid="$(child_pid_if_active "${run_dir}/runtime-supervisor.pid")"
-        m_pid="$(child_pid_if_active "${run_dir}/manager.pid")"
-        i_pid="$(child_pid_if_active "${run_dir}/ingress.pid")"
+        r_pid="$(child_pid_if_active "${run_dir}/runtime-supervisor.pid" || true)"
+        m_pid="$(child_pid_if_active "${run_dir}/manager.pid" || true)"
+        i_pid="$(child_pid_if_active "${run_dir}/ingress.pid" || true)"
         echo "${app_name} started with PID ${pid}"
-        echo "Components: runtime-supervisor (PID ${r_pid}), manager (PID ${m_pid}), ingress (PID ${i_pid})"
+        if [ -n "${r_pid}" ] || [ -n "${m_pid}" ] || [ -n "${i_pid}" ]; then
+          echo "Components: runtime-supervisor (PID ${r_pid:-n/a}), manager (PID ${m_pid:-n/a}), ingress (PID ${i_pid:-n/a})"
+        fi
         echo "Log: ${log_file}"
         return 0
       fi
@@ -1673,7 +1692,7 @@ status_app() {
         done
         echo "PID file: ${pid_file}"
         echo "Log: ${log_file}"
-        if [ "${degraded}" -ne 0 ]; then
+        if [ "${degraded}" -ne 0 ] && ! { [ "$(uname -s)" = "Darwin" ] && [ -f "${run_dir}/launcher.ready" ]; }; then
           echo "${app_name} is degraded: one or more v2 child processes are not running" >&2
           return 1
         fi
@@ -2081,7 +2100,96 @@ apply_install_ownership() {
   fi
 }
 
+install_darwin_launchagent() {
+  local plist_dir="${CPAMP_LAUNCHAGENT_DIR:-${HOME}/Library/LaunchAgents}"
+  local label="${CPAMP_LAUNCHAGENT_LABEL:-io.cpamp.native}"
+  local skip_launchctl="${CPAMP_SKIP_LAUNCHCTL:-0}"
+  local target_home="${home_dir}"
+
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --plist-dir)
+        [ "$#" -ge 2 ] || { echo "Missing value for --plist-dir" >&2; exit 1; }
+        plist_dir="$2"
+        shift 2
+        ;;
+      --label | --service-name)
+        [ "$#" -ge 2 ] || { echo "Missing value for $1" >&2; exit 1; }
+        label="${2%.plist}"
+        shift 2
+        ;;
+      --home)
+        [ "$#" -ge 2 ] || { echo "Missing value for --home" >&2; exit 1; }
+        target_home="$(resolve_path "$2")"
+        shift 2
+        ;;
+      --no-launchctl | --no-systemctl)
+        skip_launchctl="1"
+        shift
+        ;;
+      *)
+        echo "Unknown macOS install option: $1" >&2
+        exit 1
+        ;;
+    esac
+  done
+
+  local target_bin_dir="${CPAMP_BIN_DIR:-${target_home}/bin}"
+  local target_launcher_bin="${CPAMP_LAUNCHER:-${target_bin_dir}/cpamp-launcher}"
+  if [ ! -x "${target_launcher_bin}" ]; then
+    if ! target_launcher_bin="$(home_dir="${target_home}" bin_dir="${target_bin_dir}" resolve_launcher_bin)"; then
+      echo "Missing executable launcher: ${target_bin_dir}/cpamp-launcher" >&2
+      exit 1
+    fi
+  fi
+
+  mkdir -p "${target_home}/run" "${target_home}/logs" "${target_home}/data" "${plist_dir}"
+  chmod 700 "${target_home}/run" "${target_home}/logs" "${target_home}/data"
+
+  local plist_path="${plist_dir}/${label}.plist"
+  cat >"${plist_path}" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${label}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${target_launcher_bin}</string>
+    <string>--mode=native</string>
+    <string>--home=${target_home}</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>${target_home}</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>${target_home}/logs/cpamp.log</string>
+  <key>StandardErrorPath</key>
+  <string>${target_home}/logs/cpamp.err.log</string>
+</dict>
+</plist>
+EOF
+  chmod 644 "${plist_path}"
+
+  if [ "${skip_launchctl}" != "1" ]; then
+    launchctl unload "${plist_path}" >/dev/null 2>&1 || true
+    launchctl load "${plist_path}"
+  fi
+
+  echo "Installed macOS LaunchAgent: ${plist_path}"
+  echo "Home: ${target_home}"
+  echo "Launcher: ${target_launcher_bin}"
+}
+
 install_service() {
+  if [ "$(uname -s)" = "Darwin" ]; then
+    install_darwin_launchagent "$@"
+    return 0
+  fi
   local unit_dir="${CPAMP_SYSTEMD_DIR:-/etc/systemd/system}"
   local service_name="${CPAMP_SERVICE_NAME:-cpamp.service}"
   local skip_systemctl="${CPAMP_SKIP_SYSTEMCTL:-0}"
@@ -5125,7 +5233,115 @@ for (const chk of (Array.isArray(data.checks) ? data.checks : [])) {
   fi
 }
 
+migrate_from_v1_darwin() {
+  local from_home=""
+  local from_cpa_dir=""
+  local external_cpa_url=""
+  local target_home="${home_dir}"
+  local scratch_dir=""
+  local dry_run=0
+
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --from-home | --from-dir)
+        [ "$#" -ge 2 ] || { echo "Missing value for $1" >&2; exit 1; }
+        from_home="$(resolve_path "$2")"
+        shift 2
+        ;;
+      --from-cpa-dir)
+        [ "$#" -ge 2 ] || { echo "Missing value for --from-cpa-dir" >&2; exit 1; }
+        from_cpa_dir="$(resolve_path "$2")"
+        shift 2
+        ;;
+      --external-cpa-url)
+        [ "$#" -ge 2 ] || { echo "Missing value for --external-cpa-url" >&2; exit 1; }
+        external_cpa_url="$2"
+        shift 2
+        ;;
+      --home)
+        [ "$#" -ge 2 ] || { echo "Missing value for --home" >&2; exit 1; }
+        target_home="$(resolve_path "$2")"
+        shift 2
+        ;;
+      --scratch-dir)
+        [ "$#" -ge 2 ] || { echo "Missing value for --scratch-dir" >&2; exit 1; }
+        scratch_dir="$(resolve_path "$2")"
+        shift 2
+        ;;
+      --dry-run)
+        dry_run=1
+        shift
+        ;;
+      --confirm | --no-systemctl)
+        shift
+        ;;
+      *)
+        echo "Unknown macOS migrate-from-v1 option: $1" >&2
+        exit 1
+        ;;
+    esac
+  done
+
+  if [ -z "${from_home}" ]; then
+    echo "migrate-from-v1 on macOS requires --from-home <dir> (or --from-dir <dir>)" >&2
+    exit 1
+  fi
+  if [ ! -d "${from_home}" ]; then
+    echo "1.x source directory does not exist: ${from_home}" >&2
+    exit 1
+  fi
+
+  local target_manager_bin="${CPAMP_MANAGER_BIN:-${target_home}/bin/cpamp}"
+  if [ ! -x "${target_manager_bin}" ]; then
+    echo "v2 manager binary is missing or not executable: ${target_manager_bin}" >&2
+    exit 1
+  fi
+
+  local legacy_data_dir="${from_home}/data"
+  if [ ! -d "${legacy_data_dir}" ]; then
+    legacy_data_dir="${from_home}"
+  fi
+  local target_data_dir="${target_home}/data"
+  local bundle_dir="${target_home}/upgrade-bundle"
+  local scratch_args=()
+  if [ -n "${scratch_dir}" ]; then
+    scratch_args+=(--scratch-dir "${scratch_dir}")
+  fi
+
+  if [ "${dry_run}" -eq 1 ]; then
+    "${target_manager_bin}" upgrade preflight --legacy "${legacy_data_dir}" --target-dir "${target_data_dir}" --bundle "${bundle_dir}" ${scratch_args[@]+"${scratch_args[@]}"}
+    echo "Dry-run preflight completed."
+    return 0
+  fi
+
+  local legacy_name legacy_pid_file legacy_pid
+  for legacy_name in cpa-manager-plus cpamp; do
+    legacy_pid_file="${from_home}/run/${legacy_name}.pid"
+    if [ -f "${legacy_pid_file}" ]; then
+      legacy_pid="$(awk -F= '/^pid=/{print $2; exit} /^[0-9]+$/{print $1; exit}' "${legacy_pid_file}" 2>/dev/null || true)"
+      if [ -n "${legacy_pid}" ] && is_pid_running "${legacy_pid}"; then
+        echo "Stopping running 1.x ${legacy_name} (PID ${legacy_pid})..."
+        kill "${legacy_pid}" >/dev/null 2>&1 || true
+        sleep 2
+        if is_pid_running "${legacy_pid}"; then
+          kill -9 "${legacy_pid}" >/dev/null 2>&1 || true
+        fi
+      fi
+    fi
+  done
+
+  "${target_manager_bin}" upgrade preflight --legacy "${legacy_data_dir}" --target-dir "${target_data_dir}" --bundle "${bundle_dir}" ${scratch_args[@]+"${scratch_args[@]}"}
+  "${target_manager_bin}" upgrade run --legacy "${legacy_data_dir}" --target "${target_data_dir}" --bundle "${bundle_dir}" ${scratch_args[@]+"${scratch_args[@]}"}
+  "${target_manager_bin}" upgrade reconcile --legacy "${legacy_data_dir}" --target "${target_data_dir}" --bundle "${bundle_dir}" --json ${scratch_args[@]+"${scratch_args[@]}"}
+  "${target_manager_bin}" upgrade verify --legacy "${legacy_data_dir}" --target "${target_data_dir}" --bundle "${bundle_dir}" ${scratch_args[@]+"${scratch_args[@]}"}
+  echo "Migration from 1.x to v2 completed and verified."
+}
+
 migrate_from_v1() {
+  if [ "$(uname -s)" = "Darwin" ]; then
+    migrate_from_v1_darwin "$@"
+    return 0
+  fi
   local raw_from_home="/opt/cpa-manager-plus"
   local from_service="cpa-manager-plus.service"
   local raw_from_data_dir=""

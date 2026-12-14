@@ -6,8 +6,17 @@ $AppName = 'cpamp'
 if (($ScriptName -like 'cpa-manager-plusctl*') -or ((-not (Test-Path -LiteralPath (Join-Path $ScriptDir 'cpamp.exe'))) -and (Test-Path -LiteralPath (Join-Path $ScriptDir 'cpa-manager-plus.exe')))) {
   $AppName = 'cpa-manager-plus'
 }
-$DefaultRunDir = Join-Path $ScriptDir 'run'
-$DefaultLogDir = Join-Path $ScriptDir 'logs'
+$HomeDir = if ($env:CPAMP_HOME) {
+  $env:CPAMP_HOME
+} elseif ($env:CPA_MANAGER_PLUS_HOME) {
+  $env:CPA_MANAGER_PLUS_HOME
+} elseif ((Split-Path -Leaf $ScriptDir) -ieq 'bin' -and ((Test-Path -LiteralPath (Join-Path $ScriptDir 'cpamp.exe')) -or (Test-Path -LiteralPath (Join-Path $ScriptDir 'cpamp-launcher.exe')))) {
+  Split-Path -Parent $ScriptDir
+} else {
+  $ScriptDir
+}
+$DefaultRunDir = Join-Path $HomeDir 'run'
+$DefaultLogDir = Join-Path $HomeDir 'logs'
 $BinOverride = if ($env:CPAMP_BIN) { $env:CPAMP_BIN } else { $env:CPA_MANAGER_PLUS_BIN }
 $RunDirOverride = if ($env:CPAMP_RUN_DIR) { $env:CPAMP_RUN_DIR } else { $env:CPA_MANAGER_PLUS_RUN_DIR }
 $LogDirOverride = if ($env:CPAMP_LOG_DIR) { $env:CPAMP_LOG_DIR } else { $env:CPA_MANAGER_PLUS_LOG_DIR }
@@ -22,6 +31,11 @@ $LogDir = if ($LogDirOverride) { $LogDirOverride } else { $DefaultLogDir }
 $PidFile = if ($PidFileOverride) { $PidFileOverride } else { Join-Path $RunDir "$AppName.pid" }
 $LogFile = if ($LogFileOverride) { $LogFileOverride } else { Join-Path $LogDir "$AppName.log" }
 $ErrLogFile = if ($ErrLogFileOverride) { $ErrLogFileOverride } else { Join-Path $LogDir "$AppName.err.log" }
+$V2BinDir = if ($env:CPAMP_BIN_DIR) { $env:CPAMP_BIN_DIR } else { Join-Path $HomeDir 'bin' }
+$V2LauncherBin = if ($env:CPAMP_LAUNCHER) { $env:CPAMP_LAUNCHER } else { Join-Path $V2BinDir 'cpamp-launcher.exe' }
+$V2ManagerBin = if ($env:CPAMP_MANAGER_BIN) { $env:CPAMP_MANAGER_BIN } else { Join-Path $V2BinDir 'cpamp.exe' }
+$V2IngressBin = if ($env:CPAMP_INGRESS_BIN) { $env:CPAMP_INGRESS_BIN } else { Join-Path $V2BinDir 'cpamp-ingress.exe' }
+$V2SupervisorBin = if ($env:CPAMP_RUNTIME_SUPERVISOR_BIN) { $env:CPAMP_RUNTIME_SUPERVISOR_BIN } else { Join-Path $V2BinDir 'cpamp-runtime-supervisor.exe' }
 $CurrentUserSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
 
 function Show-Usage {
@@ -29,21 +43,30 @@ function Show-Usage {
 Usage: .\cpampctl.ps1 <command> [args...]
 
 Commands:
-  start [args...]  Start cpamp in the background
-  stop             Stop the background process
-  restart          Restart the background process
-  status           Show process status
+  start [args...]        Start cpamp in the background
+  stop                   Stop the background process(es)
+  restart                Restart the background process(es)
+  status                 Show process status
   logs [lines|-f|--follow]
-                   Print recent logs, or follow with -f/--follow
+                         Print recent logs, or follow with -f/--follow
+  migrate-from-v1 [opts] Migrate a 1.x Native installation to v2 Native
+
+migrate-from-v1 options:
+  --from-dir PATH          1.x Native installation directory (required)
+  --from-cpa-dir PATH      Optional 1.x managed CPA directory
+  --external-cpa-url URL   Optional external CPA URL
+  --scratch-dir PATH       Optional isolated scratch directory
+  --dry-run                Run preflight only without mutating state
 
 Environment overrides:
+  CPAMP_HOME         Installation root directory
+  CPAMP_NATIVE_MODE  Force 'v1' or 'v2' mode
   CPAMP_BIN          Binary path
   CPAMP_RUN_DIR      Runtime directory, default: .\run
   CPAMP_LOG_DIR      Log directory, default: .\logs
   CPAMP_PID_FILE     PID file path
   CPAMP_LOG_FILE     stdout log file path
   CPAMP_ERR_LOG_FILE stderr log file path
-
 Note:
   Prefer environment variables for runtime configuration. Windows argument
   forwarding follows Start-Process parsing and may be shell-dependent for
@@ -432,8 +455,11 @@ function Get-CurrentPowerShellPath {
 }
 
 function Start-DetachedProcess {
-  param([string[]]$AppArgs)
-
+  param(
+    [string[]]$AppArgs,
+    [string]$ExecutablePath = $Binary,
+    [string]$WorkingDir = $ScriptDir
+  )
   $launchBase = "${PidFile}.launch.$PID"
   $configFile = "${launchBase}.json"
   $resultFile = "${launchBase}.result.json"
@@ -479,8 +505,8 @@ try {
 '@
 
   $config = [pscustomobject]@{
-    binary           = $Binary
-    workingDirectory = $ScriptDir
+    binary           = $ExecutablePath
+    workingDirectory = $WorkingDir
     arguments        = @($AppArgs)
     logFile          = $LogFile
     errLogFile       = $ErrLogFile
@@ -536,6 +562,318 @@ function Prepare-RuntimePaths {
   Ensure-PrivateDirectory -Path $LogDir -ManageExisting:(Should-ManageExistingDirectory -Path $LogDir)
   Prepare-PrivateFile -Path $LogFile
   Prepare-PrivateFile -Path $ErrLogFile
+}
+
+function Test-V2Mode {
+  if ($env:CPAMP_NATIVE_MODE -eq 'v1') {
+    return $false
+  }
+  if ($env:CPAMP_NATIVE_MODE -eq 'v2') {
+    return $true
+  }
+  return (
+    (Test-Path -LiteralPath $V2LauncherBin) -and
+    (Test-Path -LiteralPath $V2ManagerBin) -and
+    (Test-Path -LiteralPath $V2IngressBin) -and
+    (Test-Path -LiteralPath $V2SupervisorBin)
+  )
+}
+
+function Read-SimplePidFile {
+  param([string]$Path)
+
+  if (-not (Test-Path -LiteralPath $Path)) {
+    return $null
+  }
+
+  $raw = (Get-Content -LiteralPath $Path -Raw -ErrorAction SilentlyContinue)
+  if (-not $raw) {
+    return $null
+  }
+  $trimmed = $raw.Trim()
+  $parsed = 0
+  if ([int]::TryParse($trimmed, [ref]$parsed)) {
+    return $parsed
+  }
+  try {
+    $obj = $trimmed | ConvertFrom-Json -ErrorAction Stop
+    if ($obj.pid -and [int]::TryParse([string]$obj.pid, [ref]$parsed)) {
+      return $parsed
+    }
+  } catch {
+  }
+  return $null
+}
+
+function Test-ProcessAlive {
+  param([int]$ProcessId)
+
+  if ($ProcessId -le 0) {
+    return $false
+  }
+  try {
+    $null = Get-Process -Id $ProcessId -ErrorAction Stop
+    return $true
+  } catch {
+    return $false
+  }
+}
+
+function Start-V2App {
+  param([string[]]$AppArgs)
+
+  if (-not (Test-Path -LiteralPath $V2LauncherBin)) {
+    throw "v2 launcher binary does not exist: $V2LauncherBin"
+  }
+
+  $readyFile = Join-Path $RunDir 'launcher.ready'
+  $stopFile = Join-Path $RunDir 'launcher.stop'
+
+  $state = Get-PidRecordState
+  switch ($state.State) {
+    'active' {
+      if (Test-Path -LiteralPath $readyFile) {
+        Write-Host "$AppName (v2) is already running with PID $($state.Record.Pid)"
+        return
+      }
+      Stop-V2App | Out-Null
+    }
+    'stale' {
+      Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
+    }
+    'invalid' {
+      Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
+    }
+    'conflict' {
+      throw "Refusing to start: $PidFile points to a running process that could not be strongly verified."
+    }
+  }
+
+  Prepare-RuntimePaths
+  Prepare-PrivateFile -Path $PidFile
+  Clear-Content -LiteralPath $PidFile -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $stopFile, $readyFile -Force -ErrorAction SilentlyContinue
+
+  $env:CPAMP_NATIVE_DATA_DIR = $DataDir
+  $env:CPAMP_NATIVE_RUN_DIR = $RunDir
+  $env:CPAMP_NATIVE_LOG_DIR = $LogDir
+  $env:CPAMP_NATIVE_PID_FILE = $PidFile
+  $env:CPAMP_NATIVE_LOG_FILE = $LogFile
+
+  $launcherArgs = @('--mode=native', "--home=$HomeDir")
+  if ($AppArgs -and $AppArgs.Count -gt 0) {
+    $launcherArgs += $AppArgs
+  }
+
+  $processId = Start-DetachedProcess -AppArgs $launcherArgs -ExecutablePath $V2LauncherBin -WorkingDir $HomeDir
+  $timeoutSec = 30
+  if ($env:CPAMP_STARTUP_TIMEOUT_SEC) {
+    $parsedTimeout = 0
+    if ([int]::TryParse($env:CPAMP_STARTUP_TIMEOUT_SEC, [ref]$parsedTimeout) -and $parsedTimeout -gt 0) {
+      $timeoutSec = $parsedTimeout
+    }
+  }
+
+  $deadline = (Get-Date).AddSeconds($timeoutSec)
+  $ready = $false
+  while ((Get-Date) -lt $deadline) {
+    if (-not (Test-ProcessAlive -ProcessId $processId)) {
+      break
+    }
+    if (Test-Path -LiteralPath $readyFile) {
+      $ready = $true
+      break
+    }
+    Start-Sleep -Milliseconds 200
+  }
+
+  if ($ready -and (Write-PidRecord -ProcessId $processId) -and (Get-PidRecordState).State -eq 'active') {
+    Write-Host "$AppName (v2) started with PID $processId"
+    Write-Host "Home: $HomeDir"
+    Write-Host "Log: $LogFile"
+    Write-Host "Error log: $ErrLogFile"
+    return
+  }
+
+  Stop-Process -Id $processId -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $PidFile, $readyFile, $stopFile -Force -ErrorAction SilentlyContinue
+  Write-Error "$AppName (v2) failed to become ready within ${timeoutSec}s. Check logs: $LogFile and $ErrLogFile"
+}
+
+function Stop-V2App {
+  $readyFile = Join-Path $RunDir 'launcher.ready'
+  $stopFile = Join-Path $RunDir 'launcher.stop'
+  $childPidFiles = @(
+    (Join-Path $RunDir 'runtime-supervisor.pid')
+    (Join-Path $RunDir 'manager.pid')
+    (Join-Path $RunDir 'ingress.pid')
+  )
+
+  $state = Get-PidRecordState
+  switch ($state.State) {
+    'missing' {
+      Remove-Item -LiteralPath $stopFile, $readyFile -Force -ErrorAction SilentlyContinue
+      Write-Host "$AppName (v2) is not running"
+      return
+    }
+    'stale' {
+      Remove-Item -LiteralPath $PidFile, $stopFile, $readyFile -Force -ErrorAction SilentlyContinue
+      foreach ($cf in $childPidFiles) { Remove-Item -LiteralPath $cf -Force -ErrorAction SilentlyContinue }
+      Write-Host "Removed stale PID file for $AppName"
+      return
+    }
+    'invalid' {
+      Remove-Item -LiteralPath $PidFile, $stopFile, $readyFile -Force -ErrorAction SilentlyContinue
+      foreach ($cf in $childPidFiles) { Remove-Item -LiteralPath $cf -Force -ErrorAction SilentlyContinue }
+      Write-Host "Removed stale PID file for $AppName"
+      return
+    }
+    'conflict' {
+      throw "Refusing to stop: $PidFile points to a running process that could not be strongly verified."
+    }
+  }
+
+  $launcherPid = $state.Snapshot.Pid
+  Prepare-PrivateFile -Path $stopFile
+  Set-Content -LiteralPath $stopFile -Value "stop"
+
+  $stopped = $false
+  $deadline = (Get-Date).AddSeconds(20)
+  while ((Get-Date) -lt $deadline) {
+    if (-not (Test-ProcessAlive -ProcessId $launcherPid)) {
+      $stopped = $true
+      break
+    }
+    Start-Sleep -Milliseconds 250
+  }
+
+  if (-not $stopped -and (Test-ProcessAlive -ProcessId $launcherPid)) {
+    Stop-Process -Id $launcherPid -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 500
+  }
+
+  Remove-Item -LiteralPath $stopFile, $readyFile, $PidFile -Force -ErrorAction SilentlyContinue
+  foreach ($cf in $childPidFiles) {
+    Remove-Item -LiteralPath $cf -Force -ErrorAction SilentlyContinue
+  }
+  Write-Host "$AppName (v2) stopped"
+}
+
+function Show-V2Status {
+  $readyFile = Join-Path $RunDir 'launcher.ready'
+  $state = Get-PidRecordState
+  if ($state.State -ne 'active') {
+    Show-Status
+    return
+  }
+
+  $readyStatus = if (Test-Path -LiteralPath $readyFile) { 'ready' } else { 'starting' }
+  Write-Host "$AppName (v2) is running with PID $($state.Record.Pid) ($readyStatus)"
+  Write-Host "PID file: $PidFile"
+  Write-Host "Log: $LogFile"
+
+  foreach ($comp in @('runtime-supervisor', 'manager', 'ingress')) {
+    $compPidFile = Join-Path $RunDir "$comp.pid"
+    $compPid = Read-SimplePidFile -Path $compPidFile
+    if ($compPid -and (Test-ProcessAlive -ProcessId $compPid)) {
+      Write-Host "  ${comp}: running (PID $compPid)"
+    } else {
+      Write-Host "  ${comp}: stopped"
+    }
+  }
+}
+
+function Invoke-MigrateFromV1 {
+  param([string[]]$Options = @())
+
+  $fromDir = $null
+  $fromCpaDir = $null
+  $externalCpaUrl = $null
+  $scratchDir = $null
+  $dryRun = $false
+
+  for ($i = 0; $i -lt $Options.Count; $i++) {
+    switch ($Options[$i]) {
+      '--from-dir' {
+        if ($i + 1 -ge $Options.Count) { throw 'Missing value for --from-dir' }
+        $fromDir = $Options[++$i]
+      }
+      '--from-cpa-dir' {
+        if ($i + 1 -ge $Options.Count) { throw 'Missing value for --from-cpa-dir' }
+        $fromCpaDir = $Options[++$i]
+      }
+      '--external-cpa-url' {
+        if ($i + 1 -ge $Options.Count) { throw 'Missing value for --external-cpa-url' }
+        $externalCpaUrl = $Options[++$i]
+      }
+      '--scratch-dir' {
+        if ($i + 1 -ge $Options.Count) { throw 'Missing value for --scratch-dir' }
+        $scratchDir = $Options[++$i]
+      }
+      '--dry-run' {
+        $dryRun = $true
+      }
+      default {
+        throw "Unknown migrate-from-v1 option: $($Options[$i])"
+      }
+    }
+  }
+
+  if (-not $fromDir) {
+    throw 'migrate-from-v1 requires --from-dir <path>'
+  }
+  if (-not (Test-Path -LiteralPath $fromDir)) {
+    throw "1.x source directory does not exist: $fromDir"
+  }
+  if (-not (Test-Path -LiteralPath $V2ManagerBin)) {
+    throw "v2 manager binary does not exist: $V2ManagerBin"
+  }
+
+  $legacyDataDir = Join-Path $fromDir 'data'
+  if (-not (Test-Path -LiteralPath $legacyDataDir)) {
+    $legacyDataDir = $fromDir
+  }
+  $targetDataDir = $DataDir
+  $bundleDir = Join-Path $HomeDir 'upgrade-bundle'
+
+  $scratchArgs = @()
+  if ($scratchDir) {
+    $scratchArgs += @('--scratch-dir', $scratchDir)
+  }
+
+  $invokeUpgrade = {
+    param([string[]]$StepArgs)
+    & $V2ManagerBin @StepArgs
+    if ($LASTEXITCODE -ne 0) {
+      throw "Upgrade step failed (exit $LASTEXITCODE): $($StepArgs -join ' ')"
+    }
+  }
+
+  if ($dryRun) {
+    & $invokeUpgrade (@('upgrade', 'preflight', '--legacy', $legacyDataDir, '--target-dir', $targetDataDir, '--bundle', $bundleDir) + $scratchArgs)
+    Write-Host 'Dry-run preflight completed.'
+    return
+  }
+
+  foreach ($legacyName in @('cpa-manager-plus', 'cpamp')) {
+    $legacyPidFile = Join-Path (Join-Path $fromDir 'run') "$legacyName.pid"
+    $legacyPid = Read-SimplePidFile -Path $legacyPidFile
+    if ($legacyPid -and (Test-ProcessAlive -ProcessId $legacyPid)) {
+      Write-Host "Stopping running 1.x $legacyName (PID $legacyPid)..."
+      Stop-Process -Id $legacyPid -ErrorAction SilentlyContinue
+      Start-Sleep -Seconds 2
+      if (Test-ProcessAlive -ProcessId $legacyPid) {
+        Stop-Process -Id $legacyPid -Force -ErrorAction SilentlyContinue
+      }
+    }
+  }
+
+  & $invokeUpgrade (@('upgrade', 'preflight', '--legacy', $legacyDataDir, '--target-dir', $targetDataDir, '--bundle', $bundleDir) + $scratchArgs)
+  & $invokeUpgrade (@('upgrade', 'run', '--legacy', $legacyDataDir, '--target', $targetDataDir, '--bundle', $bundleDir) + $scratchArgs)
+  & $invokeUpgrade (@('upgrade', 'reconcile', '--legacy', $legacyDataDir, '--target', $targetDataDir, '--bundle', $bundleDir, '--json') + $scratchArgs)
+  & $invokeUpgrade (@('upgrade', 'verify', '--legacy', $legacyDataDir, '--target', $targetDataDir, '--bundle', $bundleDir) + $scratchArgs)
+  Write-Host 'Migration from 1.x to v2 completed and verified.'
 }
 
 function Start-App {
@@ -682,14 +1020,26 @@ $Command = if ($args.Count -gt 0) { $args[0] } else { 'status' }
 $AppArgs = if ($args.Count -gt 1) { $args[1..($args.Count - 1)] } else { @() }
 
 switch ($Command) {
-  'start' { Start-App -AppArgs $AppArgs }
-  'stop' { Stop-App }
-  'restart' {
-    Stop-App
-    Start-App -AppArgs $AppArgs
+  'start' {
+    if (Test-V2Mode) { Start-V2App -AppArgs $AppArgs } else { Start-App -AppArgs $AppArgs }
   }
-  'status' { Show-Status }
+  'stop' {
+    if (Test-V2Mode) { Stop-V2App } else { Stop-App }
+  }
+  'restart' {
+    if (Test-V2Mode) {
+      Stop-V2App
+      Start-V2App -AppArgs $AppArgs
+    } else {
+      Stop-App
+      Start-App -AppArgs $AppArgs
+    }
+  }
+  'status' {
+    if (Test-V2Mode) { Show-V2Status } else { Show-Status }
+  }
   'logs' { Show-Logs -Options $AppArgs }
+  'migrate-from-v1' { Invoke-MigrateFromV1 -Options $AppArgs }
   { $_ -in @('help', '-h', '--help') } { Show-Usage }
   default {
     Show-Usage

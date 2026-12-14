@@ -192,7 +192,7 @@ function parseHostPlatform(hostPlatform?: string): { os?: string; arch?: string 
   return null;
 }
 
-function pickDefaultNativeAsset(assets: string[], hostPlatform?: string): string {
+export function pickDefaultNativeAsset(assets: string[], hostPlatform?: string): string {
   if (assets.length === 0) return '';
   const parsedHost = parseHostPlatform(hostPlatform);
   let os = parsedHost?.os;
@@ -208,15 +208,22 @@ function pickDefaultNativeAsset(assets: string[], hostPlatform?: string): string
     arch = hint.includes('arm64') || hint.includes('aarch64') ? 'arm64' : 'amd64';
   }
   if (!os && !arch) return assets[0];
+  const preferredExt = os === 'windows' ? '.zip' : os ? '.tar.gz' : '';
   return (
+    (os && arch && preferredExt
+      ? assets.find((asset) => asset.toLowerCase().endsWith(`_${os}_${arch}${preferredExt}`))
+      : undefined) ||
     (os && arch
+      ? assets.find((asset) => asset.toLowerCase().includes(`_${os}_${arch}.`))
+      : undefined) ||
+    (os && preferredExt
       ? assets.find((asset) => {
           const lower = asset.toLowerCase();
-          return lower.includes(os) && lower.includes(arch);
+          return lower.includes(`_${os}_`) && lower.endsWith(preferredExt);
         })
       : undefined) ||
-    (os ? assets.find((asset) => asset.toLowerCase().includes(os)) : undefined) ||
-    (arch ? assets.find((asset) => asset.toLowerCase().includes(arch)) : undefined) ||
+    (os ? assets.find((asset) => asset.toLowerCase().includes(`_${os}_`)) : undefined) ||
+    (arch ? assets.find((asset) => asset.toLowerCase().includes(`_${arch}.`)) : undefined) ||
     assets[0]
   );
 }

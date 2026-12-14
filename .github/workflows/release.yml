@@ -206,6 +206,7 @@ jobs:
           if [ "${RELEASE_MAJOR}" = "2" ]; then
             BUILD_DATE="$(date -u -d "@$(git show -s --format=%ct HEAD)" +%Y-%m-%dT%H:%M:%SZ)"
             export BUILD_DATE
+            export V2_NATIVE_PLATFORMS="linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64"
           fi
           bin/release/package-native.sh
         env:
@@ -254,13 +255,25 @@ jobs:
               slot_verify_ephemeral="true"
               slot_verify_pubkey="${slot_dry_keys}/cpamp-dry-run-2026.pub.json"
             fi
-            for arch in amd64 arm64; do
-              native_archive="dist/native/cpamp-native-v2_${RELEASE_TAG}_linux_${arch}.tar.gz"
+            for platform in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+              os="${platform%/*}"
+              arch="${platform#*/}"
+              ext="tar.gz"
+              if [ "${os}" = "windows" ]; then
+                ext="zip"
+              fi
+              native_archive="dist/native/cpamp-native-v2_${RELEASE_TAG}_${os}_${arch}.${ext}"
               if [ ! -f "${native_archive}" ]; then
                 echo "Missing native v2 archive: ${native_archive}" >&2
                 exit 1
               fi
+              python3 bin/release/verify-embedded-candidate.py \
+                --verify-native-archive "${native_archive}" \
+                --platform "${platform}" \
+                --pins-file bin/release/cpa-v8-pins.json
               cp "${native_archive}" dist/release/native/
+            done
+            for arch in amd64 arm64; do
               slot_stage="${RUNNER_TEMP}/slot_stage_${arch}"
               rm -rf "${slot_stage}"
               mkdir -p "${slot_stage}"
@@ -943,13 +956,25 @@ jobs:
               ephemeral_slot_args+=(--allow-ephemeral-slot-key --slot-public-key "${RUNNER_TEMP}/ephemeral-slot-signing-key.pub.json")
             fi
           fi
-          for arch in amd64 arm64; do
-            native_archive="dist/release/native/cpamp-native-v2_${RELEASE_TAG}_linux_${arch}.tar.gz"
+          for platform in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            os="${platform%/*}"
+            arch="${platform#*/}"
+            ext="tar.gz"
+            if [ "${os}" = "windows" ]; then
+              ext="zip"
+            fi
+            native_archive="dist/release/native/cpamp-native-v2_${RELEASE_TAG}_${os}_${arch}.${ext}"
             if [ ! -f "${native_archive}" ]; then
               echo "STOP: missing native archive ${native_archive}" >&2
               exit 1
             fi
+            python3 bin/release/verify-embedded-candidate.py \
+              --verify-native-archive "${native_archive}" \
+              --platform "${platform}" \
+              --pins-file bin/release/cpa-v8-pins.json
             native_args+=(--native-archive "${native_archive}")
+          done
+          for arch in amd64 arm64; do
             slot_archive="dist/release/cpamp-slot_${RELEASE_TAG}_linux_${arch}.tar.gz"
             if [ ! -f "${slot_archive}" ]; then
               echo "STOP: missing signed slot archive ${slot_archive}" >&2
@@ -960,8 +985,14 @@ jobs:
           node bin/release/generate-release-info.mjs "${RELEASE_TAG}" dist/release/release-info.json \
             "${mode_flags[@]}" --pairing dist/release/embedded-release-pairing.json \
             ${ephemeral_slot_args[@]+"${ephemeral_slot_args[@]}"} "${native_args[@]}" "${slot_args[@]}"
-          for arch in amd64 arm64; do
-            mv "dist/release/native/cpamp-native-v2_${RELEASE_TAG}_linux_${arch}.tar.gz" dist/release/
+          for platform in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            os="${platform%/*}"
+            arch="${platform#*/}"
+            ext="tar.gz"
+            if [ "${os}" = "windows" ]; then
+              ext="zip"
+            fi
+            mv "dist/release/native/cpamp-native-v2_${RELEASE_TAG}_${os}_${arch}.${ext}" dist/release/
           done
           rmdir dist/release/native
           (
@@ -969,6 +1000,10 @@ jobs:
             sha256sum \
               "cpamp-native-v2_${RELEASE_TAG}_linux_amd64.tar.gz" \
               "cpamp-native-v2_${RELEASE_TAG}_linux_arm64.tar.gz" \
+              "cpamp-native-v2_${RELEASE_TAG}_darwin_amd64.tar.gz" \
+              "cpamp-native-v2_${RELEASE_TAG}_darwin_arm64.tar.gz" \
+              "cpamp-native-v2_${RELEASE_TAG}_windows_amd64.zip" \
+              "cpamp-native-v2_${RELEASE_TAG}_windows_arm64.zip" \
               "cpamp-slot_${RELEASE_TAG}_linux_amd64.tar.gz" \
               "cpamp-slot_${RELEASE_TAG}_linux_arm64.tar.gz" \
               management.html \
@@ -1330,6 +1365,10 @@ jobs:
           if [ "${RELEASE_MAJOR}" = "2" ]; then
             test -s "dist/release/cpamp-native-v2_${RELEASE_TAG}_linux_amd64.tar.gz"
             test -s "dist/release/cpamp-native-v2_${RELEASE_TAG}_linux_arm64.tar.gz"
+            test -s "dist/release/cpamp-native-v2_${RELEASE_TAG}_darwin_amd64.tar.gz"
+            test -s "dist/release/cpamp-native-v2_${RELEASE_TAG}_darwin_arm64.tar.gz"
+            test -s "dist/release/cpamp-native-v2_${RELEASE_TAG}_windows_amd64.zip"
+            test -s "dist/release/cpamp-native-v2_${RELEASE_TAG}_windows_arm64.zip"
             test -s "dist/release/cpamp-slot_${RELEASE_TAG}_linux_amd64.tar.gz"
             test -s "dist/release/cpamp-slot_${RELEASE_TAG}_linux_arm64.tar.gz"
             test -s dist/release/docker-compose.v2-embedded.yml
