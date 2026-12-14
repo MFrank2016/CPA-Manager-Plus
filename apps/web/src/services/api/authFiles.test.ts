@@ -324,6 +324,121 @@ describe('authFilesApi list normalization', () => {
     expect(mocks.get).toHaveBeenCalledTimes(1);
   });
 
+  it('scopes credential lookups over v8 /credentials and filters full responses from older CPA builds', async () => {
+    mocks.get.mockResolvedValue({
+      files: [
+        {
+          name: 'shared.json',
+          id: 'runtime-1',
+          auth_index: 'auth-1',
+          type: 'codex',
+        },
+        {
+          name: 'shared.json',
+          id: 'runtime-2',
+          auth_index: 'auth-2',
+          type: 'codex',
+          siwc_bound: true,
+        },
+        {
+          name: 'unrelated.json',
+          id: 'runtime-3',
+          auth_index: 'auth-2',
+          type: 'codex',
+        },
+      ],
+    });
+    const requestScope = {
+      apiBase: 'http://old-cpa.local:8317',
+      managementKey: 'old-cpa-key',
+    };
+
+    const result = await authFilesApi.lookup(
+      { name: 'shared.json', authIndex: 'auth-2' },
+      requestScope
+    );
+
+    expect(mocks.get).toHaveBeenCalledWith('/credentials', {
+      baseURL: 'http://old-cpa.local:8317/v8/management',
+      headers: { Authorization: 'Bearer old-cpa-key' },
+      cpampScopedRequest: true,
+      cpampV8Namespace: true,
+      params: { name: 'shared.json', auth_index: 'auth-2' },
+    });
+    expect(result).toEqual([
+      expect.objectContaining({
+        name: 'shared.json',
+        id: 'runtime-2',
+        auth_index: 'auth-2',
+        siwc_bound: true,
+      }),
+    ]);
+  });
+
+  it('falls back to /auth-files for scoped lookups on pre-v8 404/405 responses and propagates other errors', async () => {
+    const requestScope = {
+      apiBase: 'http://legacy-cpa.local:8317',
+      managementKey: 'legacy-key',
+    };
+    mocks.get
+      .mockRejectedValueOnce(Object.assign(new Error('Not Found'), { status: 404 }))
+      .mockResolvedValueOnce({
+        files: [
+          {
+            name: 'shared.json',
+            id: 'runtime-1',
+            auth_index: 'auth-1',
+            type: 'codex',
+          },
+          {
+            name: 'unrelated.json',
+            id: 'runtime-2',
+            auth_index: 'auth-2',
+            type: 'codex',
+          },
+        ],
+      });
+
+    const fallback = await authFilesApi.lookup(
+      { name: 'shared.json', authIndex: 'auth-1' },
+      requestScope
+    );
+
+    expect(mocks.get).toHaveBeenNthCalledWith(1, '/credentials', {
+      baseURL: 'http://legacy-cpa.local:8317/v8/management',
+      headers: { Authorization: 'Bearer legacy-key' },
+      cpampScopedRequest: true,
+      cpampV8Namespace: true,
+      params: { name: 'shared.json', auth_index: 'auth-1' },
+    });
+    expect(mocks.get).toHaveBeenNthCalledWith(2, '/auth-files', {
+      baseURL: 'http://legacy-cpa.local:8317/v0/management',
+      headers: { Authorization: 'Bearer legacy-key' },
+      cpampScopedRequest: true,
+      params: { name: 'shared.json', auth_index: 'auth-1' },
+    });
+    expect(fallback).toEqual([
+      expect.objectContaining({
+        name: 'shared.json',
+        id: 'runtime-1',
+        auth_index: 'auth-1',
+      }),
+    ]);
+
+    mocks.get.mockReset();
+    mocks.get.mockRejectedValueOnce(Object.assign(new Error('Unauthorized'), { status: 401 }));
+    await expect(authFilesApi.lookup({ name: 'shared.json' })).rejects.toThrow('Unauthorized');
+    expect(mocks.get).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns an empty array for blank lookup names and null payloads', async () => {
+    await expect(authFilesApi.lookup({ name: '   ' })).resolves.toEqual([]);
+    expect(mocks.get).not.toHaveBeenCalled();
+
+    mocks.get.mockResolvedValueOnce(null);
+    await expect(authFilesApi.lookup({ name: 'shared.json' })).resolves.toEqual([]);
+  });
+
   it('preserves same-name auth file rows when authIndex differs', async () => {
     mocks.get.mockResolvedValue({
       files: [

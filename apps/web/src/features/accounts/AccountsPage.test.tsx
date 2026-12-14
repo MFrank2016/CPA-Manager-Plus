@@ -380,6 +380,7 @@ const { mocks } = vi.hoisted(() => {
       files: [codexFile] as AuthFileItem[],
       useRealAuthFilesData: false,
       authFilesList: vi.fn<() => Promise<{ files: AuthFileItem[] }>>(),
+      authFilesLookup: vi.fn<() => Promise<AuthFileItem[]>>(),
       authFilesSetStatus: vi.fn<
         (
           ...args: unknown[]
@@ -461,6 +462,7 @@ const { mocks } = vi.hoisted(() => {
       ),
       batchDownload: vi.fn(async () => undefined),
       batchDelete: vi.fn(),
+      reconcileAuthFileSource: vi.fn(async (_name?: string) => undefined),
       handleDelete: vi.fn(),
       handleDownload: vi.fn(async () => undefined),
       handleCredentialRefresh: vi.fn(async () => undefined),
@@ -744,6 +746,7 @@ vi.mock('@/features/authFiles/hooks/useAuthFilesData', async (importOriginal) =>
       batchSetStatus: mocks.batchSetStatus,
       batchPatchFields: mocks.batchPatchFields,
       batchDelete: mocks.batchDelete,
+      reconcileAuthFileSource: mocks.reconcileAuthFileSource,
     };
   };
   return {
@@ -1019,6 +1022,7 @@ vi.mock('@/services/api', () => ({
   },
   authFilesApi: {
     list: mocks.authFilesList,
+    lookup: mocks.authFilesLookup,
     setStatus: mocks.authFilesSetStatus,
     setStatusWithFallback: mocks.authFilesSetStatus,
     setStatusWithPluginSourceFallback: mocks.authFilesSetStatus,
@@ -1523,6 +1527,8 @@ describe('AccountsPage replacement flows', () => {
     mocks.useRealAuthFilesData = false;
     mocks.authFilesList.mockReset();
     mocks.authFilesList.mockImplementation(async () => ({ files: mocks.files }));
+    mocks.authFilesLookup.mockReset();
+    mocks.authFilesLookup.mockResolvedValue([]);
     mocks.authFilesSetStatus.mockReset();
     mocks.authFilesSetStatus.mockImplementation(async () => {
       throw new Error('Unexpected status mutation in read-only test');
@@ -1581,6 +1587,7 @@ describe('AccountsPage replacement flows', () => {
     mocks.deselectAll.mockClear();
     mocks.batchSetStatus.mockClear();
     mocks.batchPatchFields.mockClear();
+    mocks.reconcileAuthFileSource.mockClear();
     redeemReqSeq = 0;
     resetCodexResetCreditLocksForTests();
     clearCodexResetCreditAuditLogForTests();
@@ -5539,6 +5546,68 @@ describe('AccountsPage replacement flows', () => {
     );
     expect(mocks.navigate).not.toHaveBeenCalled();
   });
+
+  it.each(['table', 'grid'])(
+    'keeps a single row status toggle scoped in %s layout',
+    async (layout) => {
+      mocks.location = { pathname: '/accounts', search: `?layout=${layout}` };
+      const pending = createDeferred<undefined>();
+      mocks.batchSetStatus.mockReturnValueOnce(pending.promise);
+      const renderer = await renderAccountsPage();
+      mocks.loadFiles.mockClear();
+      mocks.deselectAll.mockClear();
+      const statusToggle = () =>
+        renderer.root
+          .findAllByType(ToggleSwitch)
+          .find((node) => node.props.ariaLabel === 'auth_files.status_toggle_label')!;
+
+      await act(async () => {
+        statusToggle().props.onChange(false);
+      });
+
+      expect(mocks.batchSetStatus).toHaveBeenCalledExactlyOnceWith(
+        [getAuthFilePatchTarget(mocks.files[0])],
+        false
+      );
+      expect(statusToggle().props.disabled).toBe(true);
+      await act(async () => {
+        pending.resolve(undefined);
+      });
+
+      expect(mocks.loadFiles).not.toHaveBeenCalled();
+      expect(mocks.deselectAll).toHaveBeenCalledTimes(1);
+      expect(statusToggle().props.disabled).toBe(false);
+    }
+  );
+
+  it.each([true, false])(
+    'keeps the full reload for a multi-row status action with enabled=%s',
+    async (enabled) => {
+      mocks.files = [
+        makeCodexFile('first.json', 'auth-1', 'first@example.com'),
+        makeCodexFile('second.json', 'auth-2', 'second@example.com'),
+      ];
+      mocks.selectedFiles = new Set(mocks.files.map(getAuthFileSelectionKey));
+      mocks.selectionCount = 2;
+      const renderer = await renderAccountsPage();
+      mocks.loadFiles.mockClear();
+      mocks.deselectAll.mockClear();
+
+      await act(async () => {
+        await findButtonByText(
+          renderer,
+          enabled ? 'accounts.enable' : 'accounts.disable'
+        ).props.onClick();
+      });
+
+      expect(mocks.batchSetStatus).toHaveBeenCalledExactlyOnceWith(
+        mocks.files.map(getAuthFilePatchTarget),
+        enabled
+      );
+      expect(mocks.loadFiles).toHaveBeenCalledTimes(1);
+      expect(mocks.deselectAll).toHaveBeenCalledTimes(1);
+    }
+  );
 
   it('patches Codex websockets through auth-index aware batch fields', async () => {
     mocks.selectedFiles = new Set(['codex.json\u0000auth-1']);
@@ -18162,14 +18231,14 @@ describe('AccountsPage replacement flows', () => {
     // 4. Local status toggle committed while a silent refresh is in flight must not be overwritten by the stale passive response.
     const staleBeforeToggle = createDeferred<{ files: AuthFileItem[] }>();
     const disabledItem = { ...file, disabled: true, unavailable: false, status: 'active' };
-    let currentBackendItem = enabledItem;
-    mocks.authFilesList.mockImplementation(async () => ({ files: [currentBackendItem] }));
     mocks.authFilesList.mockReturnValueOnce(staleBeforeToggle.promise);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(60_000);
     });
     expect(mocks.authFilesList).toHaveBeenCalledTimes(5);
 
+    let currentBackendItem = enabledItem;
+    mocks.authFilesLookup.mockImplementation(async () => [currentBackendItem]);
     mocks.authFilesSetStatus.mockImplementationOnce(async () => {
       currentBackendItem = disabledItem;
       return {

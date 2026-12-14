@@ -15,8 +15,10 @@ import {
   readAuthFileStatusAccountId,
   readAuthFileStatusAccountIdInvalid,
   readAuthFileStatusAccountSnapshot,
+  readAuthFileStatusAuthIndex,
   readAuthFileStatusCodexMember,
   readAuthFileStatusCodexMemberInvalid,
+  readAuthFileStatusPhysicalName,
   readAuthFileStatusProvider,
   readAuthFileStatusRuntimeId,
   normalizeCodexMemberSnapshot,
@@ -39,6 +41,7 @@ export type AuthFileStatusTarget = {
   accountSnapshot?: string | null;
 };
 export type AuthFileDeleteIdentityTarget = AuthFileStatusTarget;
+export type AuthFileLookupTarget = Pick<AuthFileStatusTarget, 'name' | 'authIndex'>;
 export type AuthFilePluginSourceFallbackVerifier = () => Promise<void>;
 export type AuthFileStatusPluginSourceFallbackVerifier = () => Promise<AuthFileStatusTarget[]>;
 type AuthFileEntry = AuthFilesResponse['files'][number];
@@ -571,6 +574,27 @@ const dedupeAuthFilesResponse = (payload: AuthFilesResponse): AuthFilesResponse 
     files: normalizedFiles,
     total: normalizedFiles.length,
   };
+};
+
+const filterAuthFileLookupResponse = (
+  files: AuthFileItem[],
+  target: AuthFileLookupTarget
+): AuthFileItem[] => {
+  const name = String(target.name ?? '').trim();
+  const authIndex =
+    target.authIndex === undefined || target.authIndex === null
+      ? ''
+      : String(target.authIndex).trim();
+  if (!name) return [];
+  return files.filter((file) => {
+    if (
+      readAuthFileStatusRuntimeId(file) !== name &&
+      readAuthFileStatusPhysicalName(file) !== name
+    ) {
+      return false;
+    }
+    return !authIndex || readAuthFileStatusAuthIndex(file) === authIndex;
+  });
 };
 
 const parseAuthFileJsonObject = (rawText: string): Record<string, unknown> => {
@@ -1147,30 +1171,63 @@ const buildAuthFileStatusPayload = (
   };
 };
 
+const readAuthFilesEndpoint = async (
+  requestScope?: AuthFilesApiRequestScope,
+  params?: Record<string, string>
+): Promise<AuthFilesResponse> => {
+  const v8Config: ScopedApiRequestConfig = {
+    ...(requestScope
+      ? createScopedV8ApiRequestConfig(requestScope)
+      : { cpampV8Namespace: true }),
+    ...(params ? { params } : {}),
+  };
+  try {
+    return await apiClient.get<AuthFilesResponse>('/credentials', v8Config);
+  } catch (err: unknown) {
+    const status = typeof err === 'object' && err !== null && 'status' in err ? err.status : undefined;
+    if (status !== 404 && status !== 405) {
+      throw err;
+    }
+    const fallbackConfig =
+      requestScope || params
+        ? {
+            ...(requestScope ? createScopedApiRequestConfig(requestScope) : {}),
+            ...(params ? { params } : {}),
+          }
+        : undefined;
+    return fallbackConfig
+      ? await apiClient.get<AuthFilesResponse>('/auth-files', fallbackConfig)
+      : await apiClient.get<AuthFilesResponse>('/auth-files');
+  }
+};
+
 export const authFilesApi = {
   list: async (requestScope?: AuthFilesApiRequestScope) => {
-    const v8Config: ScopedApiRequestConfig = requestScope
-      ? createScopedV8ApiRequestConfig(requestScope)
-      : { cpampV8Namespace: true };
-    try {
-      const response = await apiClient.get<AuthFilesResponse>('/credentials', v8Config);
-      return dedupeAuthFilesResponse(response);
-    } catch (err: unknown) {
-      const status =
-        typeof err === 'object' && err !== null && 'status' in err
-          ? (err as { status?: unknown }).status
-          : undefined;
-      if (status !== 404 && status !== 405) {
-        throw err;
-      }
-      const fallbackResponse = requestScope
-        ? await apiClient.get<AuthFilesResponse>(
-            '/auth-files',
-            createScopedApiRequestConfig(requestScope)
-          )
-        : await apiClient.get<AuthFilesResponse>('/auth-files');
-      return dedupeAuthFilesResponse(fallbackResponse);
-    }
+    const response = await readAuthFilesEndpoint(requestScope);
+    return dedupeAuthFilesResponse(response);
+  },
+
+  lookup: async (
+    target: AuthFileLookupTarget,
+    requestScope?: AuthFilesApiRequestScope
+  ): Promise<AuthFileItem[]> => {
+    const name = String(target.name ?? '').trim();
+    if (!name) return [];
+    const authIndex =
+      target.authIndex === undefined || target.authIndex === null
+        ? ''
+        : String(target.authIndex).trim();
+    const params = {
+      name,
+      ...(authIndex ? { auth_index: authIndex } : {}),
+    };
+    const response = await readAuthFilesEndpoint(requestScope, params);
+    // Older CPA builds may ignore lookup parameters. Always filter the response
+    // locally so a caller cannot mistake a full inventory for a scoped result.
+    return filterAuthFileLookupResponse(dedupeAuthFilesResponse(response).files, {
+      name,
+      ...(authIndex ? { authIndex } : {}),
+    });
   },
 
   setStatus: (
