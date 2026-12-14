@@ -231,7 +231,7 @@ export interface AccountMetricOperationalContext {
 export interface AccountRowFilters extends AccountMetricOperationalContext {
   provider: string;
   status: AccountStatusFilter;
-  plan: string;
+  plan: string | readonly string[];
   quotaBand: AccountQuotaBand;
   search: string;
   codexStatusBySelectionKey?: ReadonlyMap<string, AuthFileCodexStatusSummary>;
@@ -733,8 +733,18 @@ export const filterAccountRows = (rows: AccountRow[], filters: AccountRowFilters
     // so it must be compared directly against the row's canonical value. Re-canonicalizing
     // it per row provider would re-introduce cross-provider collisions (e.g. Codex `pro`
     // mapping to `pro_200` while Claude/Antigravity `pro` stays `pro`).
-    if (filters.plan !== 'all' && rowPlan !== filters.plan) {
-      return false;
+    if (typeof filters.plan === 'string') {
+      const trimmedPlan = filters.plan.trim();
+      if (trimmedPlan && trimmedPlan !== 'all' && rowPlan !== trimmedPlan) {
+        return false;
+      }
+    } else if (Array.isArray(filters.plan)) {
+      const selectedPlans = filters.plan
+        .map((item) => item.trim())
+        .filter((item) => item.length > 0 && item !== 'all');
+      if (selectedPlans.length > 0 && !selectedPlans.includes(rowPlan)) {
+        return false;
+      }
     }
     if (
       !matchesStatusFilter(
@@ -893,6 +903,22 @@ export const getPlanOptionValue = (_rows: AccountRow[], value: string, _t?: TFun
     return normalizedValue || value;
   }
   return normalizedValue;
+};
+
+export const getPlanOptionValues = (
+  rows: AccountRow[],
+  values: readonly string[],
+  t?: TFunction
+): string[] => {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const value of values) {
+    const normalized = getPlanOptionValue(rows, value, t).trim();
+    if (!normalized || normalized === 'all' || seen.has(normalized)) continue;
+    seen.add(normalized);
+    result.push(normalized);
+  }
+  return result;
 };
 
 const matchesStatusFilter = (

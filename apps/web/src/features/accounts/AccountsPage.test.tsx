@@ -10,6 +10,7 @@ import { Drawer } from '@/components/ui/Drawer';
 import { DropdownMenu } from '@/components/ui/DropdownMenu';
 import { Input } from '@/components/ui/Input';
 import { Select } from '@/components/ui/Select';
+import { MultiSelect } from '@/components/ui/MultiSelect';
 import { SiwcStatusBadge } from '@/components/ui/SiwcStatusBadge';
 import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import { ProviderStatusBar } from '@/components/providers/ProviderStatusBar';
@@ -4987,7 +4988,7 @@ describe('AccountsPage replacement flows', () => {
 
     const renderer = await renderAccountsPage();
     const planSelect = renderer.root
-      .findAllByType(Select)
+      .findAllByType(MultiSelect)
       .find((node) => node.props.ariaLabel === 'accounts.plan_filter');
     if (!planSelect) throw new Error('Accounts plan filter not found');
 
@@ -4996,10 +4997,9 @@ describe('AccountsPage replacement flows', () => {
       label: 'Unknown plan',
     });
     await act(async () => {
-      planSelect.props.onChange('unknown');
+      planSelect.props.onChange(['unknown']);
       await Promise.resolve();
     });
-
     expect(
       renderer.root.findAllByProps({
         'data-account-card': getAuthFileSelectionKey(mocks.files[0]),
@@ -5030,17 +5030,17 @@ describe('AccountsPage replacement flows', () => {
     const renderer = await renderAccountsPage();
     const getPlanSelect = () => {
       const select = renderer.root
-        .findAllByType(Select)
+        .findAllByType(MultiSelect)
         .find((node) => node.props.ariaLabel === 'accounts.plan_filter');
       if (!select) throw new Error('Accounts plan filter not found');
       return select;
     };
 
     await act(async () => {
-      getPlanSelect().props.onChange('pro');
+      getPlanSelect().props.onChange(['pro']);
       await Promise.resolve();
     });
-    expect(getPlanSelect().props.value).toBe('pro');
+    expect(getPlanSelect().props.values).toEqual(['pro']);
     expect(getPlanSelect().props.options).toContainEqual({ value: 'pro', label: 'Pro' });
     expect(getAccountListItemTexts(renderer)).toHaveLength(1);
     expect(getAccountListItemTexts(renderer)[0]).toContain('claude-pro.json');
@@ -5052,7 +5052,7 @@ describe('AccountsPage replacement flows', () => {
     });
 
     const updatedSelect = getPlanSelect();
-    expect(updatedSelect.props.value).toBe('pro');
+    expect(updatedSelect.props.values).toEqual(['pro']);
     expect(updatedSelect.props.options).toContainEqual({ value: 'pro', label: 'Pro' });
     expect(updatedSelect.props.options).not.toContainEqual({ value: 'pro', label: 'Pro 200' });
     expect(
@@ -5077,7 +5077,7 @@ describe('AccountsPage replacement flows', () => {
     const renderer = await renderAccountsPage();
     const getPlanSelect = () => {
       const select = renderer.root
-        .findAllByType(Select)
+        .findAllByType(MultiSelect)
         .find((node) => node.props.ariaLabel === 'accounts.plan_filter');
       if (!select) throw new Error('Accounts plan filter not found');
       return select;
@@ -5085,10 +5085,10 @@ describe('AccountsPage replacement flows', () => {
     const canonical = 'unknown:antigravity:antigravity future';
 
     await act(async () => {
-      getPlanSelect().props.onChange(canonical);
+      getPlanSelect().props.onChange([canonical]);
       await Promise.resolve();
     });
-    expect(getPlanSelect().props.value).toBe(canonical);
+    expect(getPlanSelect().props.values).toEqual([canonical]);
     expect(getPlanSelect().props.options).toContainEqual({
       value: canonical,
       label: 'Antigravity Future',
@@ -5101,12 +5101,66 @@ describe('AccountsPage replacement flows', () => {
     });
 
     const updatedSelect = getPlanSelect();
-    expect(updatedSelect.props.value).toBe(canonical);
+    expect(updatedSelect.props.values).toEqual([canonical]);
     const selectedOption = updatedSelect.props.options.find(
       (option: { value: string }) => option.value === canonical
     );
     expect(selectedOption?.label).toBe('antigravity future');
     expect(selectedOption?.label).not.toContain('unknown:antigravity:');
+  });
+
+  it('supports multi-select plan OR filtering, single removal, and clearing back to all plans', async () => {
+    const claudePro = {
+      name: 'claude-pro.json',
+      type: 'claude',
+      provider: 'claude',
+      account: 'claude-pro@example.com',
+      id_token: { planType: 'plan_pro' },
+      disabled: false,
+    } as AuthFileItem;
+    const codexPlus = {
+      ...makeCodexFile('codex-plus.json', 'codex-plus-auth', 'codex-plus@example.com'),
+      planType: 'plus',
+    } as AuthFileItem;
+    const codexFree = {
+      ...makeCodexFile('codex-free.json', 'codex-free-auth', 'codex-free@example.com'),
+      planType: 'free',
+    } as AuthFileItem;
+    mocks.files = [claudePro, codexPlus, codexFree];
+
+    const renderer = await renderAccountsPage();
+    const getPlanSelect = () => {
+      const select = renderer.root
+        .findAllByType(MultiSelect)
+        .find((node) => node.props.ariaLabel === 'accounts.plan_filter');
+      if (!select) throw new Error('Accounts plan filter not found');
+      return select;
+    };
+
+    await act(async () => {
+      getPlanSelect().props.onChange(['pro', 'plus']);
+      await Promise.resolve();
+    });
+    expect(getPlanSelect().props.values).toEqual(['pro', 'plus']);
+    const orItems = getAccountListItemTexts(renderer);
+    expect(orItems).toHaveLength(2);
+    expect(orItems.some((text) => text.includes('claude-pro.json'))).toBe(true);
+    expect(orItems.some((text) => text.includes('codex-plus.json'))).toBe(true);
+    expect(orItems.some((text) => text.includes('codex-free.json'))).toBe(false);
+
+    await act(async () => {
+      getPlanSelect().props.onChange(['plus']);
+      await Promise.resolve();
+    });
+    expect(getAccountListItemTexts(renderer)).toHaveLength(1);
+    expect(getAccountListItemTexts(renderer)[0]).toContain('codex-plus.json');
+
+    await act(async () => {
+      getPlanSelect().props.onChange([]);
+      await Promise.resolve();
+    });
+    expect(getPlanSelect().props.values).toEqual([]);
+    expect(getAccountListItemTexts(renderer)).toHaveLength(3);
   });
 
   it('updates the accounts view query when switching views', async () => {
