@@ -122,7 +122,7 @@ const authFileWriteContentSHA256Header = "X-CPAMP-Auth-File-Write-Content-SHA256
 
 const maxAuthFileMutationRequestBytes int64 = 10*1024*1024 + 64*1024
 const maxAuthFileMutationResponseBytes int64 = 1024 * 1024
-const maxPluginManagementOriginBodyBytes int64 = 10 * 1024 * 1024
+const maxPluginManagementOriginBodyBytes int64 = 256 << 10
 const authFileOwnershipPersistenceTimeout = 5 * time.Second
 
 var errAuthFileMutationBodyTooLarge = errors.New("auth file mutation body is too large")
@@ -482,12 +482,24 @@ func (s *Service) proxyWithResponseHook(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	if rewritePluginOrigin {
-		if err := rewritePluginManagementOriginBody(r, target); err != nil {
+		var bodyErr error
+		if isPluginResource || (r.URL != nil && IsCPAPluginResourcePath(r.URL.Path)) {
+			bodyErr = enforcePluginResourceBodyLimit(r)
+		} else if !useSavedManagementKey {
+			bodyErr = enforcePluginResourceBodyLimit(r)
+			if bodyErr == nil {
+				bodyErr = rewritePluginManagementOriginBody(r, target)
+			}
+		} else {
+			bodyErr = rewritePluginManagementOriginBody(r, target)
+		}
+		if bodyErr != nil {
+			closeUnreadProxyBody(w, r)
 			status := http.StatusBadRequest
-			if errors.Is(err, errPluginManagementBodyTooLarge) {
+			if errors.Is(bodyErr, errPluginManagementBodyTooLarge) {
 				status = http.StatusRequestEntityTooLarge
 			}
-			writeError(w, status, err)
+			writeError(w, status, bodyErr)
 			return
 		}
 	}
@@ -1779,14 +1791,113 @@ func normalizeFileNames(values []string) []string {
 func restoreRequestBody(r *http.Request, body []byte) {
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	r.ContentLength = int64(len(body))
-	bodyCopy := append([]byte(nil), body...)
+	r.TransferEncoding = nil
+	if r.Header != nil {
+		r.Header.Del("Transfer-Encoding")
+		r.Header.Set("Content-Length", fmt.Sprintf("%d", len(body)))
+	}
 	r.GetBody = func() (io.ReadCloser, error) {
-		return io.NopCloser(bytes.NewReader(bodyCopy)), nil
+		return io.NopCloser(bytes.NewReader(body)), nil
 	}
 }
 
+func closeUnreadProxyBody(w http.ResponseWriter, r *http.Request) {
+	if r == nil || r.Body == nil || r.Body == http.NoBody || (r.ContentLength == 0 && len(r.TransferEncoding) == 0) {
+		return
+	}
+	if !r.ProtoAtLeast(2, 0) {
+		w.Header().Set("Connection", "close")
+	}
+	_ = http.NewResponseController(w).SetReadDeadline(time.Unix(1, 0))
+}
+
+func enforcePluginResourceBodyLimit(r *http.Request) error {
+	if r == nil || r.Body == nil || r.Body == http.NoBody || (r.ContentLength == 0 && len(r.TransferEncoding) == 0) {
+		return nil
+	}
+	if r.ContentLength > maxPluginManagementOriginBodyBytes {
+		return errPluginManagementBodyTooLarge
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxPluginManagementOriginBodyBytes+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(raw)) > maxPluginManagementOriginBodyBytes {
+		return errPluginManagementBodyTooLarge
+	}
+	if errClose := r.Body.Close(); errClose != nil {
+		return errClose
+	}
+	restoreRequestBody(r, raw)
+	return nil
+}
+
+func splitUnquotedContentTypes(raw string) []string {
+	var parts []string
+	inQuotes := false
+	escaped := false
+	start := 0
+	for i := 0; i < len(raw); i++ {
+		if escaped {
+			escaped = false
+			continue
+		}
+		switch raw[i] {
+		case '\\':
+			if inQuotes {
+				escaped = true
+			}
+		case '"':
+			inQuotes = !inQuotes
+		case ',':
+			if !inQuotes {
+				parts = append(parts, raw[start:i])
+				start = i + 1
+			}
+		}
+	}
+	parts = append(parts, raw[start:])
+	return parts
+}
+
+func hasJSONContentType(header http.Header) bool {
+	if header == nil {
+		return false
+	}
+	for _, value := range header.Values("Content-Type") {
+		for _, part := range splitUnquotedContentTypes(value) {
+			if isJSONContentType(part) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasMultipleContentTypes(header http.Header) bool {
+	if header == nil {
+		return false
+	}
+	values := header.Values("Content-Type")
+	if len(values) > 1 {
+		return true
+	}
+	return len(values) == 1 && len(splitUnquotedContentTypes(values[0])) > 1
+}
+
 func rewriteCodexInviteOrigin(header http.Header, target *url.URL) {
-	if header == nil || target == nil || header.Get(codexInviteOriginHeader) == "" {
+	if header == nil || target == nil || len(header.Values(codexInviteOriginHeader)) == 0 {
+		return
+	}
+	hasValue := false
+	for _, value := range header.Values(codexInviteOriginHeader) {
+		if strings.TrimSpace(value) != "" {
+			hasValue = true
+			break
+		}
+	}
+	if !hasValue {
+		header.Del(codexInviteOriginHeader)
 		return
 	}
 	origin := target.Scheme + "://" + target.Host
@@ -1796,51 +1907,235 @@ func rewriteCodexInviteOrigin(header http.Header, target *url.URL) {
 	header.Set(codexInviteOriginHeader, origin)
 }
 
+func isPluginJSONWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+func trimPluginJSONWhitespaceAndBOM(raw []byte) []byte {
+	start := 0
+	for start < len(raw) && isPluginJSONWhitespace(raw[start]) {
+		start++
+	}
+	if bytes.HasPrefix(raw[start:], []byte("\xef\xbb\xbf")) {
+		start += 3
+		for start < len(raw) && isPluginJSONWhitespace(raw[start]) {
+			start++
+		}
+	}
+	end := len(raw)
+	for end > start && isPluginJSONWhitespace(raw[end-1]) {
+		end--
+	}
+	return raw[start:end]
+}
+
 func rewritePluginManagementOriginBody(r *http.Request, target *url.URL) error {
-	if r == nil || r.Body == nil || target == nil || !isJSONContentType(r.Header.Get("Content-Type")) {
+	if r == nil || r.Body == nil || r.Body == http.NoBody || target == nil ||
+		(r.URL != nil && IsCPAPluginResourcePath(r.URL.Path)) ||
+		(r.ContentLength == 0 && len(r.TransferEncoding) == 0) {
 		return nil
 	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, maxPluginManagementOriginBodyBytes+1))
-	if err != nil {
-		return err
+
+	jsonCT := hasJSONContentType(r.Header)
+	multipleCT := hasMultipleContentTypes(r.Header)
+
+	var raw []byte
+	if !jsonCT {
+		const peekChunkSize = 512
+		const maxConsecutiveEmptyReads = 100
+		var peeked []byte
+		scanIdx := 0
+		bomChecked := false
+		eof := false
+		foundNonWS := false
+		var firstByte byte
+		emptyReads := 0
+
+		for !foundNonWS {
+			for scanIdx < len(peeked) {
+				b := peeked[scanIdx]
+				if isPluginJSONWhitespace(b) {
+					scanIdx++
+					continue
+				}
+				if !bomChecked && b == 0xef {
+					if len(peeked)-scanIdx < 3 {
+						if !eof {
+							break
+						}
+						firstByte = b
+						foundNonWS = true
+						break
+					}
+					bomChecked = true
+					if peeked[scanIdx+1] == 0xbb && peeked[scanIdx+2] == 0xbf {
+						scanIdx += 3
+						continue
+					}
+					firstByte = b
+					foundNonWS = true
+					break
+				}
+				firstByte = b
+				foundNonWS = true
+				break
+			}
+			if foundNonWS {
+				break
+			}
+			if int64(len(peeked)) > maxPluginManagementOriginBodyBytes {
+				return errPluginManagementBodyTooLarge
+			}
+			if eof {
+				if errClose := r.Body.Close(); errClose != nil {
+					return errClose
+				}
+				restoreRequestBody(r, peeked)
+				return nil
+			}
+			remaining := int(maxPluginManagementOriginBodyBytes) + 1 - len(peeked)
+			if remaining <= 0 {
+				return errPluginManagementBodyTooLarge
+			}
+			chunkSize := peekChunkSize
+			if remaining < chunkSize {
+				chunkSize = remaining
+			}
+			buf := make([]byte, chunkSize)
+			n, err := r.Body.Read(buf)
+			if n > 0 {
+				emptyReads = 0
+				peeked = append(peeked, buf[:n]...)
+			}
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					eof = true
+					continue
+				}
+				return err
+			}
+			if n == 0 {
+				emptyReads++
+				if emptyReads >= maxConsecutiveEmptyReads {
+					return io.ErrNoProgress
+				}
+			}
+		}
+
+		if firstByte != '{' {
+			origBody := r.Body
+			r.Body = struct {
+				io.Reader
+				io.Closer
+			}{
+				Reader: io.MultiReader(bytes.NewReader(peeked), origBody),
+				Closer: origBody,
+			}
+			return nil
+		}
+
+		if r.ContentLength > maxPluginManagementOriginBodyBytes || int64(len(peeked)) > maxPluginManagementOriginBodyBytes {
+			return errPluginManagementBodyTooLarge
+		}
+		if eof {
+			raw = peeked
+		} else {
+			remainingLimit := maxPluginManagementOriginBodyBytes + 1 - int64(len(peeked))
+			rest, err := io.ReadAll(io.LimitReader(r.Body, remainingLimit))
+			if err != nil {
+				return err
+			}
+			raw = append(peeked, rest...)
+			if int64(len(raw)) > maxPluginManagementOriginBodyBytes {
+				return errPluginManagementBodyTooLarge
+			}
+		}
+		if errClose := r.Body.Close(); errClose != nil {
+			return errClose
+		}
+	} else {
+		if r.ContentLength > maxPluginManagementOriginBodyBytes {
+			return errPluginManagementBodyTooLarge
+		}
+		var err error
+		raw, err = io.ReadAll(io.LimitReader(r.Body, maxPluginManagementOriginBodyBytes+1))
+		if err != nil {
+			return err
+		}
+		if int64(len(raw)) > maxPluginManagementOriginBodyBytes {
+			return errPluginManagementBodyTooLarge
+		}
+		if errClose := r.Body.Close(); errClose != nil {
+			return errClose
+		}
+		if multipleCT {
+			r.Header.Set("Content-Type", "application/json")
+		}
 	}
-	if errClose := r.Body.Close(); errClose != nil {
-		return errClose
-	}
-	if int64(len(raw)) > maxPluginManagementOriginBodyBytes {
-		return errPluginManagementBodyTooLarge
-	}
-	if len(bytes.TrimSpace(raw)) == 0 {
+
+	trimmedNoBOM := trimPluginJSONWhitespaceAndBOM(raw)
+	if len(trimmedNoBOM) == 0 {
+		if multipleCT {
+			return errors.New("ambiguous Content-Type headers with empty JSON body")
+		}
 		restoreRequestBody(r, raw)
 		return nil
 	}
 
-	var payload map[string]json.RawMessage
-	if errUnmarshal := json.Unmarshal(raw, &payload); errUnmarshal != nil {
-		restoreRequestBody(r, raw)
+	if trimmedNoBOM[0] == '{' {
+		var payload map[string]json.RawMessage
+		dec := json.NewDecoder(bytes.NewReader(trimmedNoBOM))
+		if errDecode := dec.Decode(&payload); errDecode != nil {
+			if multipleCT {
+				return errors.New("ambiguous Content-Type headers with invalid JSON body")
+			}
+			return errors.New("invalid JSON object in plugin management request body")
+		}
+		if _, errTok := dec.Token(); errTok != io.EOF {
+			return errors.New("unexpected trailing data after JSON object")
+		}
+
+		var matchingKeys []string
+		for k := range payload {
+			if strings.EqualFold(k, managementOriginJSONField) {
+				matchingKeys = append(matchingKeys, k)
+			}
+		}
+		if len(matchingKeys) == 0 {
+			restoreRequestBody(r, raw)
+			return nil
+		}
+
+		origin := target.Scheme + "://" + target.Host
+		if origin == "://" {
+			restoreRequestBody(r, raw)
+			return nil
+		}
+		encodedOrigin, errMarshal := json.Marshal(origin)
+		if errMarshal != nil {
+			restoreRequestBody(r, raw)
+			return errMarshal
+		}
+		for _, k := range matchingKeys {
+			delete(payload, k)
+		}
+		payload[managementOriginJSONField] = encodedOrigin
+		next, errMarshal := json.Marshal(payload)
+		if errMarshal != nil {
+			restoreRequestBody(r, raw)
+			return errMarshal
+		}
+		restoreRequestBody(r, next)
 		return nil
 	}
-	if _, ok := payload[managementOriginJSONField]; !ok {
-		restoreRequestBody(r, raw)
-		return nil
+
+	if !json.Valid(trimmedNoBOM) {
+		if multipleCT {
+			return errors.New("ambiguous Content-Type headers with invalid JSON body")
+		}
+		return errors.New("invalid JSON in plugin management request body")
 	}
-	origin := target.Scheme + "://" + target.Host
-	if origin == "://" {
-		restoreRequestBody(r, raw)
-		return nil
-	}
-	encodedOrigin, errMarshal := json.Marshal(origin)
-	if errMarshal != nil {
-		restoreRequestBody(r, raw)
-		return errMarshal
-	}
-	payload[managementOriginJSONField] = encodedOrigin
-	next, errMarshal := json.Marshal(payload)
-	if errMarshal != nil {
-		restoreRequestBody(r, raw)
-		return errMarshal
-	}
-	restoreRequestBody(r, next)
+	restoreRequestBody(r, raw)
 	return nil
 }
 
