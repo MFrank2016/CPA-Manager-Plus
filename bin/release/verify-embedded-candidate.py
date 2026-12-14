@@ -277,16 +277,41 @@ NATIVE_BINARIES = (
 )
 
 
+def _normalize_archive_member_path(raw_name):
+    if not isinstance(raw_name, str) or not raw_name:
+        raise ValueError("empty archive member path")
+    if raw_name.startswith("/") or raw_name.startswith("\\") or "\\" in raw_name:
+        raise ValueError("unsafe archive member path: " + raw_name)
+    if len(raw_name) >= 2 and raw_name[0].isalpha() and raw_name[1] == ":":
+        raise ValueError("unsafe archive member path: " + raw_name)
+    if ".." in raw_name.split("/"):
+        raise ValueError("unsafe archive member path: " + raw_name)
+    rel = raw_name
+    while rel.startswith("./"):
+        rel = rel[2:]
+    if not rel or rel == "." or rel.startswith("/"):
+        raise ValueError("unsafe archive member path: " + raw_name)
+    parts = [p for p in rel.split("/") if p not in ("", ".")]
+    if not parts or ".." in parts:
+        raise ValueError("unsafe archive member path: " + raw_name)
+    return "/".join(parts)
+
+
 def _read_native_archive_entries(archive_path, archive_format):
     entries = {}
+    seen_ci = set()
     if archive_format == "tar.gz":
         with tarfile.open(archive_path, "r:gz") as tf:
             for member in tf.getmembers():
-                if not member.isfile():
+                if member.isdir():
+                    if member.name not in (".", "./"):
+                        _normalize_archive_member_path(member.name.rstrip("/"))
                     continue
-                rel = member.name.lstrip("./")
-                if rel.startswith("/") or ".." in PurePosixPath(rel).parts:
-                    raise ValueError("unsafe archive member path: " + member.name)
+                if not member.isreg():
+                    raise ValueError("unsupported non-regular archive member: " + member.name)
+                rel = _normalize_archive_member_path(member.name)
+                if rel in entries:
+                    raise ValueError("duplicate archive member path: " + rel)
                 extracted = tf.extractfile(member)
                 require(extracted is not None, "unreadable archive member: " + member.name)
                 entries[rel] = extracted.read()
@@ -294,10 +319,16 @@ def _read_native_archive_entries(archive_path, archive_format):
         with zipfile.ZipFile(archive_path, "r") as zf:
             for info in zf.infolist():
                 if info.is_dir():
+                    if info.filename not in (".", "./"):
+                        _normalize_archive_member_path(info.filename.rstrip("/"))
                     continue
-                rel = info.filename.lstrip("./")
-                if rel.startswith("/") or ".." in PurePosixPath(rel).parts:
-                    raise ValueError("unsafe archive member path: " + info.filename)
+                rel = _normalize_archive_member_path(info.filename)
+                if rel in entries:
+                    raise ValueError("duplicate archive member path: " + rel)
+                lower = rel.lower()
+                if lower in seen_ci:
+                    raise ValueError("case-insensitive duplicate archive member path: " + rel)
+                seen_ci.add(lower)
                 entries[rel] = zf.read(info)
     else:
         raise ValueError("unsupported native archive format: " + str(archive_format))

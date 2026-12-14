@@ -17,17 +17,21 @@ $HomeDir = if ($env:CPAMP_HOME) {
 }
 $DefaultRunDir = Join-Path $HomeDir 'run'
 $DefaultLogDir = Join-Path $HomeDir 'logs'
+$DefaultDataDir = Join-Path $HomeDir 'data'
 $BinOverride = if ($env:CPAMP_BIN) { $env:CPAMP_BIN } else { $env:CPA_MANAGER_PLUS_BIN }
 $RunDirOverride = if ($env:CPAMP_RUN_DIR) { $env:CPAMP_RUN_DIR } else { $env:CPA_MANAGER_PLUS_RUN_DIR }
 $LogDirOverride = if ($env:CPAMP_LOG_DIR) { $env:CPAMP_LOG_DIR } else { $env:CPA_MANAGER_PLUS_LOG_DIR }
+$DataDirOverride = if ($env:USAGE_DATA_DIR) { $env:USAGE_DATA_DIR } elseif ($env:CPAMP_DATA_DIR) { $env:CPAMP_DATA_DIR } else { $env:CPA_MANAGER_PLUS_DATA_DIR }
 $PidFileOverride = if ($env:CPAMP_PID_FILE) { $env:CPAMP_PID_FILE } else { $env:CPA_MANAGER_PLUS_PID_FILE }
 $LogFileOverride = if ($env:CPAMP_LOG_FILE) { $env:CPAMP_LOG_FILE } else { $env:CPA_MANAGER_PLUS_LOG_FILE }
 $ErrLogFileOverride = if ($env:CPAMP_ERR_LOG_FILE) { $env:CPAMP_ERR_LOG_FILE } else { $env:CPA_MANAGER_PLUS_ERR_LOG_FILE }
 $RunDirIsDefault = -not $RunDirOverride
 $LogDirIsDefault = -not $LogDirOverride
+$DataDirIsDefault = -not $DataDirOverride
 $Binary = if ($BinOverride) { $BinOverride } else { Join-Path $ScriptDir "$AppName.exe" }
 $RunDir = if ($RunDirOverride) { $RunDirOverride } else { $DefaultRunDir }
 $LogDir = if ($LogDirOverride) { $LogDirOverride } else { $DefaultLogDir }
+$DataDir = if ($DataDirOverride) { $DataDirOverride } else { $DefaultDataDir }
 $PidFile = if ($PidFileOverride) { $PidFileOverride } else { Join-Path $RunDir "$AppName.pid" }
 $LogFile = if ($LogFileOverride) { $LogFileOverride } else { Join-Path $LogDir "$AppName.log" }
 $ErrLogFile = if ($ErrLogFileOverride) { $ErrLogFileOverride } else { Join-Path $LogDir "$AppName.err.log" }
@@ -53,11 +57,9 @@ Commands:
 
 migrate-from-v1 options:
   --from-dir PATH          1.x Native installation directory (required)
-  --from-cpa-dir PATH      Optional 1.x managed CPA directory
-  --external-cpa-url URL   Optional external CPA URL
   --scratch-dir PATH       Optional isolated scratch directory
+  --confirm                Required to execute non-dry-run migration
   --dry-run                Run preflight only without mutating state
-
 Environment overrides:
   CPAMP_HOME         Installation root directory
   CPAMP_NATIVE_MODE  Force 'v1' or 'v2' mode
@@ -268,6 +270,9 @@ function Should-ManageExistingDirectory {
   if ($LogDirIsDefault -and $normalizedPath -ieq (Resolve-NormalizedPath $LogDir)) {
     return $true
   }
+  if ($DataDirIsDefault -and $normalizedPath -ieq (Resolve-NormalizedPath $DataDir)) {
+    return $true
+  }
 
   return $false
 }
@@ -336,14 +341,16 @@ function Get-ProcessSnapshot {
 }
 
 function Read-PidRecord {
-  if (-not (Test-Path -LiteralPath $PidFile)) {
+  param([string]$TargetPidFile = $PidFile)
+
+  if (-not (Test-Path -LiteralPath $TargetPidFile)) {
     return $null
   }
 
-  Assert-SafeRuntimeFileTarget -Path $PidFile
-  Assert-SafeRuntimeFileParent -Path $PidFile
+  Assert-SafeRuntimeFileTarget -Path $TargetPidFile
+  Assert-SafeRuntimeFileParent -Path $TargetPidFile
 
-  $raw = (Get-Content -LiteralPath $PidFile -Raw).Trim()
+  $raw = (Get-Content -LiteralPath $TargetPidFile -Raw).Trim()
   if (-not $raw) {
     return [pscustomobject]@{ Format = 'invalid' }
   }
@@ -376,11 +383,13 @@ function Read-PidRecord {
 }
 
 function Get-PidRecordState {
-  if (-not (Test-Path -LiteralPath $PidFile)) {
+  param([string]$TargetPidFile = $PidFile)
+
+  if (-not (Test-Path -LiteralPath $TargetPidFile)) {
     return [pscustomobject]@{ State = 'missing' }
   }
 
-  $record = Read-PidRecord
+  $record = Read-PidRecord -TargetPidFile $TargetPidFile
   if (-not $record -or $record.Format -eq 'invalid') {
     return [pscustomobject]@{ State = 'invalid'; Record = $record }
   }
@@ -560,6 +569,7 @@ try {
 function Prepare-RuntimePaths {
   Ensure-PrivateDirectory -Path $RunDir -ManageExisting:(Should-ManageExistingDirectory -Path $RunDir)
   Ensure-PrivateDirectory -Path $LogDir -ManageExisting:(Should-ManageExistingDirectory -Path $LogDir)
+  Ensure-PrivateDirectory -Path $DataDir -ManageExisting:(Should-ManageExistingDirectory -Path $DataDir)
   Prepare-PrivateFile -Path $LogFile
   Prepare-PrivateFile -Path $ErrLogFile
 }
@@ -784,6 +794,71 @@ function Show-V2Status {
   }
 }
 
+function Test-PathsOverlap {
+  param(
+    [string]$PathA,
+    [string]$PathB
+  )
+
+  $normA = (Resolve-NormalizedPath $PathA).TrimEnd('\', '/')
+  $normB = (Resolve-NormalizedPath $PathB).TrimEnd('\', '/')
+  if ($normA -ieq $normB) {
+    return $true
+  }
+  $prefixA = "$normA\"
+  $prefixB = "$normB\"
+  return $normA.StartsWith($prefixB, [System.StringComparison]::OrdinalIgnoreCase) -or
+    $normB.StartsWith($prefixA, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Test-ProcessBelongsToDir {
+  param(
+    [pscustomobject]$Snapshot,
+    [string]$ExpectedDir
+  )
+
+  if (-not $Snapshot -or -not $ExpectedDir) {
+    return $false
+  }
+
+  $normDir = (Resolve-NormalizedPath $ExpectedDir).TrimEnd('\', '/')
+  $dirPrefix = "$normDir\"
+  if ($Snapshot.BinaryPath) {
+    $normBin = Resolve-NormalizedPath $Snapshot.BinaryPath
+    return $normBin.StartsWith($dirPrefix, [System.StringComparison]::OrdinalIgnoreCase)
+  }
+  if ($Snapshot.CommandLine) {
+    return $Snapshot.CommandLine.IndexOf($normDir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0
+  }
+  return $false
+}
+
+function Write-MigrateEvidence {
+  param(
+    [string]$BundleDir,
+    [string]$Status,
+    [string]$FromDir,
+    [string]$LegacyDataDir,
+    [string]$TargetDataDir,
+    [string]$ErrorMessage = ''
+  )
+
+  Ensure-PrivateDirectory -Path $BundleDir -ManageExisting:$true
+  $evidencePath = Join-Path $BundleDir 'migrate-from-v1-state.json'
+  $payload = [ordered]@{
+    status        = $Status
+    fromDir       = $FromDir
+    legacyDataDir = $LegacyDataDir
+    targetDataDir = $TargetDataDir
+    bundleDir     = $BundleDir
+    updatedAtUtc  = (Get-Date).ToUniversalTime().ToString('o')
+  }
+  if ($ErrorMessage) {
+    $payload.error = $ErrorMessage
+  }
+  ($payload | ConvertTo-Json -Depth 4) | Set-Content -LiteralPath $evidencePath -Encoding UTF8
+}
+
 function Invoke-MigrateFromV1 {
   param([string[]]$Options = @())
 
@@ -792,6 +867,7 @@ function Invoke-MigrateFromV1 {
   $externalCpaUrl = $null
   $scratchDir = $null
   $dryRun = $false
+  $confirm = $false
 
   for ($i = 0; $i -lt $Options.Count; $i++) {
     switch ($Options[$i]) {
@@ -814,12 +890,27 @@ function Invoke-MigrateFromV1 {
       '--dry-run' {
         $dryRun = $true
       }
+      '--confirm' {
+        $confirm = $true
+      }
       default {
         throw "Unknown migrate-from-v1 option: $($Options[$i])"
       }
     }
   }
 
+  if ($fromCpaDir) {
+    throw '--from-cpa-dir is not supported by Windows migrate-from-v1: Windows migrate-from-v1 currently migrates 1.x Manager data only.'
+  }
+  if ($externalCpaUrl) {
+    throw '--external-cpa-url is not supported by Windows migrate-from-v1: Windows migrate-from-v1 currently migrates 1.x Manager data only.'
+  }
+  if ($dryRun -and $confirm) {
+    throw '--dry-run and --confirm cannot be combined.'
+  }
+  if (-not $dryRun -and -not $confirm) {
+    throw 'migrate-from-v1 requires --confirm for non-dry-run execution (or pass --dry-run to preview).'
+  }
   if (-not $fromDir) {
     throw 'migrate-from-v1 requires --from-dir <path>'
   }
@@ -830,12 +921,21 @@ function Invoke-MigrateFromV1 {
     throw "v2 manager binary does not exist: $V2ManagerBin"
   }
 
-  $legacyDataDir = Join-Path $fromDir 'data'
+  $normFromDir = Resolve-NormalizedPath $fromDir
+  $normHomeDir = Resolve-NormalizedPath $HomeDir
+  $legacyDataDir = Join-Path $normFromDir 'data'
   if (-not (Test-Path -LiteralPath $legacyDataDir)) {
-    $legacyDataDir = $fromDir
+    $legacyDataDir = $normFromDir
   }
-  $targetDataDir = $DataDir
-  $bundleDir = Join-Path $HomeDir 'upgrade-bundle'
+  $targetDataDir = Resolve-NormalizedPath $DataDir
+  $bundleDir = Join-Path $normHomeDir 'upgrade-bundle'
+
+  if ((Test-PathsOverlap -PathA $normFromDir -PathB $normHomeDir) -or
+      (Test-PathsOverlap -PathA $legacyDataDir -PathB $targetDataDir) -or
+      (Test-PathsOverlap -PathA $normFromDir -PathB $targetDataDir) -or
+      (Test-PathsOverlap -PathA $legacyDataDir -PathB $normHomeDir)) {
+    throw "Refusing overlapping source ($normFromDir) and target ($normHomeDir / $targetDataDir) paths."
+  }
 
   $scratchArgs = @()
   if ($scratchDir) {
@@ -856,23 +956,46 @@ function Invoke-MigrateFromV1 {
     return
   }
 
+  Prepare-RuntimePaths
+
   foreach ($legacyName in @('cpa-manager-plus', 'cpamp')) {
-    $legacyPidFile = Join-Path (Join-Path $fromDir 'run') "$legacyName.pid"
-    $legacyPid = Read-SimplePidFile -Path $legacyPidFile
-    if ($legacyPid -and (Test-ProcessAlive -ProcessId $legacyPid)) {
-      Write-Host "Stopping running 1.x $legacyName (PID $legacyPid)..."
-      Stop-Process -Id $legacyPid -ErrorAction SilentlyContinue
-      Start-Sleep -Seconds 2
-      if (Test-ProcessAlive -ProcessId $legacyPid) {
-        Stop-Process -Id $legacyPid -Force -ErrorAction SilentlyContinue
+    $legacyPidFile = Join-Path (Join-Path $normFromDir 'run') "$legacyName.pid"
+    if (-not (Test-Path -LiteralPath $legacyPidFile)) {
+      continue
+    }
+    $legacyState = Get-PidRecordState -TargetPidFile $legacyPidFile
+    switch ($legacyState.State) {
+      'active' {
+        if (-not (Test-ProcessBelongsToDir -Snapshot $legacyState.Snapshot -ExpectedDir $normFromDir)) {
+          throw "Refusing to stop 1.x ${legacyName}: PID $($legacyState.Record.Pid) from $legacyPidFile does not belong to $normFromDir."
+        }
+        Write-Host "Stopping running 1.x $legacyName (PID $($legacyState.Record.Pid))..."
+        Stop-Process -Id $legacyState.Record.Pid -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 2
+        if (Test-ProcessAlive -ProcessId $legacyState.Record.Pid) {
+          Stop-Process -Id $legacyState.Record.Pid -Force -ErrorAction SilentlyContinue
+        }
+      }
+      'conflict' {
+        throw "Refusing to stop 1.x ${legacyName}: PID file $legacyPidFile points to a running process that could not be strongly verified."
+      }
+      default {
+        # missing, stale, or invalid PID file: nothing running to stop
       }
     }
   }
 
-  & $invokeUpgrade (@('upgrade', 'preflight', '--legacy', $legacyDataDir, '--target-dir', $targetDataDir, '--bundle', $bundleDir) + $scratchArgs)
-  & $invokeUpgrade (@('upgrade', 'run', '--legacy', $legacyDataDir, '--target', $targetDataDir, '--bundle', $bundleDir) + $scratchArgs)
-  & $invokeUpgrade (@('upgrade', 'reconcile', '--legacy', $legacyDataDir, '--target', $targetDataDir, '--bundle', $bundleDir, '--json') + $scratchArgs)
-  & $invokeUpgrade (@('upgrade', 'verify', '--legacy', $legacyDataDir, '--target', $targetDataDir, '--bundle', $bundleDir) + $scratchArgs)
+  Write-MigrateEvidence -BundleDir $bundleDir -Status 'running' -FromDir $normFromDir -LegacyDataDir $legacyDataDir -TargetDataDir $targetDataDir
+  try {
+    & $invokeUpgrade (@('upgrade', 'preflight', '--legacy', $legacyDataDir, '--target-dir', $targetDataDir, '--bundle', $bundleDir) + $scratchArgs)
+    & $invokeUpgrade (@('upgrade', 'run', '--legacy', $legacyDataDir, '--target', $targetDataDir, '--bundle', $bundleDir) + $scratchArgs)
+    & $invokeUpgrade (@('upgrade', 'reconcile', '--legacy', $legacyDataDir, '--target', $targetDataDir, '--bundle', $bundleDir, '--json') + $scratchArgs)
+    & $invokeUpgrade (@('upgrade', 'verify', '--legacy', $legacyDataDir, '--target', $targetDataDir, '--bundle', $bundleDir) + $scratchArgs)
+    Write-MigrateEvidence -BundleDir $bundleDir -Status 'completed' -FromDir $normFromDir -LegacyDataDir $legacyDataDir -TargetDataDir $targetDataDir
+  } catch {
+    Write-MigrateEvidence -BundleDir $bundleDir -Status 'failed' -FromDir $normFromDir -LegacyDataDir $legacyDataDir -TargetDataDir $targetDataDir -ErrorMessage $_.Exception.Message
+    throw
+  }
   Write-Host 'Migration from 1.x to v2 completed and verified.'
 }
 

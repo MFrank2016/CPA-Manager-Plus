@@ -192,9 +192,10 @@ function parseHostPlatform(hostPlatform?: string): { os?: string; arch?: string 
   return null;
 }
 
-export function pickDefaultNativeAsset(assets: string[], hostPlatform?: string): string {
-  if (assets.length === 0) return '';
+export function pickDefaultNativeAsset(assets: string[], hostPlatform?: string): string | null {
+  if (assets.length === 0) return null;
   const parsedHost = parseHostPlatform(hostPlatform);
+  const hasKnownHostPlatform = Boolean(parsedHost?.os && parsedHost?.arch);
   let os = parsedHost?.os;
   let arch = parsedHost?.arch;
   if (!parsedHost && typeof navigator !== 'undefined') {
@@ -209,13 +210,16 @@ export function pickDefaultNativeAsset(assets: string[], hostPlatform?: string):
   }
   if (!os && !arch) return assets[0];
   const preferredExt = os === 'windows' ? '.zip' : os ? '.tar.gz' : '';
-  return (
+  const exactMatch =
     (os && arch && preferredExt
       ? assets.find((asset) => asset.toLowerCase().endsWith(`_${os}_${arch}${preferredExt}`))
       : undefined) ||
     (os && arch
       ? assets.find((asset) => asset.toLowerCase().includes(`_${os}_${arch}.`))
-      : undefined) ||
+      : undefined);
+  if (exactMatch) return exactMatch;
+  if (hasKnownHostPlatform) return null;
+  return (
     (os && preferredExt
       ? assets.find((asset) => {
           const lower = asset.toLowerCase();
@@ -522,9 +526,8 @@ function DrawerReleaseDetails({
     scheduleReset(commandTimerRef, () => setCommandCopyState('idle'));
   };
 
-  const activeAsset = nativeAssets.includes(selectedAsset)
-    ? selectedAsset
-    : nativeAssets[0] || '';
+  const activeAsset =
+    selectedAsset && nativeAssets.includes(selectedAsset) ? selectedAsset : '';
   const assetDownloadUrl = activeAsset
     ? `https://github.com/cpamp-hq/cpamp/releases/download/${encodeURIComponent(releaseTag)}/${encodeURIComponent(activeAsset)}`
     : '';
@@ -834,11 +837,23 @@ function DrawerReleaseDetails({
               <>
                 {nativeAssets.length > 0 ? (
                   <div className={styles.drawerNativeStack}>
-                    {nativeAssets.length > 1 && (
+                    {(nativeAssets.length > 1 || !activeAsset) && (
                       <Select
                         id="manager-native-asset"
                         value={activeAsset}
-                        options={nativeAssets.map((asset) => ({ value: asset, label: asset }))}
+                        options={[
+                          ...(!activeAsset
+                            ? [
+                                {
+                                  value: '',
+                                  label: hostPlatform
+                                    ? `${hostPlatform} — ${t('manager_updates.native_package')}`
+                                    : t('manager_updates.native_package'),
+                                },
+                              ]
+                            : []),
+                          ...nativeAssets.map((asset) => ({ value: asset, label: asset })),
+                        ]}
                         onChange={setSelectedAsset}
                         ariaLabel={t('manager_updates.native_package')}
                         className={styles.nativeSelect}

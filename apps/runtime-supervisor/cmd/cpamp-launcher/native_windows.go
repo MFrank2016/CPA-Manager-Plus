@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"golang.org/x/sys/windows"
 )
 
 type windowsNativeBinaries struct {
@@ -71,6 +73,47 @@ func ensureWindowsPrivateDir(dir string) error {
 	}
 	if !st.IsDir() {
 		return fmt.Errorf("expected directory at %s", clean)
+	}
+	return applyPrivatePathACL(clean, true)
+}
+
+func applyPrivatePathACL(path string, isDir bool) error {
+	if err := rejectReparsePoint(path); err != nil {
+		return err
+	}
+	tok := windows.GetCurrentProcessToken()
+	user, err := tok.GetTokenUser()
+	if err != nil {
+		return fmt.Errorf("query process token user for %s: %w", path, err)
+	}
+	if user == nil || user.User.Sid == nil {
+		return fmt.Errorf("missing process token user SID for %s", path)
+	}
+	userSID := user.User.Sid.String()
+	var sddl string
+	if isDir {
+		sddl = fmt.Sprintf("D:P(A;OICI;FA;;;%s)(A;OICI;FA;;;SY)", userSID)
+	} else {
+		sddl = fmt.Sprintf("D:P(A;;FA;;;%s)(A;;FA;;;SY)", userSID)
+	}
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return fmt.Errorf("parse private ACL for %s: %w", path, err)
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		return fmt.Errorf("extract private DACL for %s: %w", path, err)
+	}
+	if err := windows.SetNamedSecurityInfo(
+		path,
+		windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		nil,
+		nil,
+		dacl,
+		nil,
+	); err != nil {
+		return fmt.Errorf("apply private NTFS ACL to %s: %w", path, err)
 	}
 	return nil
 }
@@ -206,7 +249,7 @@ func runStorageCheckWindows(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 	if dataDir == "" {
-		dataDir = envOrDefault("USAGE_DATA_DIR", filepath.Join(DefaultNativeHome, "data"))
+		dataDir = envOrDefault("CPAMP_NATIVE_DATA_DIR", filepath.Join(DefaultNativeHome, "data"))
 	}
 	absDir, err := filepath.Abs(dataDir)
 	if err != nil {

@@ -96,9 +96,19 @@ export const resolveV2NativePlatformSet = (
   if (new Set(platforms).size !== platforms.length) throw new Error(errorMessage);
   if (allowLegacySingleArch && JSON.stringify(platforms) === JSON.stringify(v2LegacyPlatforms))
     return v2LegacyPlatforms;
-  if (!platforms.every((p) => v2NativePlatforms.includes(p))) throw new Error(errorMessage);
-  if (!v2Platforms.every((p) => platforms.includes(p))) throw new Error(errorMessage);
-  return [...platforms];
+  if (
+    platforms.length === v2Platforms.length &&
+    v2Platforms.every((p) => platforms.includes(p))
+  ) {
+    return [...platforms];
+  }
+  if (
+    platforms.length === v2NativePlatforms.length &&
+    v2NativePlatforms.every((p) => platforms.includes(p))
+  ) {
+    return [...platforms];
+  }
+  throw new Error(errorMessage);
 };
 export function v2DockerVersionTag(tag) {
   const v = parseVersion(tag);

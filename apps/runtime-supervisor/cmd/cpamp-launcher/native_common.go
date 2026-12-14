@@ -432,6 +432,10 @@ func writeAtomicPrivateFile(target string, data []byte, mode fs.FileMode) error 
 		_ = os.Remove(tmp)
 		return err
 	}
+	if err := applyPrivatePathACL(tmp, false); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
 	if err := os.Rename(tmp, target); err != nil {
 		_ = os.Remove(tmp)
 		return err

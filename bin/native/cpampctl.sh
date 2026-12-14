@@ -2100,6 +2100,16 @@ apply_install_ownership() {
   fi
 }
 
+xml_escape() {
+  local s="$1"
+  s="${s//&/&amp;}"
+  s="${s//</&lt;}"
+  s="${s//>/&gt;}"
+  s="${s//\"/&quot;}"
+  s="${s//\'/&apos;}"
+  printf '%s' "${s}"
+}
+
 install_darwin_launchagent() {
   local plist_dir="${CPAMP_LAUNCHAGENT_DIR:-${HOME}/Library/LaunchAgents}"
   local label="${CPAMP_LAUNCHAGENT_LABEL:-io.cpamp.native}"
@@ -2147,29 +2157,34 @@ install_darwin_launchagent() {
   chmod 700 "${target_home}/run" "${target_home}/logs" "${target_home}/data"
 
   local plist_path="${plist_dir}/${label}.plist"
+  local esc_label esc_launcher esc_home esc_log_dir
+  esc_label="$(xml_escape "${label}")"
+  esc_launcher="$(xml_escape "${target_launcher_bin}")"
+  esc_home="$(xml_escape "${target_home}")"
+  esc_log_dir="$(xml_escape "${target_home}/logs")"
   cat >"${plist_path}" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>${label}</string>
+  <string>${esc_label}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>${target_launcher_bin}</string>
+    <string>${esc_launcher}</string>
     <string>--mode=native</string>
-    <string>--home=${target_home}</string>
+    <string>--home=${esc_home}</string>
   </array>
   <key>WorkingDirectory</key>
-  <string>${target_home}</string>
+  <string>${esc_home}</string>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
   <true/>
   <key>StandardOutPath</key>
-  <string>${target_home}/logs/cpamp.log</string>
+  <string>${esc_log_dir}/cpamp.log</string>
   <key>StandardErrorPath</key>
-  <string>${target_home}/logs/cpamp.err.log</string>
+  <string>${esc_log_dir}/cpamp.err.log</string>
 </dict>
 </plist>
 EOF
@@ -2185,8 +2200,20 @@ EOF
   echo "Launcher: ${target_launcher_bin}"
 }
 
+_args_contain_linux_systemd_flag() {
+  local arg
+  for arg in "$@"; do
+    case "${arg}" in
+      --unit-dir | --state-dir | --rollback | --from-service | --v2-service | --public-origin | --bundle-dir | --user | --group)
+        return 0
+        ;;
+    esac
+  done
+  return 1
+}
+
 install_service() {
-  if [ "$(uname -s)" = "Darwin" ]; then
+  if [ "$(uname -s)" = "Darwin" ] && [ -z "${CPAMP_SYSTEMCTL_BIN:-}" ] && [ "${CPAMP_TEST_LINUX_SYSTEMD:-0}" != "1" ] && ! _args_contain_linux_systemd_flag "$@"; then
     install_darwin_launchagent "$@"
     return 0
   fi
@@ -5233,6 +5260,52 @@ for (const chk of (Array.isArray(data.checks) ? data.checks : [])) {
   fi
 }
 
+_write_darwin_migrate_evidence() {
+  local bundle_dir="$1"
+  local status="$2"
+  local from_home="$3"
+  local legacy_data_dir="$4"
+  local target_data_dir="$5"
+  local err_msg="${6:-}"
+  mkdir -p "${bundle_dir}"
+  chmod 700 "${bundle_dir}"
+  local ts
+  ts="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  local state_file="${bundle_dir}/migrate-from-v1-state.json"
+  cat >"${state_file}" <<EOF
+{
+  "status": "${status}",
+  "fromHome": "${from_home}",
+  "legacyDataDir": "${legacy_data_dir}",
+  "targetDataDir": "${target_data_dir}",
+  "bundleDir": "${bundle_dir}",
+  "updatedAtUtc": "${ts}",
+  "error": "${err_msg}"
+}
+EOF
+  chmod 600 "${state_file}"
+}
+
+_darwin_pid_belongs_to_home() {
+  local expected_home="$1"
+  local pid_bin="$2"
+  local pid_cmd="$3"
+  local norm_home="${expected_home%/}"
+  if [ -n "${pid_bin}" ]; then
+    case "${pid_bin}" in
+      "${norm_home}/"*) return 0 ;;
+      *) return 1 ;;
+    esac
+  fi
+  if [ -n "${pid_cmd}" ]; then
+    case "${pid_cmd}" in
+      *"${norm_home}"*) return 0 ;;
+      *) return 1 ;;
+    esac
+  fi
+  return 1
+}
+
 migrate_from_v1_darwin() {
   local from_home=""
   local from_cpa_dir=""
@@ -5240,6 +5313,7 @@ migrate_from_v1_darwin() {
   local target_home="${home_dir}"
   local scratch_dir=""
   local dry_run=0
+  local confirm=0
 
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -5272,7 +5346,11 @@ migrate_from_v1_darwin() {
         dry_run=1
         shift
         ;;
-      --confirm | --no-systemctl)
+      --confirm)
+        confirm=1
+        shift
+        ;;
+      --no-systemctl)
         shift
         ;;
       *)
@@ -5281,6 +5359,23 @@ migrate_from_v1_darwin() {
         ;;
     esac
   done
+
+  if [ -n "${from_cpa_dir}" ]; then
+    echo "--from-cpa-dir is not supported by macOS migrate-from-v1: macOS migrate-from-v1 currently migrates 1.x Manager data only." >&2
+    exit 1
+  fi
+  if [ -n "${external_cpa_url}" ]; then
+    echo "--external-cpa-url is not supported by macOS migrate-from-v1: macOS migrate-from-v1 currently migrates 1.x Manager data only." >&2
+    exit 1
+  fi
+  if [ "${dry_run}" -eq 1 ] && [ "${confirm}" -eq 1 ]; then
+    echo "--dry-run and --confirm cannot be combined." >&2
+    exit 1
+  fi
+  if [ "${dry_run}" -eq 0 ] && [ "${confirm}" -eq 0 ]; then
+    echo "migrate-from-v1 on macOS requires --confirm for non-dry-run execution (or pass --dry-run to preview)." >&2
+    exit 1
+  fi
 
   if [ -z "${from_home}" ]; then
     echo "migrate-from-v1 on macOS requires --from-home <dir> (or --from-dir <dir>)" >&2
@@ -5297,12 +5392,26 @@ migrate_from_v1_darwin() {
     exit 1
   fi
 
-  local legacy_data_dir="${from_home}/data"
+  local canon_from_home canon_target_home legacy_data_dir target_data_dir bundle_dir
+  canon_from_home="$(resolve_path "${from_home}")"
+  canon_target_home="$(resolve_path "${target_home}")"
+  legacy_data_dir="${canon_from_home}/data"
   if [ ! -d "${legacy_data_dir}" ]; then
-    legacy_data_dir="${from_home}"
+    legacy_data_dir="${canon_from_home}"
+  else
+    legacy_data_dir="$(resolve_path "${legacy_data_dir}")"
   fi
-  local target_data_dir="${target_home}/data"
-  local bundle_dir="${target_home}/upgrade-bundle"
+  target_data_dir="$(resolve_path "${canon_target_home}/data")"
+  bundle_dir="${canon_target_home}/upgrade-bundle"
+
+  if _paths_overlap "${canon_from_home}" "${canon_target_home}" || \
+     _paths_overlap "${legacy_data_dir}" "${target_data_dir}" || \
+     _paths_overlap "${canon_from_home}" "${target_data_dir}" || \
+     _paths_overlap "${legacy_data_dir}" "${canon_target_home}"; then
+    echo "Refusing overlapping source (${canon_from_home}) and target (${canon_target_home} / ${target_data_dir}) paths." >&2
+    exit 1
+  fi
+
   local scratch_args=()
   if [ -n "${scratch_dir}" ]; then
     scratch_args+=(--scratch-dir "${scratch_dir}")
@@ -5314,31 +5423,64 @@ migrate_from_v1_darwin() {
     return 0
   fi
 
-  local legacy_name legacy_pid_file legacy_pid
+  local legacy_name legacy_pid_file current_bin current_cmd
   for legacy_name in cpa-manager-plus cpamp; do
-    legacy_pid_file="${from_home}/run/${legacy_name}.pid"
-    if [ -f "${legacy_pid_file}" ]; then
-      legacy_pid="$(awk -F= '/^pid=/{print $2; exit} /^[0-9]+$/{print $1; exit}' "${legacy_pid_file}" 2>/dev/null || true)"
-      if [ -n "${legacy_pid}" ] && is_pid_running "${legacy_pid}"; then
-        echo "Stopping running 1.x ${legacy_name} (PID ${legacy_pid})..."
-        kill "${legacy_pid}" >/dev/null 2>&1 || true
-        sleep 2
-        if is_pid_running "${legacy_pid}"; then
-          kill -9 "${legacy_pid}" >/dev/null 2>&1 || true
-        fi
-      fi
+    legacy_pid_file="${canon_from_home}/run/${legacy_name}.pid"
+    if [ ! -e "${legacy_pid_file}" ] && [ ! -L "${legacy_pid_file}" ]; then
+      continue
     fi
+    set_pid_record_state_for "${legacy_pid_file}"
+    case "${record_state}" in
+      active)
+        current_bin="$(process_executable_path "${record_pid}" || true)"
+        current_cmd="$(process_command_line "${record_pid}" || true)"
+        if ! _darwin_pid_belongs_to_home "${canon_from_home}" "${current_bin:-${record_binary}}" "${current_cmd:-${record_command}}"; then
+          echo "Refusing to stop 1.x ${legacy_name}: PID ${record_pid} from ${legacy_pid_file} does not belong to ${canon_from_home}." >&2
+          exit 1
+        fi
+        echo "Stopping running 1.x ${legacy_name} (PID ${record_pid})..."
+        kill "${record_pid}" >/dev/null 2>&1 || true
+        sleep 2
+        if is_pid_running "${record_pid}"; then
+          kill -9 "${record_pid}" >/dev/null 2>&1 || true
+        fi
+        ;;
+      conflict)
+        echo "Refusing to stop 1.x ${legacy_name}: PID file ${legacy_pid_file} points to a running process (PID ${record_pid:-unknown}) that could not be strongly verified." >&2
+        exit 1
+        ;;
+      missing | stale | invalid)
+        ;;
+      *)
+        echo "Refusing to stop 1.x ${legacy_name}: unexpected PID state (${record_state}) for ${legacy_pid_file}." >&2
+        exit 1
+        ;;
+    esac
   done
 
-  "${target_manager_bin}" upgrade preflight --legacy "${legacy_data_dir}" --target-dir "${target_data_dir}" --bundle "${bundle_dir}" ${scratch_args[@]+"${scratch_args[@]}"}
-  "${target_manager_bin}" upgrade run --legacy "${legacy_data_dir}" --target "${target_data_dir}" --bundle "${bundle_dir}" ${scratch_args[@]+"${scratch_args[@]}"}
-  "${target_manager_bin}" upgrade reconcile --legacy "${legacy_data_dir}" --target "${target_data_dir}" --bundle "${bundle_dir}" --json ${scratch_args[@]+"${scratch_args[@]}"}
-  "${target_manager_bin}" upgrade verify --legacy "${legacy_data_dir}" --target "${target_data_dir}" --bundle "${bundle_dir}" ${scratch_args[@]+"${scratch_args[@]}"}
+  _write_darwin_migrate_evidence "${bundle_dir}" "running" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}"
+  if ! "${target_manager_bin}" upgrade preflight --legacy "${legacy_data_dir}" --target-dir "${target_data_dir}" --bundle "${bundle_dir}" ${scratch_args[@]+"${scratch_args[@]}"}; then
+    _write_darwin_migrate_evidence "${bundle_dir}" "failed" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}" "preflight failed"
+    exit 1
+  fi
+  if ! "${target_manager_bin}" upgrade run --legacy "${legacy_data_dir}" --target "${target_data_dir}" --bundle "${bundle_dir}" ${scratch_args[@]+"${scratch_args[@]}"}; then
+    _write_darwin_migrate_evidence "${bundle_dir}" "failed" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}" "run failed"
+    exit 1
+  fi
+  if ! "${target_manager_bin}" upgrade reconcile --legacy "${legacy_data_dir}" --target "${target_data_dir}" --bundle "${bundle_dir}" --json ${scratch_args[@]+"${scratch_args[@]}"}; then
+    _write_darwin_migrate_evidence "${bundle_dir}" "failed" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}" "reconcile failed"
+    exit 1
+  fi
+  if ! "${target_manager_bin}" upgrade verify --legacy "${legacy_data_dir}" --target "${target_data_dir}" --bundle "${bundle_dir}" ${scratch_args[@]+"${scratch_args[@]}"}; then
+    _write_darwin_migrate_evidence "${bundle_dir}" "failed" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}" "verify failed"
+    exit 1
+  fi
+  _write_darwin_migrate_evidence "${bundle_dir}" "completed" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}"
   echo "Migration from 1.x to v2 completed and verified."
 }
 
 migrate_from_v1() {
-  if [ "$(uname -s)" = "Darwin" ]; then
+  if [ "$(uname -s)" = "Darwin" ] && [ -z "${CPAMP_SYSTEMCTL_BIN:-}" ] && [ "${CPAMP_TEST_LINUX_SYSTEMD:-0}" != "1" ] && ! _args_contain_linux_systemd_flag "$@"; then
     migrate_from_v1_darwin "$@"
     return 0
   fi

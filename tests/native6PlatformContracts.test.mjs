@@ -85,6 +85,13 @@ describe('v2 6-platform native release contracts & CPA v8 pins', () => {
     expect(() => resolveV2NativePlatformSet(['darwin/arm64'])).toThrow(
       /Unsupported v2 native platform set/
     );
+    expect(resolveV2NativePlatformSet(['linux/amd64', 'linux/arm64'])).toEqual([
+      'linux/amd64',
+      'linux/arm64',
+    ]);
+    expect(() =>
+      resolveV2NativePlatformSet(['linux/amd64', 'linux/arm64', 'darwin/amd64'])
+    ).toThrow(/Unsupported v2 native platform set/);
 
     const expected6 = expectedV2AssetNames(tag, {
       nativePlatforms: v2NativePlatforms,
@@ -296,6 +303,50 @@ with tempfile.TemporaryDirectory() as td:
         zf.writestr("cpampctl.ps1", b"# ps1\\n")
     res_win = vec.verify_native_archive(win_zip, "windows/amd64", pins_path)
     assert res_win["controlScript"] == "cpampctl.ps1"
+
+    def expect_raises(fn, needle):
+        try:
+            fn()
+        except ValueError as exc:
+            assert needle in str(exc), f"expected {needle!r} in {exc!r}"
+            return
+        raise AssertionError(f"expected ValueError containing {needle!r}")
+
+    bad_rel = td / "bad_rel.tar.gz"
+    with tarfile.open(bad_rel, "w:gz") as tf:
+        ti = tarfile.TarInfo("../bin/cpamp")
+        ti.size = 4
+        tf.addfile(ti, io.BytesIO(b"1234"))
+    expect_raises(lambda: vec._read_native_archive_entries(bad_rel, "tar.gz"), "unsafe archive member path")
+
+    bad_abs = td / "bad_abs.tar.gz"
+    with tarfile.open(bad_abs, "w:gz") as tf:
+        ti = tarfile.TarInfo("/bin/cpamp")
+        ti.size = 4
+        tf.addfile(ti, io.BytesIO(b"1234"))
+    expect_raises(lambda: vec._read_native_archive_entries(bad_abs, "tar.gz"), "unsafe archive member path")
+
+    bad_dup = td / "bad_dup.tar.gz"
+    with tarfile.open(bad_dup, "w:gz") as tf:
+        for member_name in ("bin/cpamp", "./bin/cpamp"):
+            ti = tarfile.TarInfo(member_name)
+            ti.size = 4
+            tf.addfile(ti, io.BytesIO(b"1234"))
+    expect_raises(lambda: vec._read_native_archive_entries(bad_dup, "tar.gz"), "duplicate archive member path")
+
+    bad_sym = td / "bad_sym.tar.gz"
+    with tarfile.open(bad_sym, "w:gz") as tf:
+        ti = tarfile.TarInfo("bin/cpamp")
+        ti.type = tarfile.SYMTYPE
+        ti.linkname = "/etc/passwd"
+        tf.addfile(ti)
+    expect_raises(lambda: vec._read_native_archive_entries(bad_sym, "tar.gz"), "unsupported non-regular archive member")
+
+    bad_zip_ci = td / "bad_ci.zip"
+    with zipfile.ZipFile(bad_zip_ci, "w") as zf:
+        zf.writestr("bin/cpamp.exe", b"1234")
+        zf.writestr("bin/CPAMP.EXE", b"5678")
+    expect_raises(lambda: vec._read_native_archive_entries(bad_zip_ci, "zip"), "case-insensitive duplicate archive member path")
 print("PY_NATIVE_VERIFY_OK")
 `;
     const out = execFileSync('python3', ['-c', script], {

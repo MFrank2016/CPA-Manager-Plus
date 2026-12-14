@@ -7962,6 +7962,19 @@ describe('ManagerUpdatePage', () => {
     );
   });
 
+  it('pickDefaultNativeAsset returns null for known hostPlatform when no exact os+arch asset exists', () => {
+    const assets = [
+      'cpamp-native-v2_v2.0.0_linux_amd64.tar.gz',
+      'cpamp-native-v2_v2.0.0_darwin_amd64.tar.gz',
+    ];
+    expect(pickDefaultNativeAsset(assets, 'darwin/arm64')).toBeNull();
+    expect(pickDefaultNativeAsset(assets, 'windows/amd64')).toBeNull();
+    expect(pickDefaultNativeAsset(assets, 'darwin/amd64')).toBe(
+      'cpamp-native-v2_v2.0.0_darwin_amd64.tar.gz'
+    );
+    expect(pickDefaultNativeAsset(assets, '')).toBeTruthy();
+  });
+
   it('hides online slot self-update controls cleanly on native windows/amd64 and darwin/arm64 when self_update.supported is false', async () => {
     for (const hostPlatform of ['windows/amd64', 'darwin/arm64'] as const) {
       mocks.updates.status = {

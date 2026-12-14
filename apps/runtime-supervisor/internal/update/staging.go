@@ -645,10 +645,3 @@ func digestFile(name string, limit int64) (artifact.ID, error) {
 	return artifact.ID("sha256:" + hex.EncodeToString(hasher.Sum(nil))), nil
 }
 
-func syncDirectory(name string) error {
-	directory, err := os.Open(name)
-	if err != nil {
-		return err
-	}
-	return errors.Join(directory.Sync(), directory.Close())
-}
