@@ -821,7 +821,11 @@ confirm() {
 confirm_cpa_stop_import() {
   local reply
   [ "$mode" = managed ] || return 0
-  [ "$authorize_cpa_stop_import" = 1 ] && return 0
+  [ "$cpa_stop_import_authorized" = 1 ] && return 0
+  if [ "$authorize_cpa_stop_import" = 1 ]; then
+    cpa_stop_import_authorized=1
+    return 0
+  fi
   if [ "$confirmed" = 1 ]; then
     fail 'Managed mode requires explicit CPA stop/import authorization: pass --authorize-cpa-stop-import only if this CPA is exclusively owned and may be stopped and imported, or pass --mode external to keep it running'
   fi
@@ -829,6 +833,7 @@ confirm_cpa_stop_import() {
   printf '%s ' "Type STOP-CPA-IMPORT to confirm CPA $cpa_id is exclusively owned, stop it, and import its config/auths:"
   IFS= read -r reply
   [ "$reply" = STOP-CPA-IMPORT ] || fail 'CPA stop/import not authorized; no source service was stopped (pass --mode external to keep the CPA running)'
+  cpa_stop_import_authorized=1
 }
 
 image=''; manager=''; source_destination=''; source_version=''; cpa=''; cpa_version=''
@@ -956,7 +961,7 @@ fi
 # The manifest is a data file, not an env file or a second migration journal.
 # Docker labels bind these deployment resources; upgrade_operations remains the
 # sole authority for data stages, gap decisions and completion.
-keys=(manifest_version target_topology target_data_dir target_data_daemon_source target_storage_id handoff_compose_file handoff_env_file handoff_project handoff_container_id operation manager_id manager_image source_destination source_type source_source target_source_source source_version manager_running manager_restart_policy cpa_id cpa_image cpa_running cpa_restart_policy cpa_version cpa_config_type cpa_config_source target_cpa_config_source cpa_auth_destination cpa_auth_type cpa_auth_source target_cpa_auth_source mode image_ref image_id image_revision image_version target_name target_id target_volume backup_volume runtime_volume host_ip host_ips host_port published_ports networks extra_network public_host public_origin manager_tz inherited_env_names phase)
+keys=(manifest_version target_topology target_data_dir target_data_daemon_source target_storage_id handoff_compose_file handoff_env_file handoff_project handoff_container_id operation manager_id manager_image source_destination source_type source_source target_source_source source_version manager_running manager_restart_policy cpa_id cpa_image cpa_running cpa_restart_policy cpa_version cpa_config_type cpa_config_source target_cpa_config_source cpa_auth_destination cpa_auth_type cpa_auth_source target_cpa_auth_source cpa_stop_import_authorized mode image_ref image_id image_revision image_version target_name target_id target_volume backup_volume runtime_volume host_ip host_ips host_port published_ports networks extra_network public_host public_origin manager_tz inherited_env_names phase)
 write_state() {
   local key tmp="$state_dir/manifest.$$.new"
   [ ! -e "$tmp" ] && [ ! -L "$tmp" ] || fail 'Unexpected manifest staging file; preserve it and investigate'
@@ -982,6 +987,9 @@ write_state() {
           manager_restart_policy|cpa_restart_policy) continue ;;
         esac
       fi
+      if [ "$key" = cpa_stop_import_authorized ] && [ "$cpa_stop_import_authorized" != 1 ]; then
+        continue
+      fi
       printf '%s\t%s\n' "$key" "${!key}"
     done
   ) > "$tmp"
@@ -993,6 +1001,7 @@ handoff_compose_file=''; handoff_project=''; handoff_container_id=''
 has_target_mount_sources=0
 has_restart_policy_keys=0
 has_handoff_keys=0
+cpa_stop_import_authorized=''
 load_state() {
   local line key value allowed seen='|' target_mount_keys=0 restart_policy_keys=0 handoff_keys_count=0 bind_keys_count=0
   [ -f "$state_dir/manifest" ] && [ ! -L "$state_dir/manifest" ] || fail 'State manifest is not a regular file'
@@ -1006,6 +1015,7 @@ load_state() {
   has_target_mount_sources=0
   has_restart_policy_keys=0
   has_handoff_keys=0
+  cpa_stop_import_authorized=''
   while IFS= read -r line; do
     [[ "$line" == *$'\t'* ]] || fail 'Malformed manifest line'
     key="${line%%$'\t'*}"; value="${line#*$'\t'}"
@@ -1020,10 +1030,13 @@ load_state() {
   done < "$state_dir/manifest"
   for key in "${keys[@]}"; do
     case "$key" in
-      manifest_version|target_topology|target_data_dir|target_data_daemon_source|target_storage_id|handoff_compose_file|handoff_env_file|handoff_project|handoff_container_id|public_origin|cpa_auth_destination|target_source_source|target_cpa_config_source|target_cpa_auth_source|manager_restart_policy|cpa_restart_policy|host_ips|manager_tz|inherited_env_names) ;;
+      manifest_version|target_topology|target_data_dir|target_data_daemon_source|target_storage_id|handoff_compose_file|handoff_env_file|handoff_project|handoff_container_id|public_origin|cpa_auth_destination|cpa_stop_import_authorized|target_source_source|target_cpa_config_source|target_cpa_auth_source|manager_restart_policy|cpa_restart_policy|host_ips|manager_tz|inherited_env_names) ;;
       *) [[ "$seen" == *"|$key|"* ]] || fail "Missing manifest key $key" ;;
     esac
   done
+  if [ -n "$cpa_stop_import_authorized" ]; then
+    [ "$cpa_stop_import_authorized" = 1 ] && [ "$mode" = managed ] || fail 'Invalid recorded CPA stop/import authorization'
+  fi
   for key in target_topology target_data_dir target_data_daemon_source target_storage_id; do
     [[ "$seen" != *"|$key|"* ]] || bind_keys_count=$((bind_keys_count + 1))
   done
@@ -3676,6 +3689,10 @@ else
   [ "$phase" != deployed ] && [ -z "$target_id" ] || fail 'Recorded target disappeared; preserve v2 volumes and recover the original deployment, do not repeat migration'
   check_source_identity
   if [ "$phase" = prepared ]; then
+    if [ "$resume" = 1 ] && [ "$mode" = managed ] && [ "$cpa_stop_import_authorized" != 1 ]; then
+      confirm_cpa_stop_import
+      write_state
+    fi
     if [ "$target_topology" = single-bind-data ]; then
       if [ "$resume" = 1 ]; then
         saved_daemon_data_src="$target_data_daemon_source"
