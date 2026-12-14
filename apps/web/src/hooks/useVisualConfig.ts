@@ -388,6 +388,20 @@ function yamlPathKey(path: YamlPath): string {
   return path.join('\u0000');
 }
 
+function assertNoDuplicateAnchors(doc: YamlDocument): void {
+  const seenAnchors = new Set<string>();
+  visit(doc, (_key, node) => {
+    if (isNode(node) && typeof node.anchor === 'string' && node.anchor) {
+      if (seenAnchors.has(node.anchor)) {
+        throw new Error(
+          `Duplicate YAML anchor "&${node.anchor}" is not supported in visual mode; please edit in YAML source mode.`
+        );
+      }
+      seenAnchors.add(node.anchor);
+    }
+  });
+}
+
 function collectAnchoredNodes(root: unknown): Map<string, YamlNode> {
   const anchored = new Map<string, YamlNode>();
   if (!isNode(root)) return anchored;
@@ -1408,6 +1422,7 @@ export function useVisualConfig(runtime: VisualConfigRuntime = {}) {
       if (doc.errors.length > 0) {
         throw new Error(doc.errors[0]?.message ?? 'Invalid YAML');
       }
+      assertNoDuplicateAnchors(doc);
       const sourceDoc = parseDocument(currentYaml, YAML_EFFECTIVE_PARSE_OPTIONS);
       if (sourceDoc.errors.length > 0) {
         throw new Error(sourceDoc.errors[0]?.message ?? 'Invalid YAML');
@@ -2060,6 +2075,7 @@ export function useVisualConfig(runtime: VisualConfigRuntime = {}) {
       if (reparsed.errors.length > 0) {
         throw new Error(reparsed.errors[0]?.message ?? 'Generated invalid YAML');
       }
+      assertNoDuplicateAnchors(reparsed);
       parseYaml(output, YAML_EFFECTIVE_PARSE_OPTIONS);
       return output;
     },

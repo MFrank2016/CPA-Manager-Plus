@@ -1998,4 +1998,84 @@ describe('useVisualConfig', () => {
     expect(effective['backup-logs']).toEqual({ 'logs-max-total-size-mb': 100 });
     harness.unmount();
   });
+
+  it('fails closed when YAML contains duplicate anchor names instead of corrupting aliases', () => {
+    const harness = mountUseVisualConfig();
+    const yaml = [
+      'observability:',
+      '  logs:',
+      '    debug: &flag false',
+      '    logging-to-file: &flag true',
+      '    request-log: *flag',
+      '',
+    ].join('\n');
+
+    act(() => {
+      expect(harness.getCurrent().loadVisualValuesFromYaml(yaml).ok).toBe(true);
+    });
+    act(() => {
+      harness.getCurrent().setVisualValues({ debug: true });
+    });
+
+    expect(() => harness.getCurrent().applyVisualChangesToYaml(yaml)).toThrow(
+      /Duplicate YAML anchor "&flag"/
+    );
+    harness.unmount();
+  });
+
+  it('preserves semantics or fails closed when editing a parent map containing nested anchors', () => {
+    const harness = mountUseVisualConfig();
+    const yaml = [
+      'observability:',
+      '  logs: &logs_block',
+      '    debug: &flag false',
+      '    logging-to-file: false',
+      '    request-log: *flag',
+      'backup-logs: *logs_block',
+      '',
+    ].join('\n');
+
+    act(() => {
+      expect(harness.getCurrent().loadVisualValuesFromYaml(yaml).ok).toBe(true);
+    });
+    act(() => {
+      harness.getCurrent().setVisualValues({
+        loggingToFile: true,
+      });
+    });
+
+    let updated: string | null = null;
+    let caughtError: unknown = null;
+    try {
+      updated = harness.getCurrent().applyVisualChangesToYaml(yaml);
+    } catch (error) {
+      caughtError = error;
+    }
+
+    if (caughtError !== null) {
+      expect(caughtError).toBeInstanceOf(Error);
+      expect((caughtError as Error).message).toMatch(/Duplicate YAML anchor "&flag"/);
+    } else {
+      expect(updated).not.toBeNull();
+      const effective = parseYaml(updated!, { merge: true }) as {
+        observability?: {
+          logs?: { debug?: boolean; 'logging-to-file'?: boolean; 'request-log'?: boolean };
+        };
+        'backup-logs'?: {
+          debug?: boolean;
+          'logging-to-file'?: boolean;
+          'request-log'?: boolean;
+        };
+      };
+      expect(effective.observability?.logs?.debug).toBe(false);
+      expect(effective.observability?.logs?.['logging-to-file']).toBe(true);
+      expect(effective.observability?.logs?.['request-log']).toBe(false);
+      expect(effective['backup-logs']).toEqual({
+        debug: false,
+        'logging-to-file': false,
+        'request-log': false,
+      });
+    }
+    harness.unmount();
+  });
 });
