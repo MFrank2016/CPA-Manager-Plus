@@ -654,9 +654,11 @@ const buildV2ReleaseInfo = (
   pairingInput,
   nativeAssetNames,
   slotDistribution,
-  nativePlatforms = v2Platforms
+  nativePlatforms = v2Platforms,
+  options = {}
 ) => {
   const pairing = validateV2Pairing(pairingInput, { tag, sourceCommit: sha });
+  const version = parseVersion(tag);
   const versionTag = v2DockerVersionTag(tag);
   const images = v2ImageRegistries.flatMap((registry) =>
     v2ImageRoles.map((role) => ({
@@ -678,7 +680,7 @@ const buildV2ReleaseInfo = (
   return validateInfo(
     {
       schema_version: 2,
-      release: { version: tag, stage: 'beta', source_commit: sha },
+      release: { version: tag, stage: version.stage, source_commit: sha },
       content: contentFor(tag, metadata, repository, v2ReleaseLanguages),
       update: {
         breaking: metadata.update.breaking,
@@ -699,7 +701,12 @@ const buildV2ReleaseInfo = (
       },
     },
     tag,
-    { allowV2Beta: true, requireDualArch: true }
+    {
+      allowV2Beta: true,
+      allowV2ChannelDryRun: assertBooleanOption(options, 'allowV2ChannelDryRun'),
+      dryRun: assertBooleanOption(options, 'dryRun'),
+      requireDualArch: true,
+    }
   );
 };
 
@@ -719,7 +726,8 @@ export function generateReleaseInfo(tag, sha, chineseNotes, options = {}) {
       options.pairing,
       nativeAssetNames,
       slotDistribution,
-      nativePlatforms
+      nativePlatforms,
+      options
     );
   }
   return validateInfo(
@@ -742,6 +750,7 @@ const parseCliArguments = (argumentsList) => {
   const options = {
     dryRun: process.env.DRY_RUN === 'true',
     explicitDryRun: false,
+    allowV2ChannelDryRun: false,
     allowEphemeralSlotKey: false,
     nativeArchives: [],
     slotArchives: [],
@@ -760,6 +769,7 @@ const parseCliArguments = (argumentsList) => {
         options.dryRun = options.explicitDryRun = true;
       }
     } else if (argument === '--allow-v2-beta') options.allowV2Beta = true;
+    else if (argument === '--allow-v2-channel-dry-run') options.allowV2ChannelDryRun = true;
     else if (argument === '--allow-ephemeral-slot-key') {
       const next = argumentsList[index + 1];
       if (next === 'true' || next === 'false') {
@@ -810,6 +820,9 @@ const parseCliArguments = (argumentsList) => {
   if (options.allowEphemeralSlotKey && !options.explicitDryRun) {
     throw new Error('--allow-ephemeral-slot-key requires --dry-run');
   }
+  if (options.allowV2ChannelDryRun && !options.explicitDryRun) {
+    throw new Error('--allow-v2-channel-dry-run requires --dry-run');
+  }
   if (options.slotPublicKey !== undefined) {
     options.slotPublicKeyHex = resolveSlotPublicKeyHex(options.slotPublicKey);
   }
@@ -828,6 +841,7 @@ const runCli = () => {
   const infoOptions = {
     dryRun: options.dryRun,
     allowV2Beta: options.allowV2Beta,
+    allowV2ChannelDryRun: options.allowV2ChannelDryRun,
     allowEphemeralSlotKey: options.allowEphemeralSlotKey,
     ...(options.slotPublicKeyHex !== undefined
       ? { slotPublicKeyHex: options.slotPublicKeyHex }

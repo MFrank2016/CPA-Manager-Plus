@@ -441,6 +441,138 @@ describe('v2 beta release content continuity', () => {
       git: () => sha,
     })).toThrow('Invalid v2 release source');
   });
+
+  it.each([
+    ['v2.0.0-rc.1', 'origin/main', 'origin/v2'],
+    ['v2.0.0', 'origin/main', 'origin/v2'],
+  ])(
+    'supports GA-02 dry-run rehearsal for %s against %s while keeping live mode fail-closed',
+    (tag, expectedRef, wrongRef) => {
+      const sha = 'a'.repeat(40);
+      const templateTag = 'v2.0.0-beta.5';
+      const v2ZhTemplate = readFileSync(
+        new URL(`../docs/release-notes/${templateTag}-zh.md`, import.meta.url),
+        'utf8'
+      );
+      const v2EnTemplate = readFileSync(
+        new URL(`../docs/release-notes/${templateTag}-en.md`, import.meta.url),
+        'utf8'
+      );
+      const v2JaTemplate = readFileSync(
+        new URL(`../docs/release-notes/${templateTag}-ja.md`, import.meta.url),
+        'utf8'
+      );
+      const v2TgTemplate = readFileSync(
+        new URL(`../docs/release-posts/${templateTag}-telegram.html`, import.meta.url),
+        'utf8'
+      );
+      const files = new Map([
+        [`docs/release-notes/${tag}-zh.md`, v2ZhTemplate.replaceAll(templateTag, tag)],
+        [`docs/release-notes/${tag}-en.md`, v2EnTemplate.replaceAll(templateTag, tag)],
+        [`docs/release-notes/${tag}-ja.md`, v2JaTemplate.replaceAll(templateTag, tag)],
+        [`docs/release-posts/${tag}-telegram.html`, v2TgTemplate.replaceAll(templateTag, tag)],
+      ]);
+      const lookupFile = (filePath) => {
+        for (const [rel, content] of files.entries()) {
+          if (filePath === rel || filePath.endsWith(`/${rel}`)) return content;
+        }
+        return undefined;
+      };
+      const readFile = (filePath) => {
+        const found = lookupFile(filePath);
+        if (found === undefined) throw new Error(`missing ${filePath}`);
+        return found;
+      };
+      const fileExists = (filePath) => lookupFile(filePath) !== undefined;
+      const git = (args) => {
+        if (args[0] === 'rev-parse' && args[2] === `${expectedRef}^{commit}`) return sha;
+        if (args[0] === 'show') return readFile(args[1].split(':')[1]);
+        throw new Error(`Unexpected git call: ${args.join(' ')}`);
+      };
+
+      // Live mode must stay strictly fail-closed even when allowV2ChannelDryRun is true.
+      expect(() =>
+        validateReleaseContent({
+          tag,
+          dryRun: false,
+          allowV2Beta: true,
+          allowV2ChannelDryRun: true,
+          readFile,
+          fileExists,
+        })
+      ).toThrow(/live v2 RC and Stable remain fail-closed/);
+      expect(() =>
+        validateReleaseTopology({
+          tag,
+          sha,
+          v2Ref: expectedRef,
+          dryRun: false,
+          allowV2Beta: true,
+          allowV2ChannelDryRun: true,
+          git,
+        })
+      ).toThrow(/live v2 RC and Stable remain fail-closed/);
+
+      // Dry-run rehearsal passes against origin/main and rejects origin/v2.
+      expect(
+        validateReleaseContent({
+          tag,
+          dryRun: true,
+          allowV2Beta: true,
+          allowV2ChannelDryRun: true,
+          readFile,
+          fileExists,
+        })
+      ).toMatchObject({
+        paths: {
+          chinese: `docs/release-notes/${tag}-zh.md`,
+          english: `docs/release-notes/${tag}-en.md`,
+          japanese: `docs/release-notes/${tag}-ja.md`,
+          telegram: `docs/release-posts/${tag}-telegram.html`,
+        },
+      });
+      expect(
+        validateReleaseTopology({
+          tag,
+          sha,
+          v2Ref: expectedRef,
+          dryRun: true,
+          allowV2Beta: true,
+          allowV2ChannelDryRun: true,
+          git,
+        })
+      ).toMatchObject({ candidateSha: sha, sourceRef: expectedRef, dryRun: true });
+      expect(() =>
+        validateReleaseTopology({
+          tag,
+          sha,
+          v2Ref: wrongRef,
+          dryRun: true,
+          allowV2Beta: true,
+          allowV2ChannelDryRun: true,
+          git: () => sha,
+        })
+      ).toThrow(`Invalid v2 release source: expected ${expectedRef}`);
+    }
+  );
+
+  it('rejects --allow-v2-channel-dry-run on validate-release CLI without --dry-run', () => {
+    const cli = spawnSync(
+      process.execPath,
+      [
+        fileURLToPath(new URL('../bin/release/validate-release.mjs', import.meta.url)),
+        '--tag',
+        'v2.0.0-rc.1',
+        '--mode',
+        'notes',
+        '--allow-v2-beta',
+        '--allow-v2-channel-dry-run',
+      ],
+      { encoding: 'utf8' }
+    );
+    expect(cli.status).not.toBe(0);
+    expect(cli.stderr).toContain('--allow-v2-channel-dry-run requires --dry-run');
+  });
   it('fails before IO without both Beta gates', () => {
     const readFile = () => { throw new Error('unexpected file read'); };
     const git = () => { throw new Error('unexpected git call'); };
