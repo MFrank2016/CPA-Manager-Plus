@@ -104,6 +104,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Retired/ambiguous Control ownership is denied at the transport edge;
 		// do not forward Manager/Admin-looking credentials to either upstream.
 		setNoIndexHeader(w)
+		w.Header().Set("Cache-Control", "no-store")
 		http.NotFound(w, r)
 	default:
 		w.Header().Set("X-CPAMP-Route-Owner", "gateway")
@@ -120,6 +121,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				stripped, ok := StripInferenceRequest(r, state.InferenceTarget)
 				if !ok {
 					setNoIndexHeader(w)
+					w.Header().Del("X-CPAMP-Route-Owner")
+					w.Header().Set("Cache-Control", "no-store")
 					http.NotFound(w, r)
 					return
 				}
@@ -148,6 +151,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			if state.InferenceCommitted || state.InferenceTarget != "" {
 				setNoIndexHeader(w)
+				w.Header().Set("Cache-Control", "no-store")
 				http.NotFound(w, r)
 				return
 			}

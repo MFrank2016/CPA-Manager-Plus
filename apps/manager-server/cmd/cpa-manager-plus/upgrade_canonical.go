@@ -526,6 +526,11 @@ func (u *upgradeCanonicalServer) serveHTTP(w http.ResponseWriter, r *http.Reques
 		u.servePluginResource(w, r)
 		return
 	}
+	if proxysvc.IsNonCanonicalProxyNamespaceRequest(r) {
+		w.Header().Set("Cache-Control", "no-store")
+		http.NotFound(w, r)
+		return
+	}
 	if isDecodedUpgradeLegacyEntryAlias(r) {
 		w.Header().Set("Cache-Control", "no-store")
 		http.NotFound(w, r)

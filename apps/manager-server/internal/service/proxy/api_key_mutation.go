@@ -34,7 +34,7 @@ func mutationHash(raw string) string {
 }
 
 func isAPIKeyMutationRequest(r *http.Request) bool {
-	if r.URL.Path != "/v0/management/api-keys" {
+	if r == nil || r.URL == nil || strings.TrimRight(r.URL.Path, "/") != "/v0/management/api-keys" {
 		return false
 	}
 	switch r.Method {

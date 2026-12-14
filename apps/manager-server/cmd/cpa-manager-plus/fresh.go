@@ -1166,6 +1166,11 @@ func (a *freshApplication) serveLegacyEntryAlias(w http.ResponseWriter, r *http.
 }
 
 func (a *freshApplication) canonical(w http.ResponseWriter, r *http.Request) {
+	if proxysvc.IsNonCanonicalProxyNamespaceRequest(r) {
+		w.Header().Set("Cache-Control", "no-store")
+		http.NotFound(w, r)
+		return
+	}
 	op, err := a.current(r.Context())
 	if err != nil {
 		if errors.Is(err, freshstore.ErrNotFresh) {
