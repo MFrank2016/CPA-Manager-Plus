@@ -276,7 +276,10 @@ import {
   type AccountsView,
   type DetailTab,
 } from '@/features/accounts/model/accountsPagePresentation';
-import { buildAccountSubscriptionPresentation } from '@/features/accounts/model/accountSubscriptionPresentation';
+import {
+  buildAccountSubscriptionPresentation,
+  resolveAccountListSubscriptionQuota,
+} from '@/features/accounts/model/accountSubscriptionPresentation';
 import { resolveAccountQuotaWindowUsageAndForecast } from '@/features/accounts/model/accountQuotaWindowUsagePresentation';
 import { formatCompactNumber, formatCompactUsd, formatUsd } from '@/utils/usage';
 import { formatDateTime } from '@/utils/format';
@@ -12414,8 +12417,8 @@ export function AccountsPage() {
       quotaWindows,
       requestEvidence: requestEvidenceBySelectionKey.get(row.selectionKey),
     });
-    const codexQuotaState =
-      row.provider === CODEX_CONFIG.type ? getActiveCodexQuota(row.raw) : undefined;
+    const displayCodexQuota =
+      row.provider === CODEX_CONFIG.type ? getDisplayCodexQuota(row.raw) : undefined;
     const genericQuotaState = !isNativeQuotaProvider(row.provider)
       ? getCredentialScopedQuotaState(baseQuotaStores.genericQuota ?? {}, row.raw)
       : undefined;
@@ -12424,10 +12427,15 @@ export function AccountsPage() {
       : null;
     const subscriptionPresentation = buildAccountSubscriptionPresentation({
       row,
-      codexQuota: codexQuotaState,
+      codexQuota: resolveAccountListSubscriptionQuota({
+        provider: row.provider,
+        displayCodexQuota,
+      }),
       genericQuota: genericQuotaState,
       snapshotPlanType,
     });
+    const codexQuotaState =
+      row.provider === CODEX_CONFIG.type ? getActiveCodexQuota(row.raw) : undefined;
     const codexResetCreditsCount =
       codexQuotaState?.rateLimitResetCreditsAvailableCount ??
       codexQuotaState?.rateLimitResetCredits?.length ??
