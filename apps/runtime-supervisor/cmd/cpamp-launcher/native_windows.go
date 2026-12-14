@@ -56,15 +56,29 @@ func resolveWindowsNativeBinaries(paths nativePathsAndAddrs, envMap map[string]s
 	return bins, nil
 }
 
+func rejectReparsePointAncestors(path string) error {
+	cur := filepath.Clean(path)
+	for {
+		if err := rejectReparsePoint(cur); err != nil {
+			return err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur || parent == "" || parent == "." {
+			return nil
+		}
+		cur = parent
+	}
+}
+
 func ensureWindowsPrivateDir(dir string) error {
 	clean := filepath.Clean(dir)
-	if err := rejectReparsePoint(clean); err != nil {
+	if err := rejectReparsePointAncestors(clean); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(clean, 0o700); err != nil {
 		return err
 	}
-	if err := rejectReparsePoint(clean); err != nil {
+	if err := rejectReparsePointAncestors(clean); err != nil {
 		return err
 	}
 	st, err := os.Lstat(clean)
@@ -78,7 +92,7 @@ func ensureWindowsPrivateDir(dir string) error {
 }
 
 func applyPrivatePathACL(path string, isDir bool) error {
-	if err := rejectReparsePoint(path); err != nil {
+	if err := rejectReparsePointAncestors(path); err != nil {
 		return err
 	}
 	tok := windows.GetCurrentProcessToken()
@@ -119,7 +133,7 @@ func applyPrivatePathACL(path string, isDir bool) error {
 }
 
 func prepareWindowsSecretToken(tokenFile, explicitToken string) (string, error) {
-	if err := rejectReparsePoint(tokenFile); err != nil {
+	if err := rejectReparsePointAncestors(tokenFile); err != nil {
 		return "", err
 	}
 	var tok string
@@ -130,6 +144,9 @@ func prepareWindowsSecretToken(tokenFile, explicitToken string) (string, error) 
 		}
 		if explicitToken != "" && tok != explicitToken {
 			return "", errors.New("Runtime transport secret mismatch")
+		}
+		if err := applyPrivatePathACL(tokenFile, false); err != nil {
+			return "", err
 		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return "", err

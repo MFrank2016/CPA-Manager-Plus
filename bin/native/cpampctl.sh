@@ -1091,7 +1091,11 @@ cleanup_v2_children() {
         i=$((i + 1))
       done
       if is_pid_running "${child_pid}"; then
-        kill -KILL "${child_pid}" >/dev/null 2>&1 || true
+        local verified_child_pid=""
+        verified_child_pid="$(child_pid_if_active "${child_file}" 2>/dev/null || true)"
+        if [ "${verified_child_pid}" = "${child_pid}" ]; then
+          kill -KILL "${child_pid}" >/dev/null 2>&1 || true
+        fi
       fi
     fi
     rm -f "${child_file}"
@@ -1692,7 +1696,7 @@ status_app() {
         done
         echo "PID file: ${pid_file}"
         echo "Log: ${log_file}"
-        if [ "${degraded}" -ne 0 ] && ! { [ "$(uname -s)" = "Darwin" ] && [ -f "${run_dir}/launcher.ready" ]; }; then
+        if [ "${degraded}" -ne 0 ] || [ ! -f "${run_dir}/launcher.ready" ] || [ -L "${run_dir}/launcher.ready" ]; then
           echo "${app_name} is degraded: one or more v2 child processes are not running" >&2
           return 1
         fi
@@ -5260,6 +5264,16 @@ for (const chk of (Array.isArray(data.checks) ? data.checks : [])) {
   fi
 }
 
+_json_escape_fallback() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\n'/\\n}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\t'/\\t}"
+  printf '%s' "${s}"
+}
+
 _write_darwin_migrate_evidence() {
   local bundle_dir="$1"
   local status="$2"
@@ -5272,38 +5286,47 @@ _write_darwin_migrate_evidence() {
   local ts
   ts="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
   local state_file="${bundle_dir}/migrate-from-v1-state.json"
-  cat >"${state_file}" <<EOF
-{
-  "status": "${status}",
-  "fromHome": "${from_home}",
-  "legacyDataDir": "${legacy_data_dir}",
-  "targetDataDir": "${target_data_dir}",
-  "bundleDir": "${bundle_dir}",
-  "updatedAtUtc": "${ts}",
-  "error": "${err_msg}"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import json, sys
+out_path, status, from_home, legacy_data_dir, target_data_dir, bundle_dir, ts, err_msg = sys.argv[1:9]
+payload = {
+    "status": status,
+    "fromHome": from_home,
+    "legacyDataDir": legacy_data_dir,
+    "targetDataDir": target_data_dir,
+    "bundleDir": bundle_dir,
+    "updatedAtUtc": ts,
+    "error": err_msg,
 }
-EOF
+with open(out_path, "w", encoding="utf-8") as fh:
+    json.dump(payload, fh, indent=2)
+    fh.write("\n")
+' "${state_file}" "${status}" "${from_home}" "${legacy_data_dir}" "${target_data_dir}" "${bundle_dir}" "${ts}" "${err_msg}"
+  else
+    printf '{\n  "status": "%s",\n  "fromHome": "%s",\n  "legacyDataDir": "%s",\n  "targetDataDir": "%s",\n  "bundleDir": "%s",\n  "updatedAtUtc": "%s",\n  "error": "%s"\n}\n' \
+      "$(_json_escape_fallback "${status}")" \
+      "$(_json_escape_fallback "${from_home}")" \
+      "$(_json_escape_fallback "${legacy_data_dir}")" \
+      "$(_json_escape_fallback "${target_data_dir}")" \
+      "$(_json_escape_fallback "${bundle_dir}")" \
+      "$(_json_escape_fallback "${ts}")" \
+      "$(_json_escape_fallback "${err_msg}")" >"${state_file}"
+  fi
   chmod 600 "${state_file}"
 }
 
 _darwin_pid_belongs_to_home() {
   local expected_home="$1"
   local pid_bin="$2"
-  local pid_cmd="$3"
   local norm_home="${expected_home%/}"
-  if [ -n "${pid_bin}" ]; then
-    case "${pid_bin}" in
-      "${norm_home}/"*) return 0 ;;
-      *) return 1 ;;
-    esac
+  if [ -z "${norm_home}" ] || [ -z "${pid_bin}" ]; then
+    return 1
   fi
-  if [ -n "${pid_cmd}" ]; then
-    case "${pid_cmd}" in
-      *"${norm_home}"*) return 0 ;;
-      *) return 1 ;;
-    esac
-  fi
-  return 1
+  case "${pid_bin}" in
+    "${norm_home}/"*) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 migrate_from_v1_darwin() {
@@ -5423,7 +5446,9 @@ migrate_from_v1_darwin() {
     return 0
   fi
 
-  local legacy_name legacy_pid_file current_bin current_cmd
+  _write_darwin_migrate_evidence "${bundle_dir}" "stopping_v1" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}"
+
+  local legacy_name legacy_pid_file current_bin orig_start now_start now_bin
   for legacy_name in cpa-manager-plus cpamp; do
     legacy_pid_file="${canon_from_home}/run/${legacy_name}.pid"
     if [ ! -e "${legacy_pid_file}" ] && [ ! -L "${legacy_pid_file}" ]; then
@@ -5433,8 +5458,8 @@ migrate_from_v1_darwin() {
     case "${record_state}" in
       active)
         current_bin="$(process_executable_path "${record_pid}" || true)"
-        current_cmd="$(process_command_line "${record_pid}" || true)"
-        if ! _darwin_pid_belongs_to_home "${canon_from_home}" "${current_bin:-${record_binary}}" "${current_cmd:-${record_command}}"; then
+        orig_start="$(process_start_marker "${record_pid}" || true)"
+        if [ -z "${orig_start}" ] || ! _darwin_pid_belongs_to_home "${canon_from_home}" "${current_bin}"; then
           echo "Refusing to stop 1.x ${legacy_name}: PID ${record_pid} from ${legacy_pid_file} does not belong to ${canon_from_home}." >&2
           exit 1
         fi
@@ -5442,7 +5467,15 @@ migrate_from_v1_darwin() {
         kill "${record_pid}" >/dev/null 2>&1 || true
         sleep 2
         if is_pid_running "${record_pid}"; then
-          kill -9 "${record_pid}" >/dev/null 2>&1 || true
+          now_start="$(process_start_marker "${record_pid}" || true)"
+          now_bin="$(process_executable_path "${record_pid}" || true)"
+          if [ -n "${now_start}" ] && [ "${now_start}" = "${orig_start}" ] && \
+             [ -n "${now_bin}" ] && [ "${now_bin}" = "${current_bin}" ] && \
+             _darwin_pid_belongs_to_home "${canon_from_home}" "${now_bin}"; then
+            kill -KILL "${record_pid}" >/dev/null 2>&1 || true
+          else
+            echo "Refusing to SIGKILL PID ${record_pid}: process identity changed during stop wait." >&2
+          fi
         fi
         ;;
       conflict)

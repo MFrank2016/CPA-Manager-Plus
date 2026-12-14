@@ -3,6 +3,9 @@
 package main
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -48,6 +51,9 @@ func TestWindowsPrivateDirAndACL(t *testing.T) {
 	}
 	if err := ensureWindowsPrivateDir(junction); err == nil {
 		t.Fatalf("expected ensureWindowsPrivateDir to reject junction %s", junction)
+	}
+	if err := ensureWindowsPrivateDir(filepath.Join(junction, "nested", "data")); err == nil {
+		t.Fatalf("expected ensureWindowsPrivateDir to reject descendant of junction %s", junction)
 	}
 }
 
@@ -128,7 +134,8 @@ func TestBuildWindowsEnvContracts(t *testing.T) {
 			IngressPublicAddr:  "0.0.0.0:18317",
 			RuntimeCPAAddr:     "127.0.0.1:8317",
 		},
-		RuntimeToken: "secret-runtime-token-value",
+		RuntimeToken:        "secret-runtime-token-value",
+		IngressControlToken: "secret-ingress-control-token",
 		EnvMap: map[string]string{
 			"CPAMP_RUNTIME_TOKEN":  "secret-runtime-token-value",
 			"CPAMP_LAUNCHER_TOKEN": "secret-launcher-token-value",
@@ -156,11 +163,91 @@ func TestBuildWindowsEnvContracts(t *testing.T) {
 	if ingEnv["CPAMP_INGRESS_ADDR"] != cfg.Paths.IngressPublicAddr {
 		t.Fatalf("expected CPAMP_INGRESS_ADDR=%q, got %q", cfg.Paths.IngressPublicAddr, ingEnv["CPAMP_INGRESS_ADDR"])
 	}
-	if ingEnv["CPAMP_INGRESS_SHUTDOWN_TIMEOUT"] != "15s" {
-		t.Fatalf("expected CPAMP_INGRESS_SHUTDOWN_TIMEOUT=15s, got %q", ingEnv["CPAMP_INGRESS_SHUTDOWN_TIMEOUT"])
+	if ingEnv["CPAMP_INGRESS_SHUTDOWN_TIMEOUT"] != "8s" {
+		t.Fatalf("expected bounded CPAMP_INGRESS_SHUTDOWN_TIMEOUT=8s, got %q", ingEnv["CPAMP_INGRESS_SHUTDOWN_TIMEOUT"])
+	}
+	if ingEnv["CPAMP_INGRESS_CONTROL_TOKEN"] != cfg.IngressControlToken {
+		t.Fatalf("expected CPAMP_INGRESS_CONTROL_TOKEN=%q, got %q", cfg.IngressControlToken, ingEnv["CPAMP_INGRESS_CONTROL_TOKEN"])
 	}
 	if _, leaked := ingEnv["CPAMP_RUNTIME_TOKEN"]; leaked {
 		t.Fatalf("CPAMP_RUNTIME_TOKEN must not be exposed to ingress")
+	}
+}
+
+func TestWindowsReadinessTrackerGenerationBound(t *testing.T) {
+	lastReady := false
+	tracker := newWindowsReadinessTracker(func(allReady bool) {
+		lastReady = allReady
+	})
+
+	supGen1 := tracker.nextGeneration("supervisor")
+	mgrGen1 := tracker.nextGeneration("manager")
+	ingGen1 := tracker.nextGeneration("ingress")
+
+	tracker.setReady("supervisor", supGen1, true)
+	tracker.setReady("manager", mgrGen1, true)
+	tracker.setReady("ingress", ingGen1, true)
+	tracker.markInitialReady()
+	if !lastReady {
+		t.Fatalf("expected initial readiness to be true")
+	}
+
+	// Restart manager into generation 2 and mark it healthy.
+	mgrGen2 := tracker.nextGeneration("manager")
+	if lastReady {
+		t.Fatalf("expected readiness to drop while manager generation 2 is starting")
+	}
+	if !tracker.setReady("manager", mgrGen2, true) {
+		t.Fatalf("expected generation 2 readiness update to succeed")
+	}
+	if !lastReady {
+		t.Fatalf("expected readiness to recover once manager generation 2 is ready")
+	}
+
+	// Stale exit callback from generation 1 must NOT revoke generation 2 readiness.
+	if tracker.setReady("manager", mgrGen1, false) {
+		t.Fatalf("expected stale generation 1 callback to be ignored")
+	}
+	if !lastReady {
+		t.Fatalf("stale generation 1 callback must not revoke readiness of generation 2")
+	}
+}
+
+func TestBoundedWindowsShutdownBudget(t *testing.T) {
+	ing := boundedWindowsShutdownBudget(20*time.Second, windowsMaxIngressShutdownBudget)
+	mgr := boundedWindowsShutdownBudget(15*time.Second, windowsMaxManagerShutdownBudget)
+	sup := boundedWindowsShutdownBudget(15*time.Second, windowsMaxSupervisorShutdownBudget)
+	if ing != 8*time.Second || mgr != 8*time.Second || sup != 8*time.Second {
+		t.Fatalf("unexpected budgets: ing=%s mgr=%s sup=%s", ing, mgr, sup)
+	}
+	if ing+mgr+sup > 24*time.Second {
+		t.Fatalf("total shutdown budget %s exceeds 24s", ing+mgr+sup)
+	}
+}
+
+func TestRequestWindowsIngressDrainSendsBearerToken(t *testing.T) {
+	const wantToken = "test-drain-token-1234"
+	var gotAuth string
+	var gotPath string
+	var gotMethod string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotPath = r.URL.Path
+		gotMethod = r.Method
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	drainFn := requestWindowsIngressDrain(addr, wantToken)
+	if !drainFn(context.Background()) {
+		t.Fatalf("expected drainFn to succeed")
+	}
+	if gotMethod != http.MethodPost || gotPath != "/internal/drain" {
+		t.Fatalf("got %s %s, want POST /internal/drain", gotMethod, gotPath)
+	}
+	if gotAuth != "Bearer "+wantToken {
+		t.Fatalf("got Authorization=%q, want %q", gotAuth, "Bearer "+wantToken)
 	}
 }
 

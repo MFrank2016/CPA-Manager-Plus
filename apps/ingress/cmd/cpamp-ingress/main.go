@@ -35,6 +35,7 @@ type config struct {
 	managerURL      *url.URL
 	gatewayURL      *url.URL
 	controlAddr     string
+	controlToken    string
 	shutdownTimeout time.Duration
 }
 
@@ -68,8 +69,22 @@ func main() {
 	if s2a {
 		handler.EnablePrivateChat(cfg.managerURL, cfg.gatewayURL)
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	drainCtx, triggerDrain := context.WithCancel(ctx)
+	defer triggerDrain()
+
 	tracker := newDrainTracker(handler)
-	control := &http.Server{Addr: cfg.controlAddr, Handler: fresh.ControlHandler(freshRoutingOnly(authority)), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 1 << 16}
+	control := &http.Server{
+		Addr: cfg.controlAddr,
+		Handler: fresh.ControlHandlerWithOptions(freshRoutingOnly(authority), ingress.ControlHandlerOptions{
+			DrainToken: cfg.controlToken,
+			OnDrain:    triggerDrain,
+		}),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       30 * time.Second,
+		MaxHeaderBytes:    1 << 16,
+	}
 	server := &http.Server{
 		Addr:              cfg.addr,
 		Handler:           tracker,
@@ -78,8 +93,6 @@ func main() {
 		MaxHeaderBytes:    1 << 20,
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	result := make(chan error, 2)
 	go func() { result <- control.ListenAndServe() }()
 	go func() {
@@ -92,7 +105,7 @@ func main() {
 		if !errors.Is(err, http.ErrServerClosed) {
 			logger.Fatalf("serve: %v", err)
 		}
-	case <-ctx.Done():
+	case <-drainCtx.Done():
 		if err := drainServers(context.Background(), cfg.shutdownTimeout, server, control, tracker); err != nil {
 			logger.Fatalf("shutdown: %v", err)
 		}
@@ -129,6 +142,7 @@ func loadConfigWithBuild(getenv func(string) string) (config, error) {
 		managerURL:      managerURL,
 		gatewayURL:      gatewayURL,
 		controlAddr:     controlAddr,
+		controlToken:    strings.TrimSpace(getenv("CPAMP_INGRESS_CONTROL_TOKEN")),
 		shutdownTimeout: shutdownTimeout,
 	}, nil
 }

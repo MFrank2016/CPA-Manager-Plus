@@ -347,6 +347,36 @@ with tempfile.TemporaryDirectory() as td:
         zf.writestr("bin/cpamp.exe", b"1234")
         zf.writestr("bin/CPAMP.EXE", b"5678")
     expect_raises(lambda: vec._read_native_archive_entries(bad_zip_ci, "zip"), "case-insensitive duplicate archive member path")
+
+    bad_zip_sym = td / "bad_sym.zip"
+    with zipfile.ZipFile(bad_zip_sym, "w") as zf:
+        zi = zipfile.ZipInfo("bin/cpamp.exe")
+        zi.create_system = 3
+        zi.external_attr = (0o120777 << 16)
+        zf.writestr(zi, "/etc/passwd")
+    expect_raises(lambda: vec._read_native_archive_entries(bad_zip_sym, "zip"), "unsupported symlink archive member")
+
+    bad_tar_ci = td / "bad_ci.tar.gz"
+    with tarfile.open(bad_tar_ci, "w:gz") as tf:
+        for member_name in ("bin/cpamp", "bin/CPAMP"):
+            ti = tarfile.TarInfo(member_name)
+            ti.size = 4
+            tf.addfile(ti, io.BytesIO(b"1234"))
+    expect_raises(lambda: vec._read_native_archive_entries(bad_tar_ci, "tar.gz"), "case-insensitive duplicate archive member path")
+
+    bad_tar_conflict = td / "bad_conflict.tar.gz"
+    with tarfile.open(bad_tar_conflict, "w:gz") as tf:
+        for member_name in ("bin/cpamp", "bin/cpamp/foo"):
+            ti = tarfile.TarInfo(member_name)
+            ti.size = 4
+            tf.addfile(ti, io.BytesIO(b"1234"))
+    expect_raises(lambda: vec._read_native_archive_entries(bad_tar_conflict, "tar.gz"), "archive file/directory path conflict")
+
+    bad_zip_conflict = td / "bad_conflict.zip"
+    with zipfile.ZipFile(bad_zip_conflict, "w") as zf:
+        zf.writestr("bin/cpamp", b"1234")
+        zf.writestr("bin/cpamp/foo", b"5678")
+    expect_raises(lambda: vec._read_native_archive_entries(bad_zip_conflict, "zip"), "archive file/directory path conflict")
 print("PY_NATIVE_VERIFY_OK")
 `;
     const out = execFileSync('python3', ['-c', script], {

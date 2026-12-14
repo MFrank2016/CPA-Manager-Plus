@@ -686,6 +686,7 @@ function Start-V2App {
   }
 
   $deadline = (Get-Date).AddSeconds($timeoutSec)
+  $initialSnapshot = Get-ProcessSnapshot -ProcessId $processId
   $ready = $false
   while ((Get-Date) -lt $deadline) {
     if (-not (Test-ProcessAlive -ProcessId $processId)) {
@@ -706,7 +707,9 @@ function Start-V2App {
     return
   }
 
-  Stop-Process -Id $processId -Force -ErrorAction SilentlyContinue
+  if ($initialSnapshot -and (Test-ProcessSnapshotMatches -Expected $initialSnapshot)) {
+    Stop-Process -Id $processId -Force -ErrorAction SilentlyContinue
+  }
   Remove-Item -LiteralPath $PidFile, $readyFile, $stopFile -Force -ErrorAction SilentlyContinue
   Write-Error "$AppName (v2) failed to become ready within ${timeoutSec}s. Check logs: $LogFile and $ErrLogFile"
 }
@@ -749,20 +752,48 @@ function Stop-V2App {
   Set-Content -LiteralPath $stopFile -Value "stop"
 
   $stopped = $false
-  $deadline = (Get-Date).AddSeconds(20)
+  $identityUnknown = $false
+  $deadline = (Get-Date).AddSeconds(40)
   while ((Get-Date) -lt $deadline) {
-    if (-not (Test-ProcessAlive -ProcessId $launcherPid)) {
+    $idStatus = Get-ProcessIdentityStatus -Expected $state.Snapshot
+    if ($idStatus -eq 'absent' -or $idStatus -eq 'mismatch') {
       $stopped = $true
       break
+    }
+    if ($idStatus -eq 'unknown') {
+      $identityUnknown = $true
+    } else {
+      $identityUnknown = $false
     }
     Start-Sleep -Milliseconds 250
   }
 
-  if (-not $stopped -and (Test-ProcessAlive -ProcessId $launcherPid)) {
-    Stop-Process -Id $launcherPid -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 500
+  if (-not $stopped) {
+    $idStatus = Get-ProcessIdentityStatus -Expected $state.Snapshot
+    if ($idStatus -eq 'absent' -or $idStatus -eq 'mismatch') {
+      $stopped = $true
+    } elseif ($idStatus -eq 'unknown') {
+      throw "Failed to stop $AppName (v2) (PID $launcherPid): unable to verify process identity; refusing to force-kill and retaining PID tracking."
+    } else {
+      Stop-Process -Id $launcherPid -Force -ErrorAction SilentlyContinue
+      $killDeadline = (Get-Date).AddSeconds(5)
+      while ((Get-Date) -lt $killDeadline) {
+        $afterKillStatus = Get-ProcessIdentityStatus -Expected $state.Snapshot
+        if ($afterKillStatus -eq 'absent' -or $afterKillStatus -eq 'mismatch') {
+          $stopped = $true
+          break
+        }
+        Start-Sleep -Milliseconds 100
+      }
+    }
   }
 
+  if (-not $stopped) {
+    if ($identityUnknown) {
+      throw "Failed to stop $AppName (v2) (PID $launcherPid): process identity could not be verified."
+    }
+    throw "Failed to stop $AppName (v2) (PID $launcherPid): process is still running."
+  }
   Remove-Item -LiteralPath $stopFile, $readyFile, $PidFile -Force -ErrorAction SilentlyContinue
   foreach ($cf in $childPidFiles) {
     Remove-Item -LiteralPath $cf -Force -ErrorAction SilentlyContinue
@@ -811,26 +842,61 @@ function Test-PathsOverlap {
     $normB.StartsWith($prefixA, [System.StringComparison]::OrdinalIgnoreCase)
 }
 
+function Get-ProcessIdentityStatus {
+  param(
+    [pscustomobject]$Expected
+  )
+
+  if (-not $Expected -or -not $Expected.Pid) {
+    return 'unknown'
+  }
+
+  if (-not (Test-ProcessAlive -ProcessId $Expected.Pid)) {
+    return 'absent'
+  }
+
+  if (-not $Expected.StartTimeUtc -or -not $Expected.BinaryPath) {
+    return 'unknown'
+  }
+
+  $current = Get-ProcessSnapshot -ProcessId $Expected.Pid
+  if (-not $current -or -not $current.StartTimeUtc -or -not $current.BinaryPath) {
+    return 'unknown'
+  }
+
+  if ($current.StartTimeUtc -ne $Expected.StartTimeUtc) {
+    return 'mismatch'
+  }
+
+  if ((Resolve-NormalizedPath $current.BinaryPath) -ieq (Resolve-NormalizedPath $Expected.BinaryPath)) {
+    return 'match'
+  }
+
+  return 'mismatch'
+}
+
+function Test-ProcessSnapshotMatches {
+  param(
+    [pscustomobject]$Expected
+  )
+
+  return (Get-ProcessIdentityStatus -Expected $Expected) -eq 'match'
+}
+
 function Test-ProcessBelongsToDir {
   param(
     [pscustomobject]$Snapshot,
     [string]$ExpectedDir
   )
 
-  if (-not $Snapshot -or -not $ExpectedDir) {
+  if (-not $Snapshot -or -not $ExpectedDir -or -not $Snapshot.BinaryPath) {
     return $false
   }
 
   $normDir = (Resolve-NormalizedPath $ExpectedDir).TrimEnd('\', '/')
   $dirPrefix = "$normDir\"
-  if ($Snapshot.BinaryPath) {
-    $normBin = Resolve-NormalizedPath $Snapshot.BinaryPath
-    return $normBin.StartsWith($dirPrefix, [System.StringComparison]::OrdinalIgnoreCase)
-  }
-  if ($Snapshot.CommandLine) {
-    return $Snapshot.CommandLine.IndexOf($normDir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0
-  }
-  return $false
+  $normBin = Resolve-NormalizedPath $Snapshot.BinaryPath
+  return $normBin.StartsWith($dirPrefix, [System.StringComparison]::OrdinalIgnoreCase)
 }
 
 function Write-MigrateEvidence {
@@ -973,7 +1039,9 @@ function Invoke-MigrateFromV1 {
         Stop-Process -Id $legacyState.Record.Pid -ErrorAction SilentlyContinue
         Start-Sleep -Seconds 2
         if (Test-ProcessAlive -ProcessId $legacyState.Record.Pid) {
-          Stop-Process -Id $legacyState.Record.Pid -Force -ErrorAction SilentlyContinue
+          if (Test-ProcessSnapshotMatches -Expected $legacyState.Snapshot) {
+            Stop-Process -Id $legacyState.Record.Pid -Force -ErrorAction SilentlyContinue
+          }
         }
       }
       'conflict' {

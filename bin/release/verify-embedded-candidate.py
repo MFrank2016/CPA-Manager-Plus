@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import struct
 import subprocess
 import sys
@@ -300,35 +301,59 @@ def _normalize_archive_member_path(raw_name):
 def _read_native_archive_entries(archive_path, archive_format):
     entries = {}
     seen_ci = set()
+    dir_paths_ci = set()
+    file_paths_ci = set()
+
+    def _record_dir(rel):
+        parts = rel.split("/")
+        for idx in range(1, len(parts) + 1):
+            prefix_ci = "/".join(parts[:idx]).lower()
+            if prefix_ci in file_paths_ci:
+                raise ValueError("archive file/directory path conflict: " + rel)
+            dir_paths_ci.add(prefix_ci)
+
+    def _record_file(rel):
+        if rel in entries:
+            raise ValueError("duplicate archive member path: " + rel)
+        lower = rel.lower()
+        if lower in seen_ci:
+            raise ValueError("case-insensitive duplicate archive member path: " + rel)
+        if lower in dir_paths_ci:
+            raise ValueError("archive file/directory path conflict: " + rel)
+        parts = rel.split("/")
+        for idx in range(1, len(parts)):
+            anc_ci = "/".join(parts[:idx]).lower()
+            if anc_ci in file_paths_ci:
+                raise ValueError("archive file/directory path conflict: " + rel)
+            dir_paths_ci.add(anc_ci)
+        seen_ci.add(lower)
+        file_paths_ci.add(lower)
+
     if archive_format == "tar.gz":
         with tarfile.open(archive_path, "r:gz") as tf:
             for member in tf.getmembers():
                 if member.isdir():
                     if member.name not in (".", "./"):
-                        _normalize_archive_member_path(member.name.rstrip("/"))
+                        _record_dir(_normalize_archive_member_path(member.name.rstrip("/")))
                     continue
                 if not member.isreg():
                     raise ValueError("unsupported non-regular archive member: " + member.name)
                 rel = _normalize_archive_member_path(member.name)
-                if rel in entries:
-                    raise ValueError("duplicate archive member path: " + rel)
+                _record_file(rel)
                 extracted = tf.extractfile(member)
                 require(extracted is not None, "unreadable archive member: " + member.name)
                 entries[rel] = extracted.read()
     elif archive_format == "zip":
         with zipfile.ZipFile(archive_path, "r") as zf:
             for info in zf.infolist():
+                if stat.S_ISLNK((info.external_attr >> 16) & 0o170000):
+                    raise ValueError("unsupported symlink archive member: " + info.filename)
                 if info.is_dir():
                     if info.filename not in (".", "./"):
-                        _normalize_archive_member_path(info.filename.rstrip("/"))
+                        _record_dir(_normalize_archive_member_path(info.filename.rstrip("/")))
                     continue
                 rel = _normalize_archive_member_path(info.filename)
-                if rel in entries:
-                    raise ValueError("duplicate archive member path: " + rel)
-                lower = rel.lower()
-                if lower in seen_ci:
-                    raise ValueError("case-insensitive duplicate archive member path: " + rel)
-                seen_ci.add(lower)
+                _record_file(rel)
                 entries[rel] = zf.read(info)
     else:
         raise ValueError("unsupported native archive format: " + str(archive_format))

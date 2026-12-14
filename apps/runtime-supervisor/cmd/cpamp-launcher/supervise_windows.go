@@ -22,15 +22,29 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+const (
+	windowsMaxIngressShutdownBudget    = 8 * time.Second
+	windowsMaxManagerShutdownBudget    = 8 * time.Second
+	windowsMaxSupervisorShutdownBudget = 8 * time.Second
+)
+
+func boundedWindowsShutdownBudget(requested, capDur time.Duration) time.Duration {
+	if requested <= 0 || requested > capDur {
+		return capDur
+	}
+	return requested
+}
+
 type windowsSupervisorConfig struct {
-	Paths        nativePathsAndAddrs
-	Bins         windowsNativeBinaries
-	GatewayDir   string
-	RuntimeToken string
-	EnvMap       map[string]string
-	Timings      TimingConfig
-	Stdout       io.Writer
-	Stderr       io.Writer
+	Paths               nativePathsAndAddrs
+	Bins                windowsNativeBinaries
+	GatewayDir          string
+	RuntimeToken        string
+	IngressControlToken string
+	EnvMap              map[string]string
+	Timings             TimingConfig
+	Stdout              io.Writer
+	Stderr              io.Writer
 }
 
 type windowsChildSpec struct {
@@ -90,17 +104,24 @@ func (j *windowsJobObject) Close() error {
 type windowsManagedService struct {
 	spec windowsChildSpec
 
-	mu        sync.Mutex
-	cmd       *exec.Cmd
-	pid       int
-	doneCh    chan struct{}
-	stopping  bool
+	mu         sync.Mutex
+	cmd        *exec.Cmd
+	pid        int
+	generation uint64
+	doneCh     chan struct{}
+	stopping   bool
 }
 
 func (s *windowsManagedService) currentPID() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.pid
+}
+
+func (s *windowsManagedService) currentGeneration() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.generation
 }
 
 func (s *windowsManagedService) stop(timeout time.Duration, drainFn func(context.Context) bool) {
@@ -113,13 +134,16 @@ func (s *windowsManagedService) stop(timeout time.Duration, drainFn func(context
 		return
 	}
 
+	deadline := time.Now().Add(timeout)
 	gracefulRequested := false
 	if drainFn != nil {
-		drainCtx, cancel := context.WithTimeout(context.Background(), min(timeout, 3*time.Second))
-		if drainFn(drainCtx) {
-			gracefulRequested = true
+		if rem := time.Until(deadline); rem > 0 {
+			drainCtx, cancel := context.WithTimeout(context.Background(), min(rem, 2*time.Second))
+			if drainFn(drainCtx) {
+				gracefulRequested = true
+			}
+			cancel()
 		}
-		cancel()
 	}
 	if pid > 0 {
 		if err := windows.GenerateConsoleCtrlEvent(windows.CTRL_BREAK_EVENT, uint32(pid)); err == nil {
@@ -127,7 +151,11 @@ func (s *windowsManagedService) stop(timeout time.Duration, drainFn func(context
 		}
 	}
 
-	waitBudget := timeout
+	reapReserve := min(timeout/4, 1*time.Second)
+	waitBudget := time.Until(deadline) - reapReserve
+	if waitBudget < 0 {
+		waitBudget = 0
+	}
 	if !gracefulRequested && waitBudget > 500*time.Millisecond {
 		waitBudget = 500 * time.Millisecond
 	}
@@ -140,9 +168,84 @@ func (s *windowsManagedService) stop(timeout time.Duration, drainFn func(context
 	}
 
 	_ = cmd.Process.Kill()
+	reapWait := time.Until(deadline)
+	if reapWait < 200*time.Millisecond {
+		reapWait = 200 * time.Millisecond
+	}
 	select {
 	case <-s.doneCh:
-	case <-time.After(min(timeout, 2*time.Second)):
+	case <-time.After(reapWait):
+	}
+}
+
+type windowsReadinessTracker struct {
+	mu           sync.Mutex
+	initialReady bool
+	ready        map[string]bool
+	generation   map[string]uint64
+	live         map[string]uint64
+	onSync       func(allReady bool)
+}
+
+func newWindowsReadinessTracker(onSync func(allReady bool)) *windowsReadinessTracker {
+	return &windowsReadinessTracker{
+		ready: map[string]bool{
+			"supervisor": false,
+			"manager":    false,
+			"ingress":    false,
+		},
+		generation: make(map[string]uint64, 3),
+		live:       make(map[string]uint64, 3),
+		onSync:     onSync,
+	}
+}
+
+func (t *windowsReadinessTracker) nextGeneration(name string) uint64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.generation[name]++
+	if t.live == nil {
+		t.live = map[string]uint64{}
+	}
+	t.live[name] = t.generation[name]
+	t.ready[name] = false
+	t.syncLocked()
+	return t.generation[name]
+}
+
+func (t *windowsReadinessTracker) retireGeneration(name string, gen uint64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if gen == 0 || t.live[name] != gen {
+		return
+	}
+	delete(t.live, name)
+	t.ready[name] = false
+	t.syncLocked()
+}
+
+func (t *windowsReadinessTracker) setReady(name string, gen uint64, ready bool) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if gen == 0 || t.live[name] != gen {
+		return false
+	}
+	t.ready[name] = ready
+	t.syncLocked()
+	return true
+}
+
+func (t *windowsReadinessTracker) markInitialReady() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.initialReady = true
+	t.syncLocked()
+}
+
+func (t *windowsReadinessTracker) syncLocked() {
+	allReady := t.initialReady && t.ready["supervisor"] && t.ready["manager"] && t.ready["ingress"]
+	if t.onSync != nil {
+		t.onSync(allReady)
 	}
 }
 
@@ -185,13 +288,17 @@ func resumeWindowsProcessThreads(pid int) error {
 	return nil
 }
 
-func requestWindowsIngressDrain(controlAddr string) func(context.Context) bool {
+func requestWindowsIngressDrain(controlAddr, controlToken string) func(context.Context) bool {
 	url := "http://" + controlAddr + "/internal/drain"
 	client := newLoopbackNoProxyHTTPClient(2 * time.Second)
+	token := strings.TrimSpace(controlToken)
 	return func(ctx context.Context) bool {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
 		if err != nil {
 			return false
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
 		}
 		resp, err := client.Do(req)
 		if err != nil {
@@ -210,14 +317,26 @@ func runWindowsSupervisor(ctx context.Context, cfg windowsSupervisorConfig) erro
 	}
 	defer func() { _ = job.Close() }()
 
+	if strings.TrimSpace(cfg.IngressControlToken) == "" {
+		tok, err := randomHexToken(32)
+		if err != nil {
+			return fmt.Errorf("generate ingress control token: %w", err)
+		}
+		cfg.IngressControlToken = tok
+	}
+
+	ingressBudget := boundedWindowsShutdownBudget(cfg.Timings.DrainTimeout+cfg.Timings.IngressDrainGraceExtra, windowsMaxIngressShutdownBudget)
+	managerBudget := boundedWindowsShutdownBudget(cfg.Timings.ManagerShutdownTimeout, windowsMaxManagerShutdownBudget)
+	supervisorBudget := boundedWindowsShutdownBudget(cfg.Timings.SupervisorShutdownTimeout, windowsMaxSupervisorShutdownBudget)
+	totalDrainBudget := ingressBudget + managerBudget + supervisorBudget
+
 	runDir := cfg.Paths.RunDir
 	stopFile := filepath.Join(runDir, "launcher.stop")
 	_ = os.Remove(stopFile)
 	removeWindowsRunStateFiles(runDir)
 	_ = writeAtomicPrivateFile(filepath.Join(runDir, "cpa.address"), []byte(cfg.Paths.RuntimeCPAAddr+"\n"), 0o600)
-	_ = writeAtomicPrivateFile(filepath.Join(runDir, "launcher.drain"), []byte(fmt.Sprintf("%d\n", int(cfg.Timings.DrainTimeout.Seconds()))), 0o600)
+	_ = writeAtomicPrivateFile(filepath.Join(runDir, "launcher.drain"), []byte(fmt.Sprintf("%d\n", int(totalDrainBudget.Seconds()))), 0o600)
 	_ = writeAtomicPrivateFile(cfg.Paths.PIDFile, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600)
-
 	defer func() {
 		removeWindowsRunStateFiles(runDir)
 		_ = os.Remove(filepath.Join(runDir, "launcher.drain"))
@@ -299,15 +418,8 @@ func runWindowsSupervisor(ctx context.Context, cfg windowsSupervisorConfig) erro
 		logMu.Unlock()
 	}
 	readyFile := filepath.Join(runDir, "launcher.ready")
-	var readyMu sync.Mutex
-	readyMap := map[string]bool{
-		"supervisor": false,
-		"manager":    false,
-		"ingress":    false,
-	}
-	initialReady := false
-	syncReadyFileLocked := func() {
-		if initialReady && shutdownCtx.Err() == nil && readyMap["supervisor"] && readyMap["manager"] && readyMap["ingress"] {
+	readiness := newWindowsReadinessTracker(func(allReady bool) {
+		if allReady && shutdownCtx.Err() == nil {
 			readyBody := fmt.Sprintf(
 				"pid=%d\nruntime_supervisor_pid=%d\nmanager_pid=%d\ningress_pid=%d\n",
 				os.Getpid(),
@@ -319,13 +431,7 @@ func runWindowsSupervisor(ctx context.Context, cfg windowsSupervisorConfig) erro
 			return
 		}
 		_ = os.Remove(readyFile)
-	}
-	setComponentReady := func(name string, ready bool) {
-		readyMu.Lock()
-		readyMap[name] = ready
-		syncReadyFileLocked()
-		readyMu.Unlock()
-	}
+	})
 
 	supClient := newLoopbackNoProxyHTTPClient(max(cfg.Timings.ReadinessPollInterval*2, 500*time.Millisecond))
 	supReadyCheck := func(checkCtx context.Context) bool {
@@ -343,12 +449,22 @@ func runWindowsSupervisor(ctx context.Context, cfg windowsSupervisorConfig) erro
 			tcpProbeReady(checkCtx, pubProbe, cfg.Timings.ReadinessPollInterval) &&
 			tcpProbeReady(checkCtx, cfg.Paths.IngressControlAddr, cfg.Timings.ReadinessPollInterval)
 	}
-	ingressDrainFn := requestWindowsIngressDrain(cfg.Paths.IngressControlAddr)
+	ingressDrainFn := requestWindowsIngressDrain(cfg.Paths.IngressControlAddr, cfg.IngressControlToken)
+
+	waitInitial := func(svc *windowsManagedService, label, key string, check func(context.Context) bool) error {
+		return waitWindowsReadiness(shutdownCtx, label, cfg.Timings.ReadinessPollInterval, func(checkCtx context.Context) bool {
+			gen := svc.currentGeneration()
+			if gen == 0 || !check(checkCtx) {
+				return false
+			}
+			return readiness.setReady(key, gen, true)
+		})
+	}
 
 	// 1. Start runtime-supervisor and wait for loopback HTTP readiness.
-	go superviseWindowsService(shutdownCtx, supSvc, job, cfg.Timings, true, supReadyCheck, setComponentReady, cfg.Stdout, cfg.Stderr, writeLog, onFatal)
-	if err := waitWindowsReadiness(shutdownCtx, "runtime-supervisor", cfg.Timings.ReadinessPollInterval, supReadyCheck); err != nil {
-		supSvc.stop(cfg.Timings.SupervisorShutdownTimeout, nil)
+	go superviseWindowsService(shutdownCtx, supSvc, job, cfg.Timings, true, supReadyCheck, readiness, cfg.Stdout, cfg.Stderr, writeLog, onFatal)
+	if err := waitInitial(supSvc, "runtime-supervisor", "supervisor", supReadyCheck); err != nil {
+		supSvc.stop(supervisorBudget, nil)
 		select {
 		case fErr := <-fatalCh:
 			return fErr
@@ -356,13 +472,12 @@ func runWindowsSupervisor(ctx context.Context, cfg windowsSupervisorConfig) erro
 			return err
 		}
 	}
-	setComponentReady("supervisor", true)
 
 	// 2. Start manager and wait for HTTP health/bootstrap readiness.
-	go superviseWindowsService(shutdownCtx, mgrSvc, job, cfg.Timings, false, mgrReadyCheck, setComponentReady, cfg.Stdout, cfg.Stderr, writeLog, onFatal)
-	if err := waitWindowsReadiness(shutdownCtx, "manager", cfg.Timings.ReadinessPollInterval, mgrReadyCheck); err != nil {
-		mgrSvc.stop(cfg.Timings.ManagerShutdownTimeout, nil)
-		supSvc.stop(cfg.Timings.SupervisorShutdownTimeout, nil)
+	go superviseWindowsService(shutdownCtx, mgrSvc, job, cfg.Timings, false, mgrReadyCheck, readiness, cfg.Stdout, cfg.Stderr, writeLog, onFatal)
+	if err := waitInitial(mgrSvc, "manager", "manager", mgrReadyCheck); err != nil {
+		mgrSvc.stop(managerBudget, nil)
+		supSvc.stop(supervisorBudget, nil)
 		select {
 		case fErr := <-fatalCh:
 			return fErr
@@ -370,14 +485,13 @@ func runWindowsSupervisor(ctx context.Context, cfg windowsSupervisorConfig) erro
 			return err
 		}
 	}
-	setComponentReady("manager", true)
 
 	// 3. Start ingress and wait for public + admin TCP readiness.
-	go superviseWindowsService(shutdownCtx, ingSvc, job, cfg.Timings, false, ingReadyCheck, setComponentReady, cfg.Stdout, cfg.Stderr, writeLog, onFatal)
-	if err := waitWindowsReadiness(shutdownCtx, "ingress", cfg.Timings.ReadinessPollInterval, ingReadyCheck); err != nil {
-		ingSvc.stop(cfg.Timings.DrainTimeout+cfg.Timings.IngressDrainGraceExtra, ingressDrainFn)
-		mgrSvc.stop(cfg.Timings.ManagerShutdownTimeout, nil)
-		supSvc.stop(cfg.Timings.SupervisorShutdownTimeout, nil)
+	go superviseWindowsService(shutdownCtx, ingSvc, job, cfg.Timings, false, ingReadyCheck, readiness, cfg.Stdout, cfg.Stderr, writeLog, onFatal)
+	if err := waitInitial(ingSvc, "ingress", "ingress", ingReadyCheck); err != nil {
+		ingSvc.stop(ingressBudget, ingressDrainFn)
+		mgrSvc.stop(managerBudget, nil)
+		supSvc.stop(supervisorBudget, nil)
 		select {
 		case fErr := <-fatalCh:
 			return fErr
@@ -386,19 +500,15 @@ func runWindowsSupervisor(ctx context.Context, cfg windowsSupervisorConfig) erro
 		}
 	}
 
-	readyMu.Lock()
-	readyMap["ingress"] = true
-	initialReady = true
-	syncReadyFileLocked()
-	readyMu.Unlock()
+	readiness.markInitialReady()
 
 	<-shutdownCtx.Done()
 	_ = os.Remove(readyFile)
 
-	// Graceful ordered drain: ingress -> manager -> runtime-supervisor.
-	ingSvc.stop(cfg.Timings.DrainTimeout+cfg.Timings.IngressDrainGraceExtra, ingressDrainFn)
-	mgrSvc.stop(cfg.Timings.ManagerShutdownTimeout, nil)
-	supSvc.stop(cfg.Timings.SupervisorShutdownTimeout, nil)
+	// Graceful ordered drain: ingress (<=8s) -> manager (<=8s) -> runtime-supervisor (<=8s).
+	ingSvc.stop(ingressBudget, ingressDrainFn)
+	mgrSvc.stop(managerBudget, nil)
+	supSvc.stop(supervisorBudget, nil)
 
 	select {
 	case fErr := <-fatalCh:
@@ -415,7 +525,7 @@ func superviseWindowsService(
 	timings TimingConfig,
 	isSupervisor bool,
 	readyCheck func(context.Context) bool,
-	onReadyChange func(string, bool),
+	readiness *windowsReadinessTracker,
 	stdout, stderr io.Writer,
 	writeLog func(io.Writer, string, string),
 	onFatal func(error),
@@ -481,21 +591,26 @@ func superviseWindowsService(
 			onFatal(fmt.Errorf("resume %s pid %d after job assignment: %w", svc.spec.Name, pid, err))
 			return
 		}
+		var gen uint64
+		if readiness != nil {
+			gen = readiness.nextGeneration(svc.spec.Name)
+		}
 		svc.mu.Lock()
 		svc.cmd = cmd
 		svc.pid = pid
+		svc.generation = gen
 		svc.mu.Unlock()
 		_ = writeAtomicPrivateFile(svc.spec.PIDFile, []byte(strconv.Itoa(pid)+"\n"), 0o600)
 
 		procCtx, cancelProc := context.WithCancel(shutdownCtx)
-		if restarting && readyCheck != nil && onReadyChange != nil {
-			go func(expectedPID int) {
+		if restarting && readyCheck != nil && readiness != nil {
+			go func(expectedPID int, expectedGen uint64) {
 				if err := waitWindowsReadiness(procCtx, svc.spec.Name, timings.ReadinessPollInterval, readyCheck); err == nil {
-					if procCtx.Err() == nil && svc.currentPID() == expectedPID {
-						onReadyChange(svc.spec.Name, true)
+					if procCtx.Err() == nil && svc.currentPID() == expectedPID && svc.currentGeneration() == expectedGen {
+						readiness.setReady(svc.spec.Name, expectedGen, true)
 					}
 				}
-			}(pid)
+			}(pid, gen)
 		}
 
 		var ioWG sync.WaitGroup
@@ -515,15 +630,16 @@ func superviseWindowsService(
 		uptime := time.Since(startTime)
 
 		svc.mu.Lock()
-		svc.cmd = nil
-		svc.pid = 0
+		if svc.generation == gen {
+			svc.cmd = nil
+			svc.pid = 0
+		}
 		stopping := svc.stopping
 		svc.mu.Unlock()
 
-		if onReadyChange != nil {
-			onReadyChange(svc.spec.Name, false)
+		if readiness != nil {
+			readiness.retireGeneration(svc.spec.Name, gen)
 		}
-
 		if stopping || shutdownCtx.Err() != nil {
 			return
 		}
@@ -649,7 +765,12 @@ func buildWindowsIngressEnv(cfg windowsSupervisorConfig) []string {
 	env["CPAMP_INGRESS_CONTROL_ADDR"] = cfg.Paths.IngressControlAddr
 	env["CPAMP_MANAGER_URL"] = "http://" + cfg.Paths.ManagerAddr
 	env["CPAMP_GATEWAY_URL"] = "http://" + cfg.Paths.RuntimeCPAAddr
-	env["CPAMP_INGRESS_SHUTDOWN_TIMEOUT"] = cfg.Timings.DrainTimeout.String()
+	env["CPAMP_INGRESS_SHUTDOWN_TIMEOUT"] = boundedWindowsShutdownBudget(cfg.Timings.DrainTimeout, windowsMaxIngressShutdownBudget).String()
+	if tok := strings.TrimSpace(cfg.IngressControlToken); tok != "" {
+		env["CPAMP_INGRESS_CONTROL_TOKEN"] = tok
+	} else {
+		delete(env, "CPAMP_INGRESS_CONTROL_TOKEN")
+	}
 	delete(env, "CPAMP_RUNTIME_TOKEN")
 	stripLauncherOnlyEnvVars(env)
 	return formatEnvMap(env)

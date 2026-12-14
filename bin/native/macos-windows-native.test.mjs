@@ -67,8 +67,14 @@ test('macOS cpampctl.sh resolves bin/cpamp-launcher, starts/stops non-root, and 
         'set -euo pipefail',
         `printf "%s\\n" "$@" >"${argsFile}"`,
         'mkdir -p "${CPAMP_RUN_DIR}"',
+        'for comp_spec in "runtime-supervisor:cpamp-runtime-supervisor" "manager:cpamp" "ingress:cpamp-ingress"; do',
+        '  comp="${comp_spec%%:*}"; bin_name="${comp_spec#*:}"',
+        `  "${binDir}/\${bin_name}" >/dev/null 2>&1 </dev/null &`,
+        '  child_pid=$!',
+        '  printf "pid=%s\\nstart=%s\\ncommand=%s\\n" "${child_pid}" "$(ps -o lstart= -p "${child_pid}" | awk \'{$1=$1;print}\')" "$(ps -o args= -p "${child_pid}" | awk \'{$1=$1;print}\')" >"${CPAMP_RUN_DIR}/${comp}.pid"',
+        'done',
         'touch "${CPAMP_RUN_DIR}/launcher.ready"',
-        'trap "exit 0" TERM INT',
+        "trap 'kill -9 $(jobs -p) 2>/dev/null || true; exit 0' TERM INT",
         'while true; do sleep 0.2; done',
         '',
       ].join('\n'),
@@ -78,7 +84,7 @@ test('macOS cpampctl.sh resolves bin/cpamp-launcher, starts/stops non-root, and 
     // Create stub v2 binaries so is_v2_mode auto-detects v2
     for (const name of ['cpamp', 'cpamp-ingress', 'cpamp-runtime-supervisor']) {
       const p = path.join(binDir, name);
-      writeFileSync(p, '#!/usr/bin/env bash\nexit 0\n');
+      writeFileSync(p, '#!/usr/bin/env bash\ntrap "exit 0" TERM INT\nwhile true; do sleep 0.2; done\n');
       chmodSync(p, 0o755);
     }
 
@@ -111,6 +117,11 @@ test('macOS cpampctl.sh resolves bin/cpamp-launcher, starts/stops non-root, and 
 
       const statusOut = execFileSync('bash', [ctlPath, 'status'], { env, encoding: 'utf8' });
       assert.match(statusOut, /is running with PID/);
+
+      // Removing a child PID file must report degraded (exit 1) even if launcher.ready exists
+      rmSync(path.join(homeDir, 'run', 'ingress.pid'), { force: true });
+      const degradedRes = spawnSync('bash', [ctlPath, 'status'], { env, encoding: 'utf8' });
+      assert.equal(degradedRes.status, 1, degradedRes.stdout + degradedRes.stderr);
 
       const stopOut = execFileSync('bash', [ctlPath, 'stop'], { env, encoding: 'utf8' });
       assert.match(stopOut, /stopped/);
