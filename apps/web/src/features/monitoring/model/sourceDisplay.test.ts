@@ -457,4 +457,40 @@ describe('buildMonitoringSourceDisplay', () => {
     expect(rotatedKeySnapshotDisplay.primary).toBe('Legacy Dedicated Relay');
     expect(rotatedKeySnapshotDisplay.sourceLabel).toBe('Legacy Dedicated Relay');
   });
+
+  it('keeps opaque h:<sha256>, k:, and m: usage sources secondary to readable metadata (#781)', () => {
+    const validHash = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+
+    const withAccount = buildMonitoringSourceDisplay(
+      {
+        source: `h:${validHash}`,
+        account: 'readable-team-account',
+        channel: 'codex',
+        authProviderSnapshot: 'codex',
+      },
+      emptyContext
+    );
+    expect(withAccount.primary).toBe('readable-team-account');
+    expect(withAccount.meta).toBe('codex');
+
+    const withProviderOnly = buildMonitoringSourceDisplay(
+      {
+        source: `h:${validHash}`,
+        channel: 'codex',
+        authProviderSnapshot: 'codex',
+      },
+      emptyContext
+    );
+    expect(withProviderOnly.primary).toBe('codex');
+    expect(withProviderOnly.meta).toBe(`h:${validHash}`);
+
+    const opaqueFallback = buildMonitoringSourceDisplay(
+      {
+        source: `h:${validHash}`,
+      },
+      emptyContext
+    );
+    expect(opaqueFallback.primary).toBe(`h:${validHash}`);
+    expect(opaqueFallback.meta).toBe('');
+  });
 });
