@@ -19,6 +19,7 @@ import {
   IconX,
 } from '@/components/ui/icons';
 import type { ModelInfo } from '@/utils/models';
+import type { ModelDiscoveryCompleteness } from '@/services/api/models';
 import type { MissingConfiguredModel } from '../modelDiscoveryDiff';
 import type { ModelEntry } from '../types';
 import type { ProviderKind } from '../ProviderTable/rowData';
@@ -53,6 +54,7 @@ export interface ProviderModelsTabProps {
   handleClearModelDiscoverySelection: () => void;
   fetchModelDiscovery: () => Promise<void>;
   applySelectedDiscoveredModels: () => void;
+  modelDiscoveryCompleteness?: ModelDiscoveryCompleteness;
   canRemoveMissingModels?: boolean;
   missingConfiguredModels?: MissingConfiguredModel[];
   missingModelsSelected?: Set<string>;
@@ -91,6 +93,7 @@ export function ProviderModelsTab({
   handleSelectVisibleModels,
   handleClearModelDiscoverySelection,
   fetchModelDiscovery,
+  modelDiscoveryCompleteness = 'unknown',
   canRemoveMissingModels = false,
   missingConfiguredModels = [],
   missingModelsSelected,
@@ -343,7 +346,7 @@ export function ProviderModelsTab({
                 <div className={styles.missingModelsHeading}>
                   <span className={styles.missingModelsTitle}>
                     {t('ai_providers.missing_models_title', {
-                      defaultValue: '上游列表中不存在的已配置模型',
+                      defaultValue: '当前上游清单未返回的已配置模型',
                     })}
                   </span>
                   <span className={styles.missingModelsCountBadge}>
@@ -366,7 +369,7 @@ export function ProviderModelsTab({
                           defaultValue: '取消全选',
                         })
                       : t('ai_providers.missing_models_select_all', {
-                          defaultValue: '全选不存在模型',
+                          defaultValue: '全选未返回模型',
                         })}
                   </Button>
                   <Button
@@ -390,9 +393,20 @@ export function ProviderModelsTab({
               <p className={styles.missingModelsHint}>
                 {t('ai_providers.missing_models_hint', {
                   defaultValue:
-                    '以下模型已不在当前上游 /models 返回中；移除后将完整保留其余模型的别名与模态配置。',
+                    '以下配置条目未出现在本次上游 /models 返回清单中；请确认后手动勾选移除，其余模型的别名与模态配置将完整保留。',
                 })}
               </p>
+              {modelDiscoveryCompleteness === 'unknown' && (
+                <p
+                  className={styles.missingModelsCaution}
+                  data-testid="drawer-missing-models-unknown-notice"
+                >
+                  {t('ai_providers.missing_models_unknown_completeness_notice', {
+                    defaultValue:
+                      '提示：上游接口未声明返回完整性，当前列表可能仅包含部分模型；请在确认模型确实已移除后再手动勾选清理。',
+                  })}
+                </p>
+              )}
               <div className={styles.missingModelsList}>
                 {missingConfiguredModels.map((item) => {
                   const checked = Boolean(missingModelsSelected?.has(item.id));
@@ -421,7 +435,7 @@ export function ProviderModelsTab({
                               </span>
                               <span className={styles.missingModelsBadge}>
                                 {t('ai_providers.missing_models_badge', {
-                                  defaultValue: '上游不存在',
+                                  defaultValue: '当前清单未返回',
                                 })}
                               </span>
                             </div>

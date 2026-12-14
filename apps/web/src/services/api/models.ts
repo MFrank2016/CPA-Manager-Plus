@@ -36,7 +36,22 @@ export const getDiscoveryCompleteness = (
   return candidate ?? 'unknown';
 };
 
+const hasValidModelsCollection = (payload: unknown): boolean => {
+  if (Array.isArray(payload)) return true;
+  if (!isRecord(payload)) return false;
+  if (
+    payload.error !== undefined &&
+    payload.error !== null &&
+    payload.error !== false &&
+    payload.error !== ''
+  ) {
+    return false;
+  }
+  return Array.isArray(payload.models) || Array.isArray(payload.data);
+};
+
 const detectPayloadCompleteness = (payload: unknown): ModelDiscoveryCompleteness => {
+  if (!hasValidModelsCollection(payload)) return 'partial';
   if (!isRecord(payload)) return 'unknown';
   if (
     payload.has_more === true ||
@@ -54,8 +69,8 @@ const detectPayloadCompleteness = (payload: unknown): ModelDiscoveryCompleteness
 
 const DEFAULT_CLAUDE_BASE_URL = 'https://api.anthropic.com';
 const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com';
-const CLAUDE_MODELS_IN_FLIGHT = new Map<string, Promise<ReturnType<typeof normalizeModelList>>>();
-const GEMINI_MODELS_IN_FLIGHT = new Map<string, Promise<ReturnType<typeof normalizeModelList>>>();
+const CLAUDE_MODELS_IN_FLIGHT = new Map<string, Promise<ModelInfo[]>>();
+const GEMINI_MODELS_IN_FLIGHT = new Map<string, Promise<ModelInfo[]>>();
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -411,7 +426,7 @@ export const modelsApi = {
 
     const request = (async () => {
       const seen = new Set<string>();
-      const collected: ReturnType<typeof normalizeModelList> = [];
+      const collected: ModelInfo[] = [];
       let pageToken = '';
       const seenPageTokens = new Set<string>();
       let truncated = false;
@@ -435,6 +450,10 @@ export const modelsApi = {
         }
 
         const payload = result.body ?? result.bodyText;
+        if (!hasValidModelsCollection(payload)) {
+          truncated = true;
+          break;
+        }
         const normalized = normalizeModelList(payload, { dedupe: false });
         normalized.forEach((model) => {
           const name = stripGeminiModelResourceName(model.name);

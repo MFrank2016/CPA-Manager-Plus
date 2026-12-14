@@ -10,6 +10,7 @@ import {
   verifyClaudeFingerprintInRawConfig,
   type ApiCallResult,
 } from '@/services/api';
+import { getDiscoveryCompleteness } from '@/services/api/models';
 import { useConfigStore, useNotificationStore } from '@/stores';
 import {
   coolingPolicyFromOverride,
@@ -1250,6 +1251,8 @@ export function useProviderDrawerEditor({
   const [modelDiscoverySearch, setModelDiscoverySearch] = useState('');
   const [modelDiscoverySelected, setModelDiscoverySelected] = useState<Set<string>>(new Set());
   const [missingModelsSelected, setMissingModelsSelected] = useState<Set<string>>(new Set());
+  const [missingModelsRemovedInDiscoveryCount, setMissingModelsRemovedInDiscoveryCount] =
+    useState(0);
 
   // Connectivity test state
   const [connectivityTestModel, setConnectivityTestModel] = useState<string>(() => {
@@ -1736,6 +1739,7 @@ export function useProviderDrawerEditor({
     setModelsLoaded(false);
     setModelDiscoveryError('');
     setModelDiscoveryFetching(false);
+    setMissingModelsRemovedInDiscoveryCount(0);
     return () => {
       modelDiscoveryRequestIdRef.current += 1;
     };
@@ -2013,6 +2017,17 @@ export function useProviderDrawerEditor({
     setModelDiscoveryOpen(false);
   }, [discoveredModels, mergeDiscoveredModels, modelDiscoverySelected, normalizeDiscoveredName]);
 
+  const modelDiscoveryCompleteness = useMemo(
+    () => getDiscoveryCompleteness(discoveredModels),
+    [discoveredModels]
+  );
+
+  useEffect(() => {
+    if (!modelDiscoveryOpen) {
+      setMissingModelsRemovedInDiscoveryCount(0);
+    }
+  }, [modelDiscoveryOpen]);
+
   const multiCredentialBlocked = useMemo(
     () =>
       activeKind === 'openai' &&
@@ -2027,10 +2042,12 @@ export function useProviderDrawerEditor({
         fetching: modelDiscoveryFetching,
         error: modelDiscoveryError,
         discoveredModels,
+        completeness: modelDiscoveryCompleteness,
         multiCredentialBlocked,
       }),
     [
       discoveredModels,
+      modelDiscoveryCompleteness,
       modelDiscoveryError,
       modelDiscoveryFetching,
       modelsLoaded,
@@ -2046,12 +2063,14 @@ export function useProviderDrawerEditor({
         modelsLoaded,
         fetching: modelDiscoveryFetching,
         error: modelDiscoveryError,
+        completeness: modelDiscoveryCompleteness,
         multiCredentialBlocked,
         normalizeName: normalizeDiscoveredName,
       }),
     [
       discoveredModels,
       form.modelEntries,
+      modelDiscoveryCompleteness,
       modelDiscoveryError,
       modelDiscoveryFetching,
       modelsLoaded,
@@ -2059,7 +2078,6 @@ export function useProviderDrawerEditor({
       normalizeDiscoveredName,
     ]
   );
-
   useEffect(() => {
     if (!canRemoveMissingModels || missingConfiguredModels.length === 0) {
       setMissingModelsSelected((prev) => (prev.size === 0 ? prev : new Set()));
@@ -2135,11 +2153,12 @@ export function useProviderDrawerEditor({
     });
 
     setMissingModelsSelected(new Set());
+    setMissingModelsRemovedInDiscoveryCount((prev) => prev + preview.removedCount);
 
     showNotification(
       t('ai_providers.missing_models_removed', {
         count: preview.removedCount,
-        defaultValue: '已移除 {{count}} 条未在当前上游清单中的模型配置',
+        defaultValue: '已从草稿移除 {{count}} 条模型配置（尚未保存）',
       }),
       'success'
     );
@@ -3743,6 +3762,8 @@ export function useProviderDrawerEditor({
     handleClearModelDiscoverySelection,
     fetchModelDiscovery,
     applySelectedDiscoveredModels,
+    modelDiscoveryCompleteness,
+    missingModelsRemovedInDiscoveryCount,
     canRemoveMissingModels,
     missingConfiguredModels,
     missingModelsSelected,

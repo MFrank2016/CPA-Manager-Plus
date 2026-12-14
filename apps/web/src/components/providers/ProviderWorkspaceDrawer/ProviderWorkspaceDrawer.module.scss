@@ -884,6 +884,17 @@
   color: var(--text-secondary);
 }
 
+.missingModelsCaution {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: var(--app-radius-sm);
+  border: 1px solid color-mix(in srgb, var(--warning-color) 32%, var(--border-subtle));
+  background: color-mix(in srgb, var(--warning-color) 10%, var(--app-surface-strong));
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-primary);
+}
+
 .missingModelsList {
   display: flex;
   flex-direction: column;

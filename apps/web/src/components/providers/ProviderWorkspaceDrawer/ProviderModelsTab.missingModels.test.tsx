@@ -168,4 +168,36 @@ describe('ProviderModelsTab missing models cleanup', () => {
       renderer?.unmount();
     });
   });
+
+  it('shows unverified-completeness notice only when modelDiscoveryCompleteness is unknown', () => {
+    let unknownRenderer: ReactTestRenderer | null = null;
+    act(() => {
+      unknownRenderer = create(
+        <ProviderModelsTab {...createBaseProps({ modelDiscoveryCompleteness: 'unknown' })} />
+      );
+    });
+    expect(
+      unknownRenderer!.root.findAllByProps({
+        'data-testid': 'drawer-missing-models-unknown-notice',
+      })
+    ).toHaveLength(1);
+    act(() => {
+      unknownRenderer?.unmount();
+    });
+
+    let completeRenderer: ReactTestRenderer | null = null;
+    act(() => {
+      completeRenderer = create(
+        <ProviderModelsTab {...createBaseProps({ modelDiscoveryCompleteness: 'complete' })} />
+      );
+    });
+    expect(
+      completeRenderer!.root.findAllByProps({
+        'data-testid': 'drawer-missing-models-unknown-notice',
+      })
+    ).toHaveLength(0);
+    act(() => {
+      completeRenderer?.unmount();
+    });
+  });
 });
