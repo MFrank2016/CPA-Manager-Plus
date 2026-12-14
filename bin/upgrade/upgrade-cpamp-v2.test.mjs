@@ -271,6 +271,10 @@ if (args[0] === 'inspect') {
   ) {
     c.running = false;
   }
+  if (!fmt && s.removeTargetAfterFirstInspect && c.name === s.removeTargetAfterFirstInspect) {
+    s.removeTargetAfterFirstInspect = '';
+    delete s.containers.target;
+  }
   out(fmt ? format(c, fmt) : '[]');
 }
 if (args[0] === 'image' && args[1] === 'inspect') {
@@ -1507,22 +1511,52 @@ test('Managed resume and rollback enforce persisted cpa_stop_import_authorized b
     succeeded(f.invoke(['--confirm', '--authorize-cpa-stop-import'], true));
     const manifestPath = join(f.stateDir, 'manifest');
     const original = readFileSync(manifestPath, 'utf8');
-    for (const badVal of ['0', 'yes']) {
+    for (const badVal of ['', '0', 'yes']) {
       const corrupted = original.replace(/^cpa_stop_import_authorized\t1$/m, `cpa_stop_import_authorized\t${badVal}`);
       writeFileSync(manifestPath, corrupted, { mode: 0o600 });
       const res = f.invoke();
-      assert.notEqual(res.status, 0, `Expected rejection for cpa_stop_import_authorized=${badVal}`);
+      assert.notEqual(res.status, 0, `Expected rejection for cpa_stop_import_authorized=${JSON.stringify(badVal)}`);
       assert.match(res.stderr, /Invalid recorded CPA stop\/import authorization/);
     }
 
     const ext = fixture(t, { bind: true });
     succeeded(ext.invoke(['--mode', 'external', '--confirm'], true));
     const extManifestPath = join(ext.stateDir, 'manifest');
-    const extCorrupted = readFileSync(extManifestPath, 'utf8') + 'cpa_stop_import_authorized\t1\n';
-    writeFileSync(extManifestPath, extCorrupted, { mode: 0o600 });
-    const extRes = ext.invoke();
-    assert.notEqual(extRes.status, 0);
-    assert.match(extRes.stderr, /Invalid recorded CPA stop\/import authorization/);
+    const extOriginal = readFileSync(extManifestPath, 'utf8');
+    for (const extVal of ['1', '']) {
+      writeFileSync(extManifestPath, extOriginal + `cpa_stop_import_authorized\t${extVal}\n`, { mode: 0o600 });
+      const extRes = ext.invoke();
+      assert.notEqual(extRes.status, 0, `Expected External rejection for cpa_stop_import_authorized=${JSON.stringify(extVal)}`);
+      assert.match(extRes.stderr, /Invalid recorded CPA stop\/import authorization/);
+    }
+  }
+
+  // 7. TOCTOU: unmarked legacy reconciled manifest (empty target_id) where target_name exists on first inspect
+  //    then disappears before target_identity must fail closed and never fall through to target creation.
+  {
+    const f = fixture(t, { bind: true });
+    succeeded(f.invoke(['--confirm', '--authorize-cpa-stop-import'], true));
+    const manifestPath = join(f.stateDir, 'manifest');
+    const m = manifestMap(f.stateDir);
+    const legacyReconciled = readFileSync(manifestPath, 'utf8')
+      .split('\n')
+      .filter(line => !line.startsWith('cpa_stop_import_authorized\t'))
+      .map(line => {
+        if (line.startsWith('target_id\t')) return 'target_id\t';
+        if (line.startsWith('phase\t')) return 'phase\treconciled';
+        return line;
+      })
+      .join('\n');
+    writeFileSync(manifestPath, legacyReconciled, { mode: 0o600 });
+    f.change(s => {
+      s.calls = [];
+      s.removeTargetAfterFirstInspect = m.target_name;
+    });
+
+    const raced = f.invoke();
+    assert.notEqual(raced.status, 0);
+    assert.match(raced.stderr, /Target container is missing/);
+    assert.equal(targetCreates(f.get()).length, 0);
   }
 });
 

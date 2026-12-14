@@ -1034,7 +1034,7 @@ load_state() {
       *) [[ "$seen" == *"|$key|"* ]] || fail "Missing manifest key $key" ;;
     esac
   done
-  if [ -n "$cpa_stop_import_authorized" ]; then
+  if [[ "$seen" == *"|cpa_stop_import_authorized|"* ]]; then
     [ "$cpa_stop_import_authorized" = 1 ] && [ "$mode" = managed ] || fail 'Invalid recorded CPA stop/import authorization'
   fi
   for key in target_topology target_data_dir target_data_daemon_source target_storage_id; do
@@ -3660,14 +3660,23 @@ else
     extra_network="$resolved_extra_network"
   fi
   [ "$(docker image inspect --format '{{.Id}}' "$image_id")" = "$image_id" ] || fail 'Pinned target image is not locally available; restore that exact image'
-  if [ "$mode" = managed ] && [ "$cpa_stop_import_authorized" != 1 ] &&
-     [ -z "$target_id" ] && ! docker inspect "$target_name" >/dev/null 2>&1; then
+  target_exists=0
+  if [ -n "$target_id" ] || docker inspect "$target_name" >/dev/null 2>&1; then
+    target_exists=1
+  fi
+  if [ "$target_exists" = 0 ] && [ "$mode" = managed ] && [ "$cpa_stop_import_authorized" != 1 ]; then
     confirm_cpa_stop_import
     persist_public_host_update=1
   fi
   if [ "$persist_public_host_update" = 1 ]; then write_state; fi
 fi
-if [ -n "$target_id" ] || docker inspect "$target_name" >/dev/null 2>&1; then
+if [ "$resume" = 0 ]; then
+  target_exists=0
+  if [ -n "$target_id" ] || docker inspect "$target_name" >/dev/null 2>&1; then
+    target_exists=1
+  fi
+fi
+if [ "$target_exists" = 1 ]; then
   case "$phase" in
     reconcile-pending|reconciled|deployed) ;;
     *) fail 'Target container already exists before offline migration completed; preserve state and inspect' ;;
@@ -3692,6 +3701,7 @@ if [ -n "$target_id" ] || docker inspect "$target_name" >/dev/null 2>&1; then
   docker start "$target_id" >/dev/null
 else
   [ "$phase" != deployed ] && [ -z "$target_id" ] || fail 'Recorded target disappeared; preserve v2 volumes and recover the original deployment, do not repeat migration'
+  [ "$mode" != managed ] || [ "$cpa_stop_import_authorized" = 1 ] || fail 'Managed mode requires explicit CPA stop/import authorization'
   check_source_identity
   if [ "$phase" = prepared ]; then
     if [ "$target_topology" = single-bind-data ]; then
