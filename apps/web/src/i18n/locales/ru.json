@@ -1916,6 +1916,7 @@
     "operational_automation": "Ожидает автоматизации",
     "operational_recovered": "Восстановлен, но отключён",
     "plan_filter": "Фильтр тарифов",
+    "plan_filter_clear": "Сбросить фильтр тарифов",
     "quota_filter": "Фильтр квоты",
     "view_mode_table": "Таблица",
     "view_mode_grid": "Карточки",

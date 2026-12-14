@@ -1910,6 +1910,7 @@
     "operational_automation": "Pending automation",
     "operational_recovered": "Recovered but disabled",
     "plan_filter": "Plan filter",
+    "plan_filter_clear": "Reset to all plans",
     "quota_filter": "Quota filter",
     "view_mode_table": "Table",
     "view_mode_grid": "Card",
