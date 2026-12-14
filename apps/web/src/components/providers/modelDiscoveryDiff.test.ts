@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest';
+import { attachDiscoveryCompleteness } from '@/services/api/models';
 import type { ModelInfo } from '@/utils/models';
 import type { ModelEntry } from './types';
 import {
   canDetectMissingModels,
   findMissingConfiguredModels,
-  removeConfiguredModelsByKeys,
+  removeConfiguredModelsByIndexes,
 } from './modelDiscoveryDiff';
 
 const upstreamModels: ModelInfo[] = [
@@ -13,7 +14,7 @@ const upstreamModels: ModelInfo[] = [
 ];
 
 describe('modelDiscoveryDiff', () => {
-  it('allows missing-model detection only when upstream /models loaded successfully with non-empty data', () => {
+  it('allows missing-model detection only when upstream /models loaded successfully, non-empty, not truncated, and single-credential', () => {
     expect(
       canDetectMissingModels({
         modelsLoaded: true,
@@ -58,14 +59,36 @@ describe('modelDiscoveryDiff', () => {
         discoveredModels: [],
       })
     ).toBe(false);
+
+    // P1-01: partial/truncated pagination must block missing-model removal
+    const partialList = attachDiscoveryCompleteness([...upstreamModels], 'partial');
+    expect(
+      canDetectMissingModels({
+        modelsLoaded: true,
+        fetching: false,
+        error: '',
+        discoveredModels: partialList,
+      })
+    ).toBe(false);
+
+    // P1-02: multi-credential OpenAI providers must block single-key global cleanup
+    expect(
+      canDetectMissingModels({
+        modelsLoaded: true,
+        fetching: false,
+        error: '',
+        discoveredModels: upstreamModels,
+        multiCredentialBlocked: true,
+      })
+    ).toBe(false);
   });
 
-  it('identifies configured models missing from upstream while matching case-insensitively and ignoring blank rows', () => {
+  it('preserves entry-level granularity for duplicate model names with distinct aliases', () => {
     const configured: ModelEntry[] = [
       { name: 'GPT-4.1', alias: 'main-gpt' },
-      { name: 'gpt-3.5-turbo', alias: 'legacy-chat' },
+      { name: 'gpt-3.5-turbo', alias: 'production' },
+      { name: 'gpt-3.5-turbo', alias: 'development' },
       { name: 'o1-preview', alias: '' },
-      { name: 'gpt-3.5-turbo', alias: 'duplicate-entry' },
       { name: '   ', alias: '' },
     ];
 
@@ -78,12 +101,31 @@ describe('modelDiscoveryDiff', () => {
     });
 
     expect(missing).toEqual([
-      { key: 'gpt-3.5-turbo', name: 'gpt-3.5-turbo', alias: 'legacy-chat' },
-      { key: 'o1-preview', name: 'o1-preview', alias: '' },
+      {
+        id: 'entry:1',
+        entryIndex: 1,
+        key: 'gpt-3.5-turbo',
+        name: 'gpt-3.5-turbo',
+        alias: 'production',
+      },
+      {
+        id: 'entry:2',
+        entryIndex: 2,
+        key: 'gpt-3.5-turbo',
+        name: 'gpt-3.5-turbo',
+        alias: 'development',
+      },
+      {
+        id: 'entry:3',
+        entryIndex: 3,
+        key: 'o1-preview',
+        name: 'o1-preview',
+        alias: '',
+      },
     ]);
   });
 
-  it('returns no missing models when upstream fetch failed or returned empty', () => {
+  it('returns no missing models when upstream fetch failed, returned empty, was partial, or multi-credential blocked', () => {
     const configured: ModelEntry[] = [{ name: 'gpt-3.5-turbo', alias: 'legacy' }];
 
     expect(
@@ -105,9 +147,30 @@ describe('modelDiscoveryDiff', () => {
         error: 'Network timeout',
       })
     ).toEqual([]);
+
+    expect(
+      findMissingConfiguredModels({
+        modelEntries: configured,
+        discoveredModels: attachDiscoveryCompleteness([...upstreamModels], 'partial'),
+        modelsLoaded: true,
+        fetching: false,
+        error: '',
+      })
+    ).toEqual([]);
+
+    expect(
+      findMissingConfiguredModels({
+        modelEntries: configured,
+        discoveredModels: upstreamModels,
+        modelsLoaded: true,
+        fetching: false,
+        error: '',
+        multiCredentialBlocked: true,
+      })
+    ).toEqual([]);
   });
 
-  it('removes only selected missing models and preserves aliases, modalities, forceMapping, and thinking on remaining models', () => {
+  it('removes only selected entry indexes and preserves duplicate-name siblings plus aliases/modalities/thinking on remaining entries', () => {
     const preservedEntry: ModelEntry = {
       name: 'gpt-4.1',
       alias: 'prod-4.1',
@@ -116,34 +179,34 @@ describe('modelDiscoveryDiff', () => {
       outputModalities: ['text'],
       thinking: { levels: ['low', 'high'] },
     };
-    const keptMissingEntry: ModelEntry = {
-      name: 'o1-preview',
-      alias: 'keep-me',
+    const removedDuplicateEntry: ModelEntry = {
+      name: 'gpt-3.5-turbo',
+      alias: 'production',
+    };
+    const keptDuplicateEntry: ModelEntry = {
+      name: 'gpt-3.5-turbo',
+      alias: 'development',
       inputModalities: ['text'],
     };
-    const removedEntry: ModelEntry = {
-      name: 'gpt-3.5-turbo',
-      alias: 'old-chat',
-    };
 
-    const { nextEntries, removedCount } = removeConfiguredModelsByKeys({
-      modelEntries: [preservedEntry, removedEntry, keptMissingEntry],
-      keysToRemove: new Set(['gpt-3.5-turbo']),
+    const { nextEntries, removedCount } = removeConfiguredModelsByIndexes({
+      modelEntries: [preservedEntry, removedDuplicateEntry, keptDuplicateEntry],
+      indexesToRemove: new Set([1]),
     });
 
     expect(removedCount).toBe(1);
-    expect(nextEntries).toEqual([preservedEntry, keptMissingEntry]);
+    expect(nextEntries).toEqual([preservedEntry, keptDuplicateEntry]);
     expect(nextEntries[0]).toBe(preservedEntry);
-    expect(nextEntries[1]).toBe(keptMissingEntry);
+    expect(nextEntries[1]).toBe(keptDuplicateEntry);
   });
 
   it('falls back to a single empty row when all configured models are removed', () => {
-    const { nextEntries, removedCount } = removeConfiguredModelsByKeys({
+    const { nextEntries, removedCount } = removeConfiguredModelsByIndexes({
       modelEntries: [
         { name: 'deprecated-a', alias: 'a' },
         { name: 'deprecated-b', alias: 'b' },
       ],
-      keysToRemove: new Set(['deprecated-a', 'deprecated-b']),
+      indexesToRemove: new Set([0, 1]),
     });
 
     expect(removedCount).toBe(2);

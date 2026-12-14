@@ -422,3 +422,63 @@ describe('modelsApi.refreshUpstreamModels', () => {
     }
   });
 });
+
+describe('modelsApi discovery completeness metadata', () => {
+  beforeEach(() => {
+    mocks.request.mockReset();
+  });
+
+  it('marks Claude paginated responses with has_more=true as partial and has_more=false as complete', async () => {
+    const { getDiscoveryCompleteness, modelsApi: api } = await import('./models');
+
+    mocks.request.mockResolvedValueOnce({
+      statusCode: 200,
+      body: { data: [{ id: 'claude-sonnet-4-5' }], has_more: true },
+      bodyText: '',
+    });
+    const partial = await api.fetchClaudeModelsViaApiCall('https://api.anthropic.com', 'sk-ant-1');
+    expect(getDiscoveryCompleteness(partial)).toBe('partial');
+
+    mocks.request.mockResolvedValueOnce({
+      statusCode: 200,
+      body: { data: [{ id: 'claude-sonnet-4-5' }], has_more: false },
+      bodyText: '',
+    });
+    const complete = await api.fetchClaudeModelsViaApiCall('https://api.anthropic.com', 'sk-ant-2');
+    expect(getDiscoveryCompleteness(complete)).toBe('complete');
+  });
+
+  it('marks Gemini pagination as partial on cyclic nextPageToken or 20-page truncation, and complete when exhausted', async () => {
+    const { getDiscoveryCompleteness, modelsApi: api } = await import('./models');
+
+    // Cyclic page token
+    mocks.request
+      .mockResolvedValueOnce({
+        statusCode: 200,
+        body: { models: [{ name: 'models/gemini-2.5-flash' }], nextPageToken: 'tok-a' },
+        bodyText: '',
+      })
+      .mockResolvedValueOnce({
+        statusCode: 200,
+        body: { models: [{ name: 'models/gemini-2.5-pro' }], nextPageToken: 'tok-a' },
+        bodyText: '',
+      });
+    const cyclic = await api.fetchGeminiModelsViaApiCall(
+      'https://generativelanguage.googleapis.com',
+      'gk-cyclic'
+    );
+    expect(getDiscoveryCompleteness(cyclic)).toBe('partial');
+
+    // Normal completion
+    mocks.request.mockResolvedValueOnce({
+      statusCode: 200,
+      body: { models: [{ name: 'models/gemini-2.5-flash' }] },
+      bodyText: '',
+    });
+    const complete = await api.fetchGeminiModelsViaApiCall(
+      'https://generativelanguage.googleapis.com',
+      'gk-complete'
+    );
+    expect(getDiscoveryCompleteness(complete)).toBe('complete');
+  });
+});

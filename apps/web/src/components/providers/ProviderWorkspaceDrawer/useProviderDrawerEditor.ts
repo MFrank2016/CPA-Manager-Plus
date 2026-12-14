@@ -65,7 +65,7 @@ import type { ModelEntry, OpenAIFormApiKeyEntry } from '../types';
 import {
   canDetectMissingModels,
   findMissingConfiguredModels,
-  removeConfiguredModelsByKeys,
+  removeConfiguredModelsByIndexes,
 } from '../modelDiscoveryDiff';
 import type { ProviderKind, ProviderRow } from '../ProviderTable/rowData';
 import {
@@ -1250,7 +1250,6 @@ export function useProviderDrawerEditor({
   const [modelDiscoverySearch, setModelDiscoverySearch] = useState('');
   const [modelDiscoverySelected, setModelDiscoverySelected] = useState<Set<string>>(new Set());
   const [missingModelsSelected, setMissingModelsSelected] = useState<Set<string>>(new Set());
-  const prevMissingModelKeysRef = useRef<Set<string>>(new Set());
 
   // Connectivity test state
   const [connectivityTestModel, setConnectivityTestModel] = useState<string>(() => {
@@ -2014,6 +2013,13 @@ export function useProviderDrawerEditor({
     setModelDiscoveryOpen(false);
   }, [discoveredModels, mergeDiscoveredModels, modelDiscoverySelected, normalizeDiscoveredName]);
 
+  const multiCredentialBlocked = useMemo(
+    () =>
+      activeKind === 'openai' &&
+      form.apiKeyEntries.filter((entry) => hasOpenAIKeyEntryConfiguration(entry)).length > 1,
+    [activeKind, form.apiKeyEntries]
+  );
+
   const canRemoveMissingModels = useMemo(
     () =>
       canDetectMissingModels({
@@ -2021,8 +2027,15 @@ export function useProviderDrawerEditor({
         fetching: modelDiscoveryFetching,
         error: modelDiscoveryError,
         discoveredModels,
+        multiCredentialBlocked,
       }),
-    [discoveredModels, modelDiscoveryError, modelDiscoveryFetching, modelsLoaded]
+    [
+      discoveredModels,
+      modelDiscoveryError,
+      modelDiscoveryFetching,
+      modelsLoaded,
+      multiCredentialBlocked,
+    ]
   );
 
   const missingConfiguredModels = useMemo(
@@ -2033,6 +2046,7 @@ export function useProviderDrawerEditor({
         modelsLoaded,
         fetching: modelDiscoveryFetching,
         error: modelDiscoveryError,
+        multiCredentialBlocked,
         normalizeName: normalizeDiscoveredName,
       }),
     [
@@ -2041,53 +2055,50 @@ export function useProviderDrawerEditor({
       modelDiscoveryError,
       modelDiscoveryFetching,
       modelsLoaded,
+      multiCredentialBlocked,
       normalizeDiscoveredName,
     ]
   );
 
   useEffect(() => {
     if (!canRemoveMissingModels || missingConfiguredModels.length === 0) {
-      prevMissingModelKeysRef.current = new Set();
       setMissingModelsSelected((prev) => (prev.size === 0 ? prev : new Set()));
       return;
     }
 
-    const currentKeys = new Set(missingConfiguredModels.map((item) => item.key));
-    const prevKeys = prevMissingModelKeysRef.current;
-    prevMissingModelKeysRef.current = currentKeys;
-
+    const validIds = new Set(missingConfiguredModels.map((item) => item.id));
     setMissingModelsSelected((prev) => {
+      let changed = false;
       const next = new Set<string>();
-      currentKeys.forEach((key) => {
-        if (!prevKeys.has(key) || prev.has(key)) {
-          next.add(key);
+      prev.forEach((id) => {
+        if (validIds.has(id)) {
+          next.add(id);
+        } else {
+          changed = true;
         }
       });
-      if (next.size === prev.size && Array.from(next).every((key) => prev.has(key))) {
-        return prev;
-      }
-      return next;
+      return changed ? next : prev;
     });
   }, [canRemoveMissingModels, missingConfiguredModels]);
 
   const allMissingModelsSelected = useMemo(
     () =>
       missingConfiguredModels.length > 0 &&
-      missingConfiguredModels.every((item) => missingModelsSelected.has(item.key)),
+      missingConfiguredModels.every((item) => missingModelsSelected.has(item.id)),
     [missingConfiguredModels, missingModelsSelected]
   );
 
-  const toggleMissingModelSelection = useCallback((key: string) => {
+  const toggleMissingModelSelection = useCallback((id: string) => {
     setMissingModelsSelected((prev) => {
       const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
       return next;
     });
   }, []);
 
   const handleSelectAllMissingModels = useCallback(() => {
-    setMissingModelsSelected(new Set(missingConfiguredModels.map((item) => item.key)));
+    setMissingModelsSelected(new Set(missingConfiguredModels.map((item) => item.id)));
   }, [missingConfiguredModels]);
 
   const handleClearMissingModelSelection = useCallback(() => {
@@ -2097,19 +2108,24 @@ export function useProviderDrawerEditor({
   const removeSelectedMissingModels = useCallback(() => {
     if (!canRemoveMissingModels || missingModelsSelected.size === 0) return;
 
-    const keysToRemove = new Set(missingModelsSelected);
-    const preview = removeConfiguredModelsByKeys({
+    const indexesToRemove = new Set<number>();
+    missingConfiguredModels.forEach((item) => {
+      if (missingModelsSelected.has(item.id)) {
+        indexesToRemove.add(item.entryIndex);
+      }
+    });
+    if (indexesToRemove.size === 0) return;
+
+    const preview = removeConfiguredModelsByIndexes({
       modelEntries: form.modelEntries,
-      keysToRemove,
-      normalizeName: normalizeDiscoveredName,
+      indexesToRemove,
     });
     if (preview.removedCount === 0) return;
 
     setForm((prev) => {
-      const { nextEntries, removedCount } = removeConfiguredModelsByKeys({
+      const { nextEntries, removedCount } = removeConfiguredModelsByIndexes({
         modelEntries: prev.modelEntries,
-        keysToRemove,
-        normalizeName: normalizeDiscoveredName,
+        indexesToRemove,
       });
       if (removedCount === 0) return prev;
       return {
@@ -2118,24 +2134,20 @@ export function useProviderDrawerEditor({
       };
     });
 
-    setMissingModelsSelected((prev) => {
-      const next = new Set(prev);
-      keysToRemove.forEach((key) => next.delete(key));
-      return next;
-    });
+    setMissingModelsSelected(new Set());
 
     showNotification(
       t('ai_providers.missing_models_removed', {
         count: preview.removedCount,
-        defaultValue: '已移除 {{count}} 个上游不存在的模型',
+        defaultValue: '已移除 {{count}} 条未在当前上游清单中的模型配置',
       }),
       'success'
     );
   }, [
     canRemoveMissingModels,
     form.modelEntries,
+    missingConfiguredModels,
     missingModelsSelected,
-    normalizeDiscoveredName,
     showNotification,
     t,
   ]);

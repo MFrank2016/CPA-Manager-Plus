@@ -3,11 +3,54 @@
  */
 
 import axios from 'axios';
-import { normalizeModelList } from '@/utils/models';
+import { normalizeModelList, type ModelInfo } from '@/utils/models';
 import { normalizeApiBase } from '@/utils/connection';
 import { buildClaudeRequestHeaders } from '@/utils/claudeAuth';
 import { apiCallApi, getApiCallErrorMessage } from './apiCall';
 import { withSameOriginEdgeAuthAxiosConfig } from '@/utils/edgeAuthCookies';
+
+export type ModelDiscoveryCompleteness = 'complete' | 'partial' | 'unknown';
+
+const DISCOVERY_COMPLETENESS_SYMBOL = Symbol('model-discovery-completeness');
+
+type ModelListWithCompleteness = ModelInfo[] & {
+  [DISCOVERY_COMPLETENESS_SYMBOL]?: ModelDiscoveryCompleteness;
+};
+
+export const attachDiscoveryCompleteness = (
+  list: ModelInfo[],
+  completeness: ModelDiscoveryCompleteness
+): ModelInfo[] => {
+  Object.defineProperty(list, DISCOVERY_COMPLETENESS_SYMBOL, {
+    value: completeness,
+    enumerable: false,
+    configurable: true,
+  });
+  return list;
+};
+
+export const getDiscoveryCompleteness = (
+  list: readonly unknown[]
+): ModelDiscoveryCompleteness => {
+  const candidate = (list as ModelListWithCompleteness)[DISCOVERY_COMPLETENESS_SYMBOL];
+  return candidate ?? 'unknown';
+};
+
+const detectPayloadCompleteness = (payload: unknown): ModelDiscoveryCompleteness => {
+  if (!isRecord(payload)) return 'unknown';
+  if (
+    payload.has_more === true ||
+    (typeof payload.next_page === 'string' && payload.next_page.trim().length > 0) ||
+    (typeof payload.nextPageToken === 'string' && payload.nextPageToken.trim().length > 0) ||
+    (typeof payload.next_cursor === 'string' && payload.next_cursor.trim().length > 0)
+  ) {
+    return 'partial';
+  }
+  if (payload.has_more === false) {
+    return 'complete';
+  }
+  return 'unknown';
+};
 
 const DEFAULT_CLAUDE_BASE_URL = 'https://api.anthropic.com';
 const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com';
@@ -206,7 +249,10 @@ export const modelsApi = {
     }
 
     const payload = result.body ?? result.bodyText;
-    return normalizeModelList(payload, { dedupe: true });
+    return attachDiscoveryCompleteness(
+      normalizeModelList(payload, { dedupe: true }),
+      detectPayloadCompleteness(payload)
+    );
   },
 
   /**
@@ -248,7 +294,10 @@ export const modelsApi = {
     }
 
     const payload = result.body ?? result.bodyText;
-    return normalizeModelList(payload, { dedupe: true });
+    return attachDiscoveryCompleteness(
+      normalizeModelList(payload, { dedupe: true }),
+      detectPayloadCompleteness(payload)
+    );
   },
 
   buildV1ModelsEndpoint(baseUrl: string) {
@@ -311,7 +360,10 @@ export const modelsApi = {
       }
 
       const payload = result.body ?? result.bodyText;
-      return normalizeModelList(payload, { dedupe: true });
+      return attachDiscoveryCompleteness(
+        normalizeModelList(payload, { dedupe: true }),
+        detectPayloadCompleteness(payload)
+      );
     })();
 
     CLAUDE_MODELS_IN_FLIGHT.set(signature, request);
@@ -361,6 +413,8 @@ export const modelsApi = {
       const seen = new Set<string>();
       const collected: ReturnType<typeof normalizeModelList> = [];
       let pageToken = '';
+      const seenPageTokens = new Set<string>();
+      let truncated = false;
 
       for (let page = 0; page < 20; page += 1) {
         const url = new URL(endpoint);
@@ -396,15 +450,20 @@ export const modelsApi = {
 
         const nextToken =
           isRecord(payload) && typeof payload.nextPageToken === 'string'
-            ? payload.nextPageToken
+            ? payload.nextPageToken.trim()
             : '';
         if (!nextToken) {
           break;
         }
+        if (seenPageTokens.has(nextToken) || page === 19) {
+          truncated = true;
+          break;
+        }
+        seenPageTokens.add(nextToken);
         pageToken = nextToken;
       }
 
-      return collected;
+      return attachDiscoveryCompleteness(collected, truncated ? 'partial' : 'complete');
     })();
 
     GEMINI_MODELS_IN_FLIGHT.set(signature, request);

@@ -395,10 +395,10 @@ export function ProviderModelsTab({
               </p>
               <div className={styles.missingModelsList}>
                 {missingConfiguredModels.map((item) => {
-                  const checked = Boolean(missingModelsSelected?.has(item.key));
+                  const checked = Boolean(missingModelsSelected?.has(item.id));
                   return (
                     <div
-                      key={item.key}
+                      key={item.id}
                       className={`${styles.modelDiscoveryRow} ${
                         checked ? styles.missingModelsRowSelected : ''
                       }`}
@@ -406,8 +406,8 @@ export function ProviderModelsTab({
                       <SelectionCheckbox
                         checked={checked}
                         disabled={controlsDisabled || modelDiscoveryFetching}
-                        onChange={() => toggleMissingModelSelection?.(item.key)}
-                        ariaLabel={item.name}
+                        onChange={() => toggleMissingModelSelection?.(item.id)}
+                        ariaLabel={item.alias ? `${item.name} (${item.alias})` : item.name}
                         label={
                           <div className={styles.modelDiscoveryMeta}>
                             <div className={styles.modelDiscoveryNameRow}>
