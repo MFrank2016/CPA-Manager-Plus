@@ -168,12 +168,17 @@ jobs:
         shell: bash
         env:
           SELECTED_BETA_VERSION: ${{ needs.reconcile.outputs.selected_beta_version }}
+          SELECTED_BETA_STAGE: ${{ needs.reconcile.outputs.selected_beta_stage }}
           GHCR_USERNAME: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
           set -euo pipefail
+          if [ "${SELECTED_BETA_STAGE}" != "beta" ]; then
+            echo "STOP: Beta-only OCI alias reconciliation requires selected_beta_stage=beta, got selected_beta_stage=${SELECTED_BETA_STAGE:-missing} for selected_beta_version=${SELECTED_BETA_VERSION:-missing}; non-Beta (RC/Stable) promoted targets must not be reconciled through Beta-only alias automation." >&2
+            exit 1
+          fi
           if ! [[ "${SELECTED_BETA_VERSION}" =~ ^v2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-beta\.(0|[1-9][0-9]*)$ ]]; then
             echo "STOP: selected_beta_version is not a canonical v2 Beta tag: ${SELECTED_BETA_VERSION}" >&2
             exit 1

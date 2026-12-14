@@ -1820,6 +1820,8 @@ describe('v2 beta update index rehearsal', () => {
       dispatchRef: 'refs/heads/main',
       livePublishEnabled: false,
       targetVersion: 'v2.0.0',
+      selectedBetaVersion: 'v2.0.0',
+      selectedBetaStage: 'stable',
       touchesUpdateIndexV1: false,
       advancesStableVersionTxt: true,
       stableVersionTxt: 'v2.0.0\n',
@@ -1868,6 +1870,7 @@ describe('v2 beta update index rehearsal', () => {
       expect(withdrawnIndex.channels.beta.version).toBe('v2.0.0-beta.1');
       const withdrawPlan = JSON.parse(readFileSync(withdrawPlanPath, 'utf8'));
       expect(withdrawPlan.selectedBetaVersion).toBe('v2.0.0-beta.1');
+      expect(withdrawPlan.selectedBetaStage).toBe('beta');
       expect(withdrawPlan.targetVersion).toBe('v2.0.0-beta.1');
       expect(withdrawPlan.channels.beta).toBe('v2.0.0-beta.1');
       expect(withdrawPlan.files).toContain('withdrawn.json');
@@ -1886,6 +1889,7 @@ describe('v2 beta update index rehearsal', () => {
       expect(restoredIndex.channels.beta.version).toBe('v2.0.0-beta.2');
       const restorePlan = JSON.parse(readFileSync(restorePlanPath, 'utf8'));
       expect(restorePlan.selectedBetaVersion).toBe('v2.0.0-beta.2');
+      expect(restorePlan.selectedBetaStage).toBe('beta');
       expect(restorePlan.targetVersion).toBe('v2.0.0-beta.2');
       expect(restorePlan.channels.beta).toBe('v2.0.0-beta.2');
       expect(restorePlan.files).toContain('withdrawn.json');
@@ -1893,5 +1897,125 @@ describe('v2 beta update index rehearsal', () => {
       rmSync(withdrawPlanDir, { recursive: true, force: true });
       rmSync(restorePlanDir, { recursive: true, force: true });
     }
+  });
+
+  it('emits explicit selectedBetaStage across Beta/RC/Stable channel promotion, withdrawal, and restore without altering stageAllowed rules (T08 / F04)', async () => {
+    const beta5 = makePublishedV2Entry('v2.0.0-beta.5', { id: 841 });
+    const rc1 = makePublishedV2Entry('v2.0.0-rc.1', { id: 842, allowV2ChannelDryRun: true });
+    const rc2 = makePublishedV2Entry('v2.0.0-rc.2', { id: 843, allowV2ChannelDryRun: true });
+    const stable0 = makePublishedV2Entry('v2.0.0', {
+      id: 844,
+      prerelease: false,
+      allowV2ChannelDryRun: true,
+    });
+    const stable1 = makePublishedV2Entry('v2.0.1', {
+      id: 845,
+      prerelease: false,
+      allowV2ChannelDryRun: true,
+    });
+
+    // Null beta channel emits selectedBetaVersion=null and selectedBetaStage=null.
+    const emptyPlan = planV2ChannelEffects(
+      { channels: { stable: null, rc: null, beta: null } },
+      { v2Channel: 'beta' }
+    );
+    expect(emptyPlan.selectedBetaVersion).toBeNull();
+    expect(emptyPlan.selectedBetaStage).toBeNull();
+
+    // RC promotion propagates to channels.beta per stageAllowed, explicitly tagging selectedBetaStage='rc' and keeping ociAliases empty.
+    const rcPromote = v2Scenario({
+      dryRun: true,
+      allowV2Beta: false,
+      allowV2ChannelDryRun: true,
+      v2Channel: 'rc',
+      candidate: false,
+      extraReleases: [beta5, rc1, rc2],
+    });
+    const rcPromoteIndex = await rcPromote.run();
+    const rcPromotePlan = planV2ChannelEffects(rcPromoteIndex, { v2Channel: 'rc' });
+    expect(rcPromoteIndex.channels.rc.version).toBe('v2.0.0-rc.2');
+    expect(rcPromoteIndex.channels.beta.version).toBe('v2.0.0-rc.2');
+    expect(rcPromotePlan.selectedBetaVersion).toBe('v2.0.0-rc.2');
+    expect(rcPromotePlan.selectedBetaStage).toBe('rc');
+    expect(rcPromotePlan.ociAliases).toEqual({ slim: [], full: [] });
+
+    // Withdrawing rc.2 rolls BOTH channels.rc and channels.beta back to rc.1 (selectedBetaStage='rc'); restoring rc.2 moves both back.
+    const rcWithdraw = v2Scenario({
+      dryRun: true,
+      allowV2Beta: false,
+      allowV2ChannelDryRun: true,
+      v2Channel: 'rc',
+      candidate: false,
+      extraReleases: [beta5, rc1, rc2],
+      withdraw: 'v2.0.0-rc.2',
+    });
+    const rcWithdrawIndex = await rcWithdraw.run();
+    const rcWithdrawPlan = planV2ChannelEffects(rcWithdrawIndex, {
+      v2Channel: 'rc',
+      withdraw: 'v2.0.0-rc.2',
+    });
+    expect(rcWithdrawIndex.channels.rc.version).toBe('v2.0.0-rc.1');
+    expect(rcWithdrawIndex.channels.beta.version).toBe('v2.0.0-rc.1');
+    expect(rcWithdrawPlan.selectedBetaVersion).toBe('v2.0.0-rc.1');
+    expect(rcWithdrawPlan.selectedBetaStage).toBe('rc');
+
+    const rcRestore = v2Scenario({
+      dryRun: true,
+      allowV2Beta: false,
+      allowV2ChannelDryRun: true,
+      v2Channel: 'rc',
+      candidate: false,
+      extraReleases: [beta5, rc1, rc2],
+      withdrawn: ['v2.0.0-rc.2'],
+      restore: 'v2.0.0-rc.2',
+    });
+    const rcRestoreIndex = await rcRestore.run();
+    expect(rcRestoreIndex.channels.rc.version).toBe('v2.0.0-rc.2');
+    expect(rcRestoreIndex.channels.beta.version).toBe('v2.0.0-rc.2');
+    expect(planV2ChannelEffects(rcRestoreIndex, { v2Channel: 'rc', restore: 'v2.0.0-rc.2' }).selectedBetaStage).toBe('rc');
+
+    // Stable promotion propagates to channels.stable, channels.rc, and channels.beta with selectedBetaStage='stable'; withdrawing 2.0.1 moves all three to 2.0.0 and restoring moves all three back.
+    const stableWithdraw = v2Scenario({
+      dryRun: true,
+      allowV2Beta: false,
+      allowV2ChannelDryRun: true,
+      v2Channel: 'stable',
+      candidate: false,
+      extraReleases: [beta5, rc1, stable0, stable1],
+      withdraw: 'v2.0.1',
+    });
+    const stableWithdrawIndex = await stableWithdraw.run();
+    const stableWithdrawPlan = planV2ChannelEffects(stableWithdrawIndex, {
+      v2Channel: 'stable',
+      withdraw: 'v2.0.1',
+    });
+    expect(stableWithdrawIndex.channels.stable.version).toBe('v2.0.0');
+    expect(stableWithdrawIndex.channels.rc.version).toBe('v2.0.0');
+    expect(stableWithdrawIndex.channels.beta.version).toBe('v2.0.0');
+    expect(stableWithdrawPlan.selectedBetaVersion).toBe('v2.0.0');
+    expect(stableWithdrawPlan.selectedBetaStage).toBe('stable');
+    expect(stableWithdrawPlan.ociAliases).toEqual({
+      slim: ['latest', 'slim', '2', '2.0'],
+      full: ['full'],
+    });
+
+    const stableRestore = v2Scenario({
+      dryRun: true,
+      allowV2Beta: false,
+      allowV2ChannelDryRun: true,
+      v2Channel: 'stable',
+      candidate: false,
+      extraReleases: [beta5, rc1, stable0, stable1],
+      withdrawn: ['v2.0.1'],
+      restore: 'v2.0.1',
+    });
+    const stableRestoreIndex = await stableRestore.run();
+    expect(stableRestoreIndex.channels.stable.version).toBe('v2.0.1');
+    expect(stableRestoreIndex.channels.rc.version).toBe('v2.0.1');
+    expect(stableRestoreIndex.channels.beta.version).toBe('v2.0.1');
+    expect(
+      planV2ChannelEffects(stableRestoreIndex, { v2Channel: 'stable', restore: 'v2.0.1' })
+        .selectedBetaStage
+    ).toBe('stable');
   });
 });

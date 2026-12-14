@@ -206,6 +206,8 @@ export function planV2ChannelEffects(
   const policy = v2ChannelSourcePolicy(v2Channel);
   const target = index?.channels?.[v2Channel] || null;
   const targetPolicy = target ? v2ReleaseLinePolicy(target.version) : null;
+  const selectedBetaVersion = index?.channels?.beta?.version || null;
+  const selectedBetaStage = selectedBetaVersion ? parseVersion(selectedBetaVersion).stage || null : null;
   const touchesWithdrawn = Boolean(withdraw || restore);
   const advancesStable = policy.mayAdvanceGlobalStable && Boolean(index?.channels?.stable);
   const files = ['release-catalog.json', v2UpdateIndexFilename];
@@ -218,7 +220,8 @@ export function planV2ChannelEffects(
     dispatchRef: policy.dispatchRef,
     livePublishEnabled: policy.livePublishEnabled,
     targetVersion: target?.version || null,
-    selectedBetaVersion: index?.channels?.beta?.version || null,
+    selectedBetaVersion,
+    selectedBetaStage,
     channels: {
       stable: index?.channels?.stable?.version || null,
       rc: index?.channels?.rc?.version || null,

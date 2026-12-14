@@ -46,7 +46,11 @@ api_get() {
 if [ "${REGISTRY_OPERATION}" = aliases ]; then
   # Read the same protected ref the publisher and v2 updater use.
   active_beta="$(api_get application/vnd.github.raw+json 'contents/update-index-v2.json?ref=update-channel' |
-    jq -er '.channels.beta.version | strings | select(test("^v2\\.[0-9]+\\.[0-9]+-beta\\.[0-9]+$"))')"
+    jq -er '.channels.beta.version | strings')"
+  if ! [[ "${active_beta}" =~ ^v2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-beta\.(0|[1-9][0-9]*)$ ]]; then
+    echo "STOP: update-index-v2.json channels.beta.version (${active_beta}) is not a canonical v2 Beta tag; Beta-only OCI alias reconciliation refuses non-Beta (RC/Stable) stage targets." >&2
+    exit 1
+  fi
   if [ "${active_beta}" != "${RELEASE_TAG}" ]; then
     echo "Active beta is ${active_beta}, not ${RELEASE_TAG}; leaving beta/beta-full aliases unchanged."
     exit 0
@@ -189,6 +193,40 @@ remote_digest() {
   fi
 }
 
+# Verify a local OCI layout directory (oci:<dir>) or OCI archive tarball
+# (oci-archive:<file>) against the expected multi-arch manifest index digest
+# before any remote push.
+verify_local_oci_source() {
+  local role="$1" path="$2" expected_digest="$3" ref error sha actual
+  if [ -d "${path}" ]; then
+    if [ ! -s "${path}/oci-layout" ] || [ ! -s "${path}/index.json" ]; then
+      echo "STOP: local ${role} OCI layout directory is incomplete: ${path}" >&2
+      return 1
+    fi
+    ref="oci:${path}"
+  elif [ -f "${path}" ] && [ -s "${path}" ]; then
+    ref="oci-archive:${path}"
+  else
+    echo "STOP: local ${role} OCI source is missing or empty: ${path}" >&2
+    return 1
+  fi
+  if ! error="$(skopeo inspect --raw "${ref}" 2>&1 > "${manifest}")"; then
+    echo "STOP: failed to inspect local ${role} OCI source ${ref}: ${error}" >&2
+    return 1
+  fi
+  test -s "${manifest}" || {
+    echo "STOP: empty manifest from local ${role} OCI source: ${ref}" >&2
+    return 1
+  }
+  sha="$(sha256sum "${manifest}")" || return 1
+  actual="sha256:${sha%% *}"
+  if [ "${actual}" != "${expected_digest}" ]; then
+    echo "STOP: local ${role} OCI source ${ref} has digest ${actual}, expected ${expected_digest}" >&2
+    return 1
+  fi
+  printf '%s\n' "${ref}"
+}
+
 repos=(ghcr.io/cpamp-hq/cpamp docker.io/seakee/cpamp docker.io/seakee/cpa-manager-plus)
 if [ "${REGISTRY_OPERATION}" = probe-absent ]; then
   for repo in "${repos[@]}"; do
@@ -257,7 +295,18 @@ done
 found_count=0
 slim_verified_source=""
 full_verified_source=""
+slim_local_source=""
+full_local_source=""
+used_local_oci="false"
 
+if [ "${REGISTRY_OPERATION}" = recover ]; then
+  if [ -n "${SLIM_OCI_LAYOUT:-}" ]; then
+    slim_local_source="$(verify_local_oci_source slim "${SLIM_OCI_LAYOUT}" "${slim_digest}")"
+  fi
+  if [ -n "${FULL_OCI_LAYOUT:-}" ]; then
+    full_local_source="$(verify_local_oci_source full "${FULL_OCI_LAYOUT}" "${full_digest}")"
+  fi
+fi
 # Preflight every immutable destination before issuing even one copy.
 for i in "${!targets[@]}"; do
   dest="${targets[i]}"
@@ -307,31 +356,53 @@ if [ "${REGISTRY_OPERATION}" = recover ]; then
     exit 0
   fi
   if [ "${found_count}" -eq 0 ]; then
-    if [ "${ALLOW_REBUILD_WHEN_ALL_ABSENT:-false}" = "true" ]; then
+    if [ -n "${slim_local_source}" ] && [ -n "${full_local_source}" ]; then
+      used_local_oci="true"
+      for i in ${writes[@]+"${writes[@]}"}; do
+        if [ "${roles[i]}" = slim ]; then
+          sources[i]="${slim_local_source}"
+        else
+          sources[i]="${full_local_source}"
+        fi
+      done
+    elif [ -n "${slim_local_source}" ] || [ -n "${full_local_source}" ]; then
+      echo "STOP: all six exact-version tags are absent and only one local OCI layout/archive was provided; both verified slim and full OCI archives are required to publish without rebuild" >&2
+      exit 1
+    elif [ "${ALLOW_REBUILD_WHEN_ALL_ABSENT:-false}" = "true" ]; then
       if [ -n "${OCI_RECOVERY_STATUS_FILE:-}" ]; then
         printf 'all_absent\n' > "${OCI_RECOVERY_STATUS_FILE}"
       fi
       echo "All six exact-version tags are absent; caller may run a single fresh OCI build from immutable commit."
       exit 0
-    fi
-    echo "STOP: all six exact-version tags are absent for failed-run pairing and fresh rebuild is not permitted" >&2
-    exit 1
-  fi
-  for i in ${writes[@]+"${writes[@]}"}; do
-    if [ "${roles[i]}" = slim ]; then
-      if [ -z "${slim_verified_source}" ]; then
-        echo "STOP: partial OCI publication lacks a verified registry source for missing slim tag ${targets[i]}; refusing non-reproducible rebuild over already-published exact tags" >&2
-        exit 1
-      fi
-      sources[i]="${slim_verified_source}"
     else
-      if [ -z "${full_verified_source}" ]; then
-        echo "STOP: partial OCI publication lacks a verified registry source for missing full tag ${targets[i]}; refusing non-reproducible rebuild over already-published exact tags" >&2
-        exit 1
-      fi
-      sources[i]="${full_verified_source}"
+      echo "STOP: all six exact-version tags are absent for failed-run pairing and neither verified OCI archives nor fresh rebuild permission is available" >&2
+      exit 1
     fi
-  done
+  else
+    for i in ${writes[@]+"${writes[@]}"}; do
+      if [ "${roles[i]}" = slim ]; then
+        if [ -n "${slim_verified_source}" ]; then
+          sources[i]="${slim_verified_source}"
+        elif [ -n "${slim_local_source}" ]; then
+          sources[i]="${slim_local_source}"
+          used_local_oci="true"
+        else
+          echo "STOP: partial OCI publication lacks a verified registry source and verified SLIM_OCI_LAYOUT archive for missing slim tag ${targets[i]}; minimum v2 Beta recovery contract requires embedded-oci-slim-${RELEASE_TAG} (or checkpoint OCI archive) matching ${slim_digest} for single-role partial recovery; refusing rebuild over already-published exact tags" >&2
+          exit 1
+        fi
+      else
+        if [ -n "${full_verified_source}" ]; then
+          sources[i]="${full_verified_source}"
+        elif [ -n "${full_local_source}" ]; then
+          sources[i]="${full_local_source}"
+          used_local_oci="true"
+        else
+          echo "STOP: partial OCI publication lacks a verified registry source and verified FULL_OCI_LAYOUT archive for missing full tag ${targets[i]}; minimum v2 Beta recovery contract requires embedded-oci-full-${RELEASE_TAG} (or checkpoint OCI archive) matching ${full_digest} for single-role partial recovery; refusing rebuild over already-published exact tags" >&2
+          exit 1
+        fi
+      fi
+    done
+  fi
 fi
 
 legacy_latest_ref=docker.io/seakee/cpa-manager-plus:latest
@@ -355,6 +426,10 @@ if [ "${post_latest_digest}" != "${pre_latest_digest}" ]; then
   exit 1
 fi
 if [ "${REGISTRY_OPERATION}" = recover ] && [ -n "${OCI_RECOVERY_STATUS_FILE:-}" ]; then
-  printf 'recovered_by_digest\n' > "${OCI_RECOVERY_STATUS_FILE}"
+  if [ "${used_local_oci}" = "true" ]; then
+    printf 'recovered_from_oci_archive\n' > "${OCI_RECOVERY_STATUS_FILE}"
+  else
+    printf 'recovered_by_digest\n' > "${OCI_RECOVERY_STATUS_FILE}"
+  fi
 fi
 echo "Verified all six v2 Beta targets (${REGISTRY_OPERATION}); ${legacy_latest_ref} stayed at ${post_latest_digest}."

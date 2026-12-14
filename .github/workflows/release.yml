@@ -870,6 +870,28 @@ jobs:
           overwrite: true
           retention-days: 7
 
+      - name: Upload verified slim OCI archive for recovery
+        if: env.RELEASE_MAJOR == '2' && env.DRY_RUN != 'true' && needs.inspect_github_release.outputs.state != 'artifact'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: embedded-oci-slim-${{ needs.preflight.outputs.release_tag }}
+          path: ${{ runner.temp }}/v2-embedded-candidate/slim.oci.tar
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+          compression-level: 0
+
+      - name: Upload verified full OCI archive for recovery
+        if: env.RELEASE_MAJOR == '2' && env.DRY_RUN != 'true' && needs.inspect_github_release.outputs.state != 'artifact'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: embedded-oci-full-${{ needs.preflight.outputs.release_tag }}
+          path: ${{ runner.temp }}/v2-embedded-candidate/full.oci.tar
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+          compression-level: 0
+
       - name: Publish or reuse immutable v2 Beta image tags
         if: env.RELEASE_MAJOR == '2' && env.DRY_RUN != 'true'
         shell: bash

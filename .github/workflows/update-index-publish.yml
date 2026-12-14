@@ -30,6 +30,9 @@ on:
       selected_beta_version:
         description: 'Selected v2 Beta release tag from update-index-v2.json after reconciliation'
         value: ${{ jobs.publish.outputs.selected_beta_version }}
+      selected_beta_stage:
+        description: 'Release stage (beta, rc, stable, or empty) of channels.beta in update-index-v2.json after reconciliation'
+        value: ${{ jobs.publish.outputs.selected_beta_stage }}
 permissions:
   contents: write
   packages: write
@@ -38,6 +41,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       selected_beta_version: ${{ steps.publish_index.outputs.selected_beta_version }}
+      selected_beta_stage: ${{ steps.publish_index.outputs.selected_beta_stage }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
@@ -94,10 +98,13 @@ jobs:
           fi
           node bin/release/publish-update-index.mjs ${args[@]+"${args[@]}"}
           selected_beta_version=""
+          selected_beta_stage=""
           if [ -s "${plan_path}" ]; then
             selected_beta_version="$(jq -r '.selectedBetaVersion // .channels.beta // empty' "${plan_path}")"
+            selected_beta_stage="$(jq -r '.selectedBetaStage // empty' "${plan_path}")"
           fi
           echo "selected_beta_version=${selected_beta_version}" >> "${GITHUB_OUTPUT}"
+          echo "selected_beta_stage=${selected_beta_stage}" >> "${GITHUB_OUTPUT}"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DRY_RUN: ${{ inputs.dry_run }}

@@ -387,6 +387,7 @@ export function extractFilesFromOciArchive(ociTarPath, wantedPaths, options = {}
   if (options.returnMetadata) {
     return {
       archiveSHA256,
+      archiveSize: rawArchive.length,
       indexDigest,
       manifestDigest,
       platforms,
@@ -419,6 +420,11 @@ export function verifyOciArchiveAgainstRoleEvidence(ociTarPath, role, evidence) 
   if (evImg.archiveSHA256 && inspected.archiveSHA256 !== evImg.archiveSHA256) {
     fail(
       `OCI archive SHA256 mismatch for ${role}: expected ${evImg.archiveSHA256}, got ${inspected.archiveSHA256}`
+    );
+  }
+  if (evImg.archiveSize !== undefined && inspected.archiveSize !== evImg.archiveSize) {
+    fail(
+      `OCI archive size mismatch for ${role}: expected ${evImg.archiveSize}, got ${inspected.archiveSize}`
     );
   }
   if (evImg.ociLayoutIndexDigest && inspected.indexDigest !== evImg.ociLayoutIndexDigest) {
@@ -641,6 +647,12 @@ export function validateCandidateEvidence(evidence) {
     }
     if (!SHA256_DIGEST_RE.test(record.archiveSHA256 ?? '')) {
       fail(`invalid or missing archiveSHA256 for ${role} in candidate evidence`);
+    }
+    if (
+      record.archiveSize !== undefined &&
+      (!Number.isSafeInteger(record.archiveSize) || record.archiveSize <= 0)
+    ) {
+      fail(`invalid archiveSize for ${role} in candidate evidence`);
     }
     if (!SHA256_DIGEST_RE.test(record.manifestDigest ?? '')) {
       fail(`invalid manifestDigest for ${role}`);

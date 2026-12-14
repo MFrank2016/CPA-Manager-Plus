@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1050,11 +1051,31 @@ describe('GitHub Actions workflow integrity', () => {
     const evidenceUploadIndex = docker.findIndex(
       (step) => step.name === 'Upload Embedded candidate evidence'
     );
+    const slimOciUploadIndex = docker.findIndex(
+      (step) => step.name === 'Upload verified slim OCI archive for recovery'
+    );
+    const fullOciUploadIndex = docker.findIndex(
+      (step) => step.name === 'Upload verified full OCI archive for recovery'
+    );
     const immutablePushIndex = docker.findIndex(
       (step) => step.name === 'Publish or reuse immutable v2 Beta image tags'
     );
     expect(evidenceUploadIndex).toBeGreaterThan(-1);
-    expect(immutablePushIndex).toBeGreaterThan(evidenceUploadIndex);
+    expect(slimOciUploadIndex).toBeGreaterThan(evidenceUploadIndex);
+    expect(fullOciUploadIndex).toBeGreaterThan(slimOciUploadIndex);
+    expect(immutablePushIndex).toBeGreaterThan(fullOciUploadIndex);
+    expect(docker[slimOciUploadIndex].with.name).toBe(
+      'embedded-oci-slim-${{ needs.preflight.outputs.release_tag }}'
+    );
+    expect(docker[slimOciUploadIndex].with.path).toBe(
+      '${{ runner.temp }}/v2-embedded-candidate/slim.oci.tar'
+    );
+    expect(docker[fullOciUploadIndex].with.name).toBe(
+      'embedded-oci-full-${{ needs.preflight.outputs.release_tag }}'
+    );
+    expect(docker[fullOciUploadIndex].with.path).toBe(
+      '${{ runner.temp }}/v2-embedded-candidate/full.oci.tar'
+    );
     const immutablePush = docker[immutablePushIndex];
     expect(immutablePush.if).toBe("env.RELEASE_MAJOR == '2' && env.DRY_RUN != 'true'");
     expect(immutablePush.run).toContain('bash bin/release/publish-v2-oci-tags.sh');
@@ -1171,8 +1192,14 @@ describe('GitHub Actions workflow integrity', () => {
     expect(workflow.on.workflow_call.outputs.selected_beta_version.value).toBe(
       '${{ jobs.publish.outputs.selected_beta_version }}'
     );
+    expect(workflow.on.workflow_call.outputs.selected_beta_stage.value).toBe(
+      '${{ jobs.publish.outputs.selected_beta_stage }}'
+    );
     expect(workflow.jobs.publish.outputs.selected_beta_version).toBe(
       '${{ steps.publish_index.outputs.selected_beta_version }}'
+    );
+    expect(workflow.jobs.publish.outputs.selected_beta_stage).toBe(
+      '${{ steps.publish_index.outputs.selected_beta_stage }}'
     );
     const step = workflow.jobs.publish.steps.find((step) => step.id === 'publish_index');
     expect(step.name).toBe('Reconcile aliases and publish index last');
@@ -1183,6 +1210,7 @@ describe('GitHub Actions workflow integrity', () => {
     expect(step.run).toContain('fail-closed until GA-02 live gate unlock');
     expect(step.run).toContain('--plan-output "${plan_path}"');
     expect(step.run).toContain('selected_beta_version=');
+    expect(step.run).toContain('selected_beta_stage=');
     expect(step.run).toContain('publish-update-index.mjs');
   });
 
@@ -1241,8 +1269,11 @@ describe('GitHub Actions workflow integrity', () => {
       expect(aliasStep.env.SELECTED_BETA_VERSION).toBe(
         '${{ needs.reconcile.outputs.selected_beta_version }}'
       );
+      expect(aliasStep.env.SELECTED_BETA_STAGE).toBe(
+        '${{ needs.reconcile.outputs.selected_beta_stage }}'
+      );
+      expect(aliasStep.run).toContain('SELECTED_BETA_STAGE');
       expect(aliasStep.run).toContain('publish-v2-oci-tags.sh --reconcile-beta-aliases');
-
       const script = workflow.jobs.validate_recovery.steps.find((s) => s.id === 'policy').run;
       const scratch = mkdtempSync(path.join(tmpdir(), 'cpamp-index-recovery-'));
       try {
@@ -1278,17 +1309,55 @@ describe('GitHub Actions workflow integrity', () => {
     }
   );
 
-  it('enforces failed-run provenance and immutable failed-run artifact reuse in release-publish-recovery.yml without rebuilding over published OCI tags', () => {
+  it('fails closed in update-index-recovery.yml Beta-only alias reconciliation when selected_beta_stage is non-Beta (T08 / F04)', () => {
+    const workflow = parseYaml(readWorkflow('update-index-recovery.yml'));
+    const aliasStep = workflow.jobs.reconcile_v2_beta_aliases.steps.find(
+      (s) => s.name === 'Reconcile published Beta aliases to selected update-index target'
+    );
+    for (const [stage, version] of [
+      ['rc', 'v2.0.0-rc.1'],
+      ['stable', 'v2.0.0'],
+      ['', 'v2.0.0-beta.5'],
+    ]) {
+      const result = spawnSync('bash', ['-c', aliasStep.run], {
+        cwd: repoRoot,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          SELECTED_BETA_STAGE: stage,
+          SELECTED_BETA_VERSION: version,
+        },
+      });
+      expect(result.status, `stage=${stage} version=${version}`).not.toBe(0);
+      expect(result.stderr).toContain('Beta-only OCI alias reconciliation requires selected_beta_stage=beta');
+    }
+  });
+
+  it('enforces failed-run provenance, pre-push checkpoint persistence, and immutable failed-run artifact reuse in release-publish-recovery.yml (T01, T02, T04, T09)', () => {
     const raw = readWorkflow('release-publish-recovery.yml');
     expect(raw).not.toContain('R1-2');
     const workflow = parseYaml(raw);
     expect(workflow.concurrency).toEqual({ group: 'release-publish', 'cancel-in-progress': false });
     expect(workflow.on.workflow_dispatch.inputs.dry_run).toMatchObject({ type: 'boolean', default: false });
+    expect(workflow.on.workflow_dispatch.inputs.recovery_checkpoint_run_id).toMatchObject({
+      type: 'string',
+      required: false,
+      default: '',
+    });
+    expect(workflow.jobs.prepare_release.outputs.v2_failed_run_attempt).toContain(
+      'steps.v2_source.outputs.failed_run_attempt'
+    );
     expect(workflow.jobs.prepare_release.outputs.v2_release_assets_artifact_id).toContain(
       'steps.v2_source.outputs.release_assets_artifact_id'
     );
     expect(workflow.jobs.prepare_release.outputs.v2_embedded_candidate_artifact_id).toContain(
       'steps.v2_source.outputs.embedded_candidate_artifact_id'
+    );
+    expect(workflow.jobs.prepare_release.outputs.v2_embedded_oci_slim_artifact_id).toContain(
+      'steps.v2_source.outputs.embedded_oci_slim_artifact_id'
+    );
+    expect(workflow.jobs.prepare_release.outputs.v2_embedded_oci_full_artifact_id).toContain(
+      'steps.v2_source.outputs.embedded_oci_full_artifact_id'
     );
     expect(workflow.jobs.prepare_release.outputs.v2_release_bundle_artifact_id).toContain(
       'steps.v2_source.outputs.release_bundle_artifact_id'
@@ -1296,9 +1365,26 @@ describe('GitHub Actions workflow integrity', () => {
     expect(workflow.jobs.prepare_release.outputs.v2_allow_fresh_oci_build).toContain(
       'steps.v2_source.outputs.allow_fresh_oci_build'
     );
+    expect(workflow.jobs.prepare_release.outputs.v2_checkpoint_run_id).toContain(
+      'steps.v2_source.outputs.checkpoint_run_id'
+    );
+    expect(workflow.jobs.prepare_release.outputs.v2_checkpoint_run_attempt).toContain(
+      'steps.v2_source.outputs.checkpoint_run_attempt'
+    );
+    expect(workflow.jobs.prepare_release.outputs.v2_checkpoint_artifact_id).toContain(
+      'steps.v2_source.outputs.checkpoint_artifact_id'
+    );
+    expect(workflow.jobs.prepare_release.outputs.v2_checkpoint_oci_slim_artifact_id).toContain(
+      'steps.v2_source.outputs.checkpoint_oci_slim_artifact_id'
+    );
+    expect(workflow.jobs.prepare_release.outputs.v2_checkpoint_oci_full_artifact_id).toContain(
+      'steps.v2_source.outputs.checkpoint_oci_full_artifact_id'
+    );
     const v2SourceStep = workflow.jobs.prepare_release.steps.find((s) => s.id === 'v2_source');
     expect(v2SourceStep.run).toContain('bin/release/verify-v2-recovery-source.mjs');
     expect(v2SourceStep.run).toContain('--failed-run-id "${FAILED_RUN_ID}"');
+    expect(v2SourceStep.run).toContain('--recovery-checkpoint-run-id "${RECOVERY_CHECKPOINT_RUN_ID}"');
+    expect(v2SourceStep.run).toContain('--verify-checkpoint-dir');
 
     expect(workflow.jobs.recover_v2_beta_release.permissions).toEqual({
       actions: 'read',
@@ -1313,6 +1399,9 @@ describe('GitHub Actions workflow integrity', () => {
       (s) => s.name === 'Download and verify immutable v2 Beta artifacts from failed run'
     );
     expect(downloadStep.run).toContain('/actions/artifacts/${artifact_id}/zip');
+    expect(downloadStep.run).toContain('--verify-release-assets-dir');
+    expect(downloadStep.run).toContain('--verify-checkpoint-dir');
+    expect(downloadStep.run).toContain('--verify-oci-archive');
     expect(downloadStep.run).toContain('verify-embedded-candidate.py');
     expect(downloadStep.run).toContain('extractSlotMetadataFromArchive');
     expect(downloadStep.run).toContain('allowEphemeralSlotKey: false');
@@ -1321,11 +1410,45 @@ describe('GitHub Actions workflow integrity', () => {
     expect(ociRecoveryStep.run).toContain('REGISTRY_OPERATION=reuse');
     expect(ociRecoveryStep.run).toContain('REGISTRY_OPERATION=recover');
     expect(ociRecoveryStep.run).toContain('REGISTRY_OPERATION=probe-absent');
+    expect(ociRecoveryStep.run).toContain('SLIM_OCI_LAYOUT=');
+    expect(ociRecoveryStep.run).toContain('FULL_OCI_LAYOUT=');
+    expect(ociRecoveryStep.run).toContain('recovered_from_oci_archive');
     expect(ociRecoveryStep.run).toContain('needs_fresh_oci_build=false');
-    const freshBuildStep = v2Steps.find(
-      (s) => s.name === 'Build, verify, and publish immutable v2 Beta single-image exact OCI tags'
+
+    // F01: Fresh OCI build MUST persist recovery checkpoint + OCI archives BEFORE first remote OCI push.
+    const freshBuildIdx = v2Steps.findIndex(
+      (s) => s.name === 'Build and verify fresh v2 Beta Embedded OCI candidate + recovery checkpoint'
     );
-    expect(freshBuildStep.if).toBe("steps.oci_recovery.outputs.needs_fresh_oci_build == 'true'");
+    const cpMetaUploadIdx = v2Steps.findIndex(
+      (s) => s.name === 'Upload v2 Beta recovery checkpoint metadata'
+    );
+    const cpSlimUploadIdx = v2Steps.findIndex(
+      (s) => s.name === 'Upload v2 Beta recovery slim OCI archive'
+    );
+    const cpFullUploadIdx = v2Steps.findIndex(
+      (s) => s.name === 'Upload v2 Beta recovery full OCI archive'
+    );
+    const freshPublishIdx = v2Steps.findIndex(
+      (s) => s.name === 'Publish immutable v2 Beta single-image exact OCI tags from persisted checkpoint'
+    );
+    expect(freshBuildIdx).toBeGreaterThan(-1);
+    expect(cpMetaUploadIdx).toBeGreaterThan(freshBuildIdx);
+    expect(cpSlimUploadIdx).toBeGreaterThan(cpMetaUploadIdx);
+    expect(cpFullUploadIdx).toBeGreaterThan(cpSlimUploadIdx);
+    expect(freshPublishIdx).toBeGreaterThan(cpFullUploadIdx);
+    for (const idx of [freshBuildIdx, cpMetaUploadIdx, cpSlimUploadIdx, cpFullUploadIdx, freshPublishIdx]) {
+      expect(v2Steps[idx].if).toBe("steps.oci_recovery.outputs.needs_fresh_oci_build == 'true'");
+    }
+    expect(v2Steps[freshBuildIdx].run).not.toMatch(/publish-v2-oci-tags\.sh|skopeo|--push|docker push/);
+    expect(v2Steps[freshBuildIdx].run).toContain('recovery-checkpoint.json');
+    expect(v2Steps[freshBuildIdx].run).toContain('original_failed_run_id');
+    expect(v2Steps[freshBuildIdx].run).toContain('recovery_run_attempt');
+    expect(v2Steps[cpMetaUploadIdx].with.name).toBe('embedded-recovery-checkpoint-${{ inputs.release_tag }}');
+    expect(v2Steps[cpSlimUploadIdx].with.name).toBe('embedded-recovery-oci-slim-${{ inputs.release_tag }}');
+    expect(v2Steps[cpFullUploadIdx].with.name).toBe('embedded-recovery-oci-full-${{ inputs.release_tag }}');
+    expect(v2Steps[freshPublishIdx].env.REGISTRY_OPERATION).toBe('publish');
+    expect(v2Steps[freshPublishIdx].run).toContain('publish-v2-oci-tags.sh');
+
     for (const setupName of ['Setup Go for fresh v2 Beta OCI recovery build', 'Set up QEMU', 'Set up Docker Buildx']) {
       const step = v2Steps.find((s) => s.name === setupName);
       expect(step.if, setupName).toBe("steps.oci_recovery.outputs.needs_fresh_oci_build == 'true'");
@@ -1344,31 +1467,38 @@ describe('GitHub Actions workflow integrity', () => {
 
     const policyScript = workflow.jobs.prepare_release.steps.find((s) => s.id === 'policy').run;
     const cases = [
-      ['v2.0.0-beta.5', 'refs/heads/v2', 'false', 'true', '', '', false],
-      ['v2.0.0-beta.5', 'refs/heads/v2', 'false', 'true', 'abc', '', false],
-      ['v2.0.0-beta.5', 'refs/heads/v2', 'false', 'true', '12345', '', true],
-      ['v2.0.0-beta.5', 'refs/heads/v2', 'false', 'true', '12345', '67890', true],
-      ['v2.0.0-beta.5', 'refs/heads/v2', 'false', 'true', '12345', 'bad', false],
-      ['v2.0.0-beta.5', 'refs/heads/v2', 'false', 'false', '12345', '', false],
-      ['v2.0.0-beta.5', 'refs/heads/v2', 'true', 'false', '', '', true],
-      ['v2.0.0-beta.5', 'refs/heads/v2', 'true', 'false', '12345', '', true],
-      ['v2.0.0-beta.5', 'refs/heads/v2', 'true', 'false', 'not-a-run', '', false],
-      ['v2.0.0-beta.5', 'refs/heads/main', 'true', 'false', '', '', false],
-      ['v2.0.0-rc.1', 'refs/heads/main', 'true', 'false', '', '', true],
-      ['v2.0.0-rc.1', 'refs/heads/main', 'false', 'true', '12345', '', false],
-      ['v2.0.0-rc.1', 'refs/heads/v2', 'true', 'false', '', '', false],
-      ['v2.0.0', 'refs/heads/main', 'true', 'false', '', '', true],
-      ['v2.0.0', 'refs/heads/main', 'false', 'true', '12345', '', false],
-      ['v2.0.0', 'refs/heads/v2', 'true', 'false', '', '', false],
-      ['v1.14.12', 'refs/heads/main', 'false', 'true', '12345', '67890', true],
-      ['v1.14.12', 'refs/heads/main', 'false', 'true', '', '67890', false],
-      ['v1.14.12', 'refs/heads/main', 'false', 'true', '12345', '', false],
-      ['v1.14.12', 'refs/heads/v2', 'true', 'false', '', '', false],
+      ['v2.0.0-beta.5', 'refs/heads/v2', 'false', 'true', '', '', '', false],
+      ['v2.0.0-beta.5', 'refs/heads/v2', 'false', 'true', 'abc', '', '', false],
+      ['v2.0.0-beta.5', 'refs/heads/v2', 'false', 'true', '12345', '', '', true],
+      ['v2.0.0-beta.5', 'refs/heads/v2', 'false', 'true', '12345', '67890', '', true],
+      ['v2.0.0-beta.5', 'refs/heads/v2', 'false', 'true', '12345', '', '54321', true],
+      ['v2.0.0-beta.5', 'refs/heads/v2', 'false', 'true', '12345', '', '12345', false],
+      ['v2.0.0-beta.5', 'refs/heads/v2', 'false', 'true', '12345', '', 'bad-cp', false],
+      ['v2.0.0-beta.5', 'refs/heads/v2', 'true', 'false', '', '', '54321', false],
+      ['v2.0.0-beta.5', 'refs/heads/v2', 'true', 'false', '12345', '', '54321', true],
+      ['v2.0.0-beta.5', 'refs/heads/v2', 'false', 'true', '12345', 'bad', '', false],
+      ['v2.0.0-beta.5', 'refs/heads/v2', 'false', 'false', '12345', '', '', false],
+      ['v2.0.0-beta.5', 'refs/heads/v2', 'true', 'false', '', '', '', true],
+      ['v2.0.0-beta.5', 'refs/heads/v2', 'true', 'false', '12345', '', '', true],
+      ['v2.0.0-beta.5', 'refs/heads/v2', 'true', 'false', 'not-a-run', '', '', false],
+      ['v2.0.0-beta.5', 'refs/heads/main', 'true', 'false', '', '', '', false],
+      ['v2.0.0-rc.1', 'refs/heads/main', 'true', 'false', '', '', '', true],
+      ['v2.0.0-rc.1', 'refs/heads/main', 'true', 'false', '12345', '', '54321', false],
+      ['v2.0.0-rc.1', 'refs/heads/main', 'false', 'true', '12345', '', '', false],
+      ['v2.0.0-rc.1', 'refs/heads/v2', 'true', 'false', '', '', '', false],
+      ['v2.0.0', 'refs/heads/main', 'true', 'false', '', '', '', true],
+      ['v2.0.0', 'refs/heads/main', 'false', 'true', '12345', '', '', false],
+      ['v2.0.0', 'refs/heads/v2', 'true', 'false', '', '', '', false],
+      ['v1.14.12', 'refs/heads/main', 'false', 'true', '12345', '67890', '', true],
+      ['v1.14.12', 'refs/heads/main', 'false', 'true', '12345', '67890', '54321', false],
+      ['v1.14.12', 'refs/heads/main', 'false', 'true', '', '67890', '', false],
+      ['v1.14.12', 'refs/heads/main', 'false', 'true', '12345', '', '', false],
+      ['v1.14.12', 'refs/heads/v2', 'true', 'false', '', '', '', false],
     ];
     const scratch = mkdtempSync(path.join(tmpdir(), 'cpamp-release-recovery-policy-'));
     try {
-      for (const [tag, eventRef, dryRun, confirmPublish, failedRunId, artifactId, accepted] of cases) {
-        const outputPath = path.join(scratch, `out-${tag}-${dryRun}-${confirmPublish}-${failedRunId}-${artifactId}`);
+      for (const [tag, eventRef, dryRun, confirmPublish, failedRunId, artifactId, cpRunId, accepted] of cases) {
+        const outputPath = path.join(scratch, `out-${tag}-${dryRun}-${confirmPublish}-${failedRunId}-${artifactId}-${cpRunId}`);
         const result = spawnSync('bash', ['-c', policyScript], {
           cwd: repoRoot,
           encoding: 'utf8',
@@ -1380,12 +1510,13 @@ describe('GitHub Actions workflow integrity', () => {
             CONFIRM_PUBLISH: confirmPublish,
             FAILED_RUN_ID: failedRunId,
             ARTIFACT_ID: artifactId,
+            RECOVERY_CHECKPOINT_RUN_ID: cpRunId,
             GITHUB_OUTPUT: outputPath,
           },
         });
         expect(
           result.status === 0,
-          `${tag} ${eventRef} dry=${dryRun} run=${failedRunId} artifact=${artifactId}: ${result.stderr}`
+          `${tag} ${eventRef} dry=${dryRun} run=${failedRunId} artifact=${artifactId} cp=${cpRunId}: ${result.stderr}`
         ).toBe(accepted);
       }
     } finally {
@@ -1393,12 +1524,21 @@ describe('GitHub Actions workflow integrity', () => {
     }
   });
 
-  it('verifies failed release run provenance and artifact binding for live v2 recovery', async () => {
-    const { verifyV2RecoverySource } = await import('../bin/release/verify-v2-recovery-source.mjs');
+  it('verifies attempt-scoped provenance, checkpoint binding, stale cross-attempt rejection, and minimum recovery contract diagnostics (F01, F02, F03, F05 / T01, T06, T07)', async () => {
+    const {
+      MINIMUM_V2_RECOVERY_CONTRACT,
+      verifyV2OciArchiveAgainstEvidence,
+      verifyV2RecoveryCheckpoint,
+      verifyV2RecoverySource,
+      verifyV2ReleaseAssetsLayout,
+    } = await import('../bin/release/verify-v2-recovery-source.mjs');
     const releaseTag = 'v2.0.0-beta.5';
     const releaseSha = 'a'.repeat(40);
+    const dispatchV2Sha = 'd'.repeat(40);
     const failedRunId = '987654321';
+    const checkpointRunId = '999888777';
     const repo = 'cpamp-hq/cpamp';
+    const requestedUrls = [];
 
     const makeFixture = ({
       runOverride = {},
@@ -1406,7 +1546,16 @@ describe('GitHub Actions workflow integrity', () => {
       jobsOverride,
       artifactsOverride,
       artifactDetailOverride = {},
+      cpRunOverride = {},
+      cpWorkflowOverride = {},
+      cpJobsOverride,
+      cpArtifactsOverride,
+      cpArtifactDetailOverride = {},
+      includeCheckpoint = false,
+      checkpointRecord = null,
     } = {}) => {
+      const runAttempt = runOverride.run_attempt ?? 1;
+      const runStartedAt = runOverride.run_started_at ?? '2026-12-10T10:00:00Z';
       const run = {
         id: Number(failedRunId),
         path: '.github/workflows/release.yml',
@@ -1416,7 +1565,8 @@ describe('GitHub Actions workflow integrity', () => {
         conclusion: 'failure',
         head_sha: releaseSha,
         head_branch: releaseTag,
-        run_attempt: 1,
+        run_attempt: runAttempt,
+        run_started_at: runStartedAt,
         workflow_id: 42,
         repository: { full_name: repo },
         head_repository: { full_name: repo },
@@ -1429,39 +1579,108 @@ describe('GitHub Actions workflow integrity', () => {
         state: 'active',
         ...workflowOverride,
       };
-      const jobs = jobsOverride ?? [
-        { name: 'Release preflight', status: 'completed', conclusion: 'success' },
-        { name: 'Build release assets', status: 'completed', conclusion: 'success' },
-        { name: 'Inspect GitHub Release state', status: 'completed', conclusion: 'success' },
-        { name: 'Build and publish Docker images', status: 'completed', conclusion: 'success' },
-        { name: 'Package v2 release assets', status: 'completed', conclusion: 'failure' },
-        { name: 'Publish GitHub Release', status: 'completed', conclusion: 'skipped' },
-      ];
-      const artifacts = artifactsOverride ?? [
-        { id: 1001, name: `release-assets-${releaseTag}`, size_in_bytes: 50000 },
-        { id: 1002, name: `embedded-candidate-${releaseTag}`, size_in_bytes: 8000 },
-      ];
+      const jobs = (
+        jobsOverride ?? [
+          { name: 'Release preflight', status: 'completed', conclusion: 'success' },
+          { name: 'Build release assets', status: 'completed', conclusion: 'success' },
+          { name: 'Inspect GitHub Release state', status: 'completed', conclusion: 'success' },
+          { name: 'Build and publish Docker images', status: 'completed', conclusion: 'success' },
+          { name: 'Package v2 release assets', status: 'completed', conclusion: 'failure' },
+          { name: 'Publish GitHub Release', status: 'completed', conclusion: 'skipped' },
+        ]
+      ).map((job) => ({ run_attempt: runAttempt, ...job }));
+      const artifacts = (
+        artifactsOverride ?? [
+          { id: 1001, name: `release-assets-${releaseTag}`, size_in_bytes: 50000, created_at: '2026-12-10T10:05:00Z' },
+          { id: 1002, name: `embedded-candidate-${releaseTag}`, size_in_bytes: 8000, created_at: '2026-12-10T10:06:00Z' },
+          { id: 1004, name: `embedded-oci-slim-${releaseTag}`, size_in_bytes: 120000, created_at: '2026-12-10T10:06:30Z' },
+          { id: 1005, name: `embedded-oci-full-${releaseTag}`, size_in_bytes: 140000, created_at: '2026-12-10T10:07:00Z' },
+        ]
+      );
+
+      const cpRunAttempt = cpRunOverride.run_attempt ?? 1;
+      const cpRunStartedAt = cpRunOverride.run_started_at ?? '2026-12-10T11:00:00Z';
+      const cpRun = {
+        id: Number(checkpointRunId),
+        path: '.github/workflows/release-publish-recovery.yml',
+        name: 'Recover Release Publication',
+        event: 'workflow_dispatch',
+        status: 'completed',
+        conclusion: 'failure',
+        head_sha: dispatchV2Sha,
+        head_branch: 'v2',
+        run_attempt: cpRunAttempt,
+        run_started_at: cpRunStartedAt,
+        workflow_id: 99,
+        repository: { full_name: repo },
+        head_repository: { full_name: repo },
+        ...cpRunOverride,
+      };
+      const cpWorkflow = {
+        id: 99,
+        path: '.github/workflows/release-publish-recovery.yml',
+        name: 'Recover Release Publication',
+        state: 'active',
+        ...cpWorkflowOverride,
+      };
+      const cpJobs = (
+        cpJobsOverride ?? [
+          { name: 'Validate and prepare GitHub Release', status: 'completed', conclusion: 'success' },
+          { name: 'Recover v2 Beta single-image, MWN native, and GitHub Prerelease', status: 'completed', conclusion: 'failure' },
+        ]
+      ).map((job) => ({ run_attempt: cpRunAttempt, ...job }));
+      const cpArtifacts = (
+        cpArtifactsOverride ?? [
+          { id: 2001, name: `embedded-recovery-checkpoint-${releaseTag}`, size_in_bytes: 9000, created_at: '2026-12-10T11:05:00Z' },
+          { id: 2002, name: `embedded-recovery-oci-slim-${releaseTag}`, size_in_bytes: 120000, created_at: '2026-12-10T11:05:30Z' },
+          { id: 2003, name: `embedded-recovery-oci-full-${releaseTag}`, size_in_bytes: 140000, created_at: '2026-12-10T11:06:00Z' },
+        ]
+      );
+
       const fetchImpl = async (url) => {
+        requestedUrls.push(url);
         const response = (payload, status = 200) =>
           new Response(JSON.stringify(payload), { status });
         if (url.endsWith(`/actions/runs/${failedRunId}`)) return response(run);
         if (url.endsWith(`/actions/workflows/${run.workflow_id}`)) return response(workflow);
-        if (url.includes(`/actions/runs/${failedRunId}/jobs`)) {
+        if (url.includes(`/actions/runs/${failedRunId}/attempts/${run.run_attempt}/jobs`)) {
           return response({ total_count: jobs.length, jobs });
         }
         if (url.includes(`/actions/runs/${failedRunId}/artifacts`)) {
           return response({ total_count: artifacts.length, artifacts });
         }
+        if (url.endsWith(`/actions/runs/${checkpointRunId}`)) return response(cpRun);
+        if (url.endsWith(`/actions/workflows/${cpRun.workflow_id}`)) return response(cpWorkflow);
+        if (url.includes(`/actions/runs/${checkpointRunId}/attempts/${cpRun.run_attempt}/jobs`)) {
+          return response({ total_count: cpJobs.length, jobs: cpJobs });
+        }
+        if (url.includes(`/actions/runs/${checkpointRunId}/artifacts`)) {
+          return response({ total_count: cpArtifacts.length, artifacts: cpArtifacts });
+        }
         const artifactMatch = /\/actions\/artifacts\/(\d+)$/.exec(url);
         if (artifactMatch) {
-          const found = artifacts.find((entry) => String(entry.id) === artifactMatch[1]);
-          if (!found) return response({}, 404);
-          return response({
-            ...found,
-            expired: false,
-            workflow_run: { id: Number(failedRunId), head_sha: releaseSha },
-            ...(artifactDetailOverride[found.id] ?? {}),
-          });
+          const idNum = Number(artifactMatch[1]);
+          const found = artifacts.find((entry) => entry.id === idNum);
+          if (found) {
+            return response({
+              ...found,
+              expired: false,
+              updated_at: found.created_at,
+              workflow_run: { id: Number(failedRunId), head_sha: releaseSha },
+              ...(artifactDetailOverride[found.id] ?? {}),
+            });
+          }
+          const foundCp = cpArtifacts.find((entry) => entry.id === idNum);
+          if (foundCp) {
+            return response({
+              ...foundCp,
+              expired: false,
+              updated_at: foundCp.created_at,
+              workflow_run: { id: Number(checkpointRunId), head_sha: cpRun.head_sha },
+              ...(cpArtifactDetailOverride[foundCp.id] ?? {}),
+            });
+          }
+          return response({}, 404);
         }
         return response({}, 404);
       };
@@ -1472,23 +1691,36 @@ describe('GitHub Actions workflow integrity', () => {
         releaseTag,
         releaseSha,
         failedRunId,
+        ...(includeCheckpoint ? { recoveryCheckpointRunId: checkpointRunId } : {}),
+        ...(checkpointRecord ? { checkpointRecord } : {}),
         fetchImpl,
       };
     };
 
-    // Valid post-OCI failure (Docker succeeded, Package failed): reuses release-assets + embedded-candidate, forbids fresh OCI rebuild.
+    // Valid post-OCI failure (Docker succeeded, Package failed): reuses release-assets + embedded-candidate + OCI archives, forbids fresh OCI rebuild.
     const postOci = await verifyV2RecoverySource(makeFixture());
     expect(postOci).toMatchObject({
       failed_run_id: failedRunId,
+      failed_run_attempt: 1,
+      run_attempt: 1,
       release_tag: releaseTag,
       release_sha: releaseSha,
       docker_job_conclusion: 'success',
       package_job_conclusion: 'failure',
       release_assets_artifact_id: '1001',
       embedded_candidate_artifact_id: '1002',
+      embedded_oci_slim_artifact_id: '1004',
+      embedded_oci_full_artifact_id: '1005',
+      has_embedded_oci_archives: true,
       release_bundle_artifact_id: '',
       allow_fresh_oci_build: false,
     });
+    expect(
+      requestedUrls.some((u) => u.includes(`/actions/runs/${failedRunId}/attempts/1/jobs`))
+    ).toBe(true);
+    expect(
+      requestedUrls.some((u) => /\/actions\/runs\/\d+\/jobs(?:\?|$)/.test(u))
+    ).toBe(false);
 
     // Valid post-package failure (Publish failed): requires v2-release-bundle artifact too and forbids fresh OCI rebuild.
     const postPackage = await verifyV2RecoverySource(
@@ -1502,9 +1734,9 @@ describe('GitHub Actions workflow integrity', () => {
           { name: 'Publish GitHub Release', status: 'completed', conclusion: 'failure' },
         ],
         artifactsOverride: [
-          { id: 1001, name: `release-assets-${releaseTag}`, size_in_bytes: 50000 },
-          { id: 1002, name: `embedded-candidate-${releaseTag}`, size_in_bytes: 8000 },
-          { id: 1003, name: `v2-release-bundle-${releaseTag}`, size_in_bytes: 60000 },
+          { id: 1001, name: `release-assets-${releaseTag}`, size_in_bytes: 50000, created_at: '2026-12-10T10:05:00Z' },
+          { id: 1002, name: `embedded-candidate-${releaseTag}`, size_in_bytes: 8000, created_at: '2026-12-10T10:06:00Z' },
+          { id: 1003, name: `v2-release-bundle-${releaseTag}`, size_in_bytes: 60000, created_at: '2026-12-10T10:07:00Z' },
         ],
       })
     );
@@ -1512,55 +1744,180 @@ describe('GitHub Actions workflow integrity', () => {
     expect(postPackage.allow_fresh_oci_build).toBe(false);
 
     // Valid pre-OCI failure (Inspect failed): allows fresh OCI build ONLY after registry absent probe.
+    const preOciJobs = [
+      { name: 'Release preflight', status: 'completed', conclusion: 'success' },
+      { name: 'Build release assets', status: 'completed', conclusion: 'success' },
+      { name: 'Inspect GitHub Release state', status: 'completed', conclusion: 'failure' },
+      { name: 'Build and publish Docker images', status: 'completed', conclusion: 'skipped' },
+    ];
+    const preOciArtifacts = [
+      { id: 1001, name: `release-assets-${releaseTag}`, size_in_bytes: 50000, created_at: '2026-12-10T10:05:00Z' },
+    ];
     const preOci = await verifyV2RecoverySource(
-      makeFixture({
-        jobsOverride: [
-          { name: 'Release preflight', status: 'completed', conclusion: 'success' },
-          { name: 'Build release assets', status: 'completed', conclusion: 'success' },
-          { name: 'Inspect GitHub Release state', status: 'completed', conclusion: 'failure' },
-          { name: 'Build and publish Docker images', status: 'completed', conclusion: 'skipped' },
-        ],
-        artifactsOverride: [
-          { id: 1001, name: `release-assets-${releaseTag}`, size_in_bytes: 50000 },
-        ],
-      })
+      makeFixture({ jobsOverride: preOciJobs, artifactsOverride: preOciArtifacts })
     );
     expect(preOci.release_assets_artifact_id).toBe('1001');
     expect(preOci.embedded_candidate_artifact_id).toBe('');
     expect(preOci.allow_fresh_oci_build).toBe(true);
 
-    // Missing / non-numeric failed_run_id -> REJECT
+    // T01 / F01: Resuming from a failed recovery checkpoint run verifies checkpoint run + artifacts and forces allow_fresh_oci_build=false!
+    const withCheckpoint = await verifyV2RecoverySource(
+      makeFixture({
+        jobsOverride: preOciJobs,
+        artifactsOverride: preOciArtifacts,
+        includeCheckpoint: true,
+        cpRunOverride: { run_attempt: 2, run_started_at: '2026-12-10T12:00:00Z' },
+        cpArtifactsOverride: [
+          { id: 2001, name: `embedded-recovery-checkpoint-${releaseTag}`, size_in_bytes: 9000, created_at: '2026-12-10T12:05:00Z' },
+          { id: 2002, name: `embedded-recovery-oci-slim-${releaseTag}`, size_in_bytes: 120000, created_at: '2026-12-10T12:05:30Z' },
+          { id: 2003, name: `embedded-recovery-oci-full-${releaseTag}`, size_in_bytes: 140000, created_at: '2026-12-10T12:06:00Z' },
+        ],
+      })
+    );
+    expect(withCheckpoint).toMatchObject({
+      failed_run_id: failedRunId,
+      failed_run_attempt: 1,
+      allow_fresh_oci_build: false,
+      checkpoint_run_id: checkpointRunId,
+      checkpoint_run_attempt: 2,
+      checkpoint_head_sha: dispatchV2Sha,
+      checkpoint_artifact_id: '2001',
+      checkpoint_oci_slim_artifact_id: '2002',
+      checkpoint_oci_full_artifact_id: '2003',
+    });
+
+    // Reject checkpoint run pointing to wrong workflow, non-v2 branch, success conclusion, or missing checkpoint OCI archive.
+    await expect(
+      verifyV2RecoverySource(
+        makeFixture({
+          jobsOverride: preOciJobs,
+          artifactsOverride: preOciArtifacts,
+          includeCheckpoint: true,
+          cpRunOverride: { path: '.github/workflows/release.yml' },
+        })
+      )
+    ).rejects.toThrow(/release-publish-recovery\.yml/);
+    await expect(
+      verifyV2RecoverySource(
+        makeFixture({
+          jobsOverride: preOciJobs,
+          artifactsOverride: preOciArtifacts,
+          includeCheckpoint: true,
+          cpRunOverride: { head_branch: 'main' },
+        })
+      )
+    ).rejects.toThrow(/head_branch.*must be v2/);
+    await expect(
+      verifyV2RecoverySource(
+        makeFixture({
+          jobsOverride: preOciJobs,
+          artifactsOverride: preOciArtifacts,
+          includeCheckpoint: true,
+          cpRunOverride: { conclusion: 'success' },
+        })
+      )
+    ).rejects.toThrow(/conclusion=failure/);
+    await expect(
+      verifyV2RecoverySource(
+        makeFixture({
+          jobsOverride: preOciJobs,
+          artifactsOverride: preOciArtifacts,
+          includeCheckpoint: true,
+          cpArtifactsOverride: [
+            { id: 2001, name: `embedded-recovery-checkpoint-${releaseTag}`, size_in_bytes: 9000, created_at: '2026-12-10T11:05:00Z' },
+            { id: 2002, name: `embedded-recovery-oci-slim-${releaseTag}`, size_in_bytes: 120000, created_at: '2026-12-10T11:05:30Z' },
+          ],
+        })
+      )
+    ).rejects.toThrow(/missing required artifact "embedded-recovery-oci-full-v2\.0\.0-beta\.5"/);
+
+    // T06 / F03: Attempt-level provenance — reject cross-attempt job mixing, duplicate artifact names, stale pre-attempt artifacts, and missing run_started_at on attempt > 1.
+    await expect(
+      verifyV2RecoverySource(
+        makeFixture({
+          runOverride: { run_attempt: 2, run_started_at: '2026-12-10T12:00:00Z' },
+          jobsOverride: [
+            { name: 'Release preflight', status: 'completed', conclusion: 'success', run_attempt: 1 },
+            { name: 'Build release assets', status: 'completed', conclusion: 'success', run_attempt: 2 },
+            { name: 'Inspect GitHub Release state', status: 'completed', conclusion: 'failure', run_attempt: 2 },
+          ],
+          artifactsOverride: [
+            { id: 1001, name: `release-assets-${releaseTag}`, size_in_bytes: 50000, created_at: '2026-12-10T12:05:00Z' },
+          ],
+        })
+      )
+    ).rejects.toThrow(/Cross-attempt job mixing detected/);
+
+    // Stale artifact from attempt 1 (created_at < attempt 2 run_started_at) MUST fail closed!
+    await expect(
+      verifyV2RecoverySource(
+        makeFixture({
+          runOverride: { run_attempt: 2, run_started_at: '2026-12-10T12:00:00Z' },
+          jobsOverride: preOciJobs,
+          artifactsOverride: [
+            { id: 1001, name: `release-assets-${releaseTag}`, size_in_bytes: 50000, created_at: '2026-12-10T12:05:00Z' },
+            { id: 1002, name: `embedded-candidate-${releaseTag}`, size_in_bytes: 8000, created_at: '2026-12-10T10:06:00Z' },
+          ],
+        })
+      )
+    ).rejects.toThrow(/predates verified attempt 2.*refusing stale cross-attempt artifact/);
+
+    // Duplicate artifact names across attempts MUST fail closed!
+    await expect(
+      verifyV2RecoverySource(
+        makeFixture({
+          artifactsOverride: [
+            { id: 1001, name: `release-assets-${releaseTag}`, size_in_bytes: 50000, created_at: '2026-12-10T10:05:00Z' },
+            { id: 1002, name: `embedded-candidate-${releaseTag}`, size_in_bytes: 8000, created_at: '2026-12-10T10:06:00Z' },
+            { id: 1099, name: `embedded-candidate-${releaseTag}`, size_in_bytes: 8000, created_at: '2026-12-10T10:07:00Z' },
+          ],
+        })
+      )
+    ).rejects.toThrow(/duplicate\/multi-attempt artifact name collision/);
+
+    // Missing run_started_at on run_attempt > 1 MUST fail closed!
+    await expect(
+      verifyV2RecoverySource(
+        makeFixture({
+          runOverride: { run_attempt: 2, run_started_at: '' },
+        })
+      )
+    ).rejects.toThrow(/run_attempt=2 without run_started_at/);
+
+    // Clean run_attempt=2 where all jobs match attempt 2 and all artifacts postdate attempt 2 start succeeds!
+    const cleanAttempt2 = await verifyV2RecoverySource(
+      makeFixture({
+        runOverride: { run_attempt: 2, run_started_at: '2026-12-10T12:00:00Z' },
+        artifactsOverride: [
+          { id: 1001, name: `release-assets-${releaseTag}`, size_in_bytes: 50000, created_at: '2026-12-10T12:05:00Z' },
+          { id: 1002, name: `embedded-candidate-${releaseTag}`, size_in_bytes: 8000, created_at: '2026-12-10T12:06:00Z' },
+        ],
+      })
+    );
+    expect(cleanAttempt2.failed_run_attempt).toBe(2);
+
+    // Missing / non-numeric failed_run_id, non-failed run, wrong SHA, wrong workflow/event/branch, expired artifact -> REJECT
     await expect(
       verifyV2RecoverySource({ ...makeFixture(), failedRunId: '' })
     ).rejects.toThrow(/failed_run_id must be a positive decimal integer/);
-
-    // Non-failed run -> REJECT
     await expect(
       verifyV2RecoverySource(makeFixture({ runOverride: { conclusion: 'success' } }))
-    ).rejects.toThrow(/verified failed tagged Build and Release run/);
-
-    // Wrong SHA -> REJECT
+    ).rejects.toThrow(/conclusion=failure/);
     await expect(
       verifyV2RecoverySource(makeFixture({ runOverride: { head_sha: 'b'.repeat(40) } }))
-    ).rejects.toThrow(/verified failed tagged Build and Release run/);
-
-    // Wrong workflow path / dispatch event / head_branch -> REJECT
+    ).rejects.toThrow(/head_sha.*does not match/);
     await expect(
-      verifyV2RecoverySource(
-        makeFixture({ runOverride: { path: '.github/workflows/pr-check.yml' } })
-      )
-    ).rejects.toThrow(/verified failed tagged Build and Release run/);
+      verifyV2RecoverySource(makeFixture({ runOverride: { path: '.github/workflows/pr-check.yml' } }))
+    ).rejects.toThrow(/\.github\/workflows\/release\.yml/);
     await expect(
       verifyV2RecoverySource(makeFixture({ runOverride: { event: 'workflow_dispatch' } }))
-    ).rejects.toThrow(/verified failed tagged Build and Release run/);
+    ).rejects.toThrow(/triggered by tag push/);
     await expect(
       verifyV2RecoverySource(makeFixture({ runOverride: { head_branch: 'v2.0.0-beta.4' } }))
-    ).rejects.toThrow(/verified failed tagged Build and Release run/);
+    ).rejects.toThrow(/head_branch.*does not match/);
     await expect(
       verifyV2RecoverySource(makeFixture({ workflowOverride: { state: 'disabled_manually' } }))
-    ).rejects.toThrow(/active release workflow identity/);
-
-    // Failed asset-producing stage -> REJECT
+    ).rejects.toThrow(/not the active Build and Release workflow/);
     await expect(
       verifyV2RecoverySource(
         makeFixture({
@@ -1570,14 +1927,10 @@ describe('GitHub Actions workflow integrity', () => {
           ],
         })
       )
-    ).rejects.toThrow(/did not produce verified Build release assets/);
-
-    // Expired or wrong-SHA artifact -> REJECT
+    ).rejects.toThrow(/Build release assets must have succeeded/);
     await expect(
-      verifyV2RecoverySource(
-        makeFixture({ artifactDetailOverride: { 1002: { expired: true } } })
-      )
-    ).rejects.toThrow(/failed immutable provenance checks/);
+      verifyV2RecoverySource(makeFixture({ artifactDetailOverride: { 1002: { expired: true } } }))
+    ).rejects.toThrow(/failed provenance verification/);
     await expect(
       verifyV2RecoverySource(
         makeFixture({
@@ -1586,18 +1939,289 @@ describe('GitHub Actions workflow integrity', () => {
           },
         })
       )
-    ).rejects.toThrow(/failed immutable provenance checks/);
+    ).rejects.toThrow(/failed provenance verification/);
 
-    // Docker succeeded without embedded-candidate artifact -> REJECT
+    // T07 / F05: Missing embedded-candidate after Docker succeeded cites minimum recovery contract explicitly.
     await expect(
       verifyV2RecoverySource(
         makeFixture({
           artifactsOverride: [
-            { id: 1001, name: `release-assets-${releaseTag}`, size_in_bytes: 50000 },
+            { id: 1001, name: `release-assets-${releaseTag}`, size_in_bytes: 50000, created_at: '2026-12-10T10:05:00Z' },
           ],
         })
       )
-    ).rejects.toThrow(/missing required artifact "embedded-candidate-v2\.0\.0-beta\.5"/);
+    ).rejects.toThrow(/Minimum v2 Beta recovery contract/);
+
+    // T07 / F05: Historical pre-MWN (Linux-only), single-arch slot, pre-slot, and ephemeral-key release-assets fail closed with explicit minimum recovery contract diagnostics!
+    const completeAssets = [
+      'management.html',
+      'release-notes.md',
+      `cpamp-slot_${releaseTag}_linux_amd64.tar.gz`,
+      `cpamp-slot_${releaseTag}_linux_arm64.tar.gz`,
+      `native/cpamp-native-v2_${releaseTag}_linux_amd64.tar.gz`,
+      `native/cpamp-native-v2_${releaseTag}_linux_arm64.tar.gz`,
+      `native/cpamp-native-v2_${releaseTag}_darwin_amd64.tar.gz`,
+      `native/cpamp-native-v2_${releaseTag}_darwin_arm64.tar.gz`,
+      `native/cpamp-native-v2_${releaseTag}_windows_amd64.zip`,
+      `native/cpamp-native-v2_${releaseTag}_windows_arm64.zip`,
+    ];
+    expect(verifyV2ReleaseAssetsLayout(completeAssets, releaseTag).native_archives).toHaveLength(6);
+    expect(() =>
+      verifyV2ReleaseAssetsLayout(
+        completeAssets.filter((f) => !f.includes('darwin') && !f.includes('windows')),
+        releaseTag
+      )
+    ).toThrow(/missing 4\/6 MWN 6-platform native archive.*Minimum v2 Beta recovery contract/);
+    expect(() =>
+      verifyV2ReleaseAssetsLayout(
+        completeAssets.filter((f) => !f.includes('cpamp-slot_v2.0.0-beta.5_linux_arm64')),
+        releaseTag
+      )
+    ).toThrow(/missing 1\/2 dual-arch slot archive.*Minimum v2 Beta recovery contract/);
+    expect(() =>
+      verifyV2ReleaseAssetsLayout([...completeAssets, 'ephemeral-slot-signing-key.pub.json'], releaseTag)
+    ).toThrow(/ephemeral slot signing key.*production-signed slot/);
+    expect(MINIMUM_V2_RECOVERY_CONTRACT).toContain('6-platform MWN native');
+    expect(MINIMUM_V2_RECOVERY_CONTRACT).toContain('dual-arch production-signed slot');
+    expect(MINIMUM_V2_RECOVERY_CONTRACT).toContain('OCI layout archive');
+
+    // T01 / F01: Checkpoint directory verification validates all cryptographic bindings and rejects any tampered field.
+    const cpDir = mkdtempSync(path.join(tmpdir(), 'cpamp-v2-checkpoint-verify-'));
+    try {
+      const sha256Of = (buf) => 'sha256:' + createHash('sha256').update(buf).digest('hex');
+      const slimTar = Buffer.from('verified-slim-oci-tar-bytes');
+      const fullTar = Buffer.from('verified-full-oci-tar-bytes');
+      const composeText = 'services:\n  cpamp:\n    image: seakee/cpamp:2.0.0-beta.5-full\n';
+      const composeSha = sha256Of(Buffer.from(composeText));
+      const slimDigest = 'sha256:' + '1'.repeat(64);
+      const fullDigest = 'sha256:' + '2'.repeat(64);
+      const pairing = {
+        schema_version: 2,
+        version: releaseTag,
+        source_commit: releaseSha,
+        platforms: ['linux/amd64', 'linux/arm64'],
+        compose: {
+          filename: 'docker-compose.v2-embedded.yml',
+          sha256: composeSha,
+          size: Buffer.byteLength(composeText),
+        },
+        cpa: {
+          version: '8.1.12',
+          artifacts: {
+            'linux/amd64': { artifact_id: 'sha256:' + '3'.repeat(64) },
+            'linux/arm64': { artifact_id: 'sha256:' + '4'.repeat(64) },
+          },
+        },
+        fullweb: { manifest_sha256: 'sha256:' + '3'.repeat(64) },
+        api_contract: { sha256: 'sha256:' + '4'.repeat(64) },
+        images: {
+          slim: {
+            repository: 'seakee/cpamp',
+            tag: '2.0.0-beta.5',
+            manifest_digest: slimDigest,
+            image_ref: `seakee/cpamp:2.0.0-beta.5@${slimDigest}`,
+            platforms: {
+              'linux/amd64': {
+                manifest_digest: 'sha256:' + '5'.repeat(64),
+                image_config_digest: 'sha256:' + '6'.repeat(64),
+                release_provenance_sha256: 'sha256:' + '7'.repeat(64),
+              },
+              'linux/arm64': {
+                manifest_digest: 'sha256:' + '8'.repeat(64),
+                image_config_digest: 'sha256:' + '9'.repeat(64),
+                release_provenance_sha256: 'sha256:' + 'a'.repeat(64),
+              },
+            },
+          },
+          full: {
+            repository: 'seakee/cpamp',
+            tag: '2.0.0-beta.5-full',
+            manifest_digest: fullDigest,
+            image_ref: `seakee/cpamp:2.0.0-beta.5-full@${fullDigest}`,
+            platforms: {
+              'linux/amd64': {
+                manifest_digest: 'sha256:' + 'b'.repeat(64),
+                image_config_digest: 'sha256:' + 'c'.repeat(64),
+                release_provenance_sha256: 'sha256:' + 'd'.repeat(64),
+              },
+              'linux/arm64': {
+                manifest_digest: 'sha256:' + 'e'.repeat(64),
+                image_config_digest: 'sha256:' + 'f'.repeat(64),
+                release_provenance_sha256: 'sha256:' + '0'.repeat(64),
+              },
+            },
+          },
+        },
+      };
+      const pairingRaw = JSON.stringify(pairing, null, 2);
+      const evidence = {
+        schemaVersion: 2,
+        sourceCommitClaim: releaseSha,
+        images: {
+          slim: {
+            archive: 'slim.oci.tar',
+            archiveSHA256: sha256Of(slimTar),
+            archiveSize: slimTar.length,
+            manifestDigest: slimDigest,
+          },
+          full: {
+            archive: 'full.oci.tar',
+            archiveSHA256: sha256Of(fullTar),
+            archiveSize: fullTar.length,
+            manifestDigest: fullDigest,
+          },
+        },
+      };
+      const checkpoint = {
+        schema_version: 1,
+        original_failed_run_id: failedRunId,
+        recovery_run_id: checkpointRunId,
+        recovery_run_attempt: 2,
+        release_tag: releaseTag,
+        release_sha: releaseSha,
+        slim_digest: slimDigest,
+        full_digest: fullDigest,
+        pairing_sha256: sha256Of(Buffer.from(pairingRaw)),
+        compose_sha256: composeSha,
+        slim_oci_tar_sha256: sha256Of(slimTar),
+        full_oci_tar_sha256: sha256Of(fullTar),
+        slim_oci_tar_size: slimTar.length,
+        full_oci_tar_size: fullTar.length,
+      };
+      writeFileSync(path.join(cpDir, 'recovery-checkpoint.json'), JSON.stringify(checkpoint, null, 2));
+      writeFileSync(path.join(cpDir, 'embedded-release-pairing.json'), pairingRaw);
+      writeFileSync(path.join(cpDir, 'docker-compose.v2-embedded.yml'), composeText);
+      writeFileSync(path.join(cpDir, 'candidate-evidence.json'), JSON.stringify(evidence, null, 2));
+      writeFileSync(path.join(cpDir, 'slim.oci.tar'), slimTar);
+      writeFileSync(path.join(cpDir, 'full.oci.tar'), fullTar);
+
+      const verifiedCp = verifyV2RecoveryCheckpoint({
+        checkpointDir: cpDir,
+        releaseTag,
+        releaseSha,
+        failedRunId,
+        recoveryCheckpointRunId: checkpointRunId,
+        checkpointRunAttempt: 2,
+        requireOciArchives: true,
+      });
+      expect(verifiedCp.slim_digest).toBe(slimDigest);
+      expect(verifiedCp.full_digest).toBe(fullDigest);
+      expect(
+        verifyV2OciArchiveAgainstEvidence({
+          ociPath: path.join(cpDir, 'full.oci.tar'),
+          role: 'full',
+          evidence,
+          pairing,
+        }).archive_size
+      ).toBe(fullTar.length);
+      // Verify CLI modes (--verify-checkpoint-dir, --verify-oci-archive, --verify-release-assets-dir)
+      const cpCli = spawnSync(
+        process.execPath,
+        [
+          'bin/release/verify-v2-recovery-source.mjs',
+          '--verify-checkpoint-dir',
+          cpDir,
+          '--tag',
+          releaseTag,
+          '--sha',
+          releaseSha,
+          '--failed-run-id',
+          failedRunId,
+          '--recovery-checkpoint-run-id',
+          checkpointRunId,
+          '--checkpoint-run-attempt',
+          '2',
+        ],
+        { cwd: repoRoot, encoding: 'utf8' }
+      );
+      expect(cpCli.status, cpCli.stderr).toBe(0);
+      const ociCli = spawnSync(
+        process.execPath,
+        [
+          'bin/release/verify-v2-recovery-source.mjs',
+          '--verify-oci-archive',
+          path.join(cpDir, 'full.oci.tar'),
+          '--role',
+          'full',
+          '--evidence',
+          path.join(cpDir, 'candidate-evidence.json'),
+          '--pairing',
+          path.join(cpDir, 'embedded-release-pairing.json'),
+        ],
+        { cwd: repoRoot, encoding: 'utf8' }
+      );
+      expect(ociCli.status, ociCli.stderr).toBe(0);
+      const assetsDir = path.join(cpDir, 'release-assets');
+      mkdirSync(path.join(assetsDir, 'native'), { recursive: true });
+      for (const rel of completeAssets) {
+        writeFileSync(path.join(assetsDir, rel), 'fixture');
+      }
+      const assetsCli = spawnSync(
+        process.execPath,
+        [
+          'bin/release/verify-v2-recovery-source.mjs',
+          '--verify-release-assets-dir',
+          assetsDir,
+          '--tag',
+          releaseTag,
+        ],
+        { cwd: repoRoot, encoding: 'utf8' }
+      );
+      expect(assetsCli.status, assetsCli.stderr).toBe(0);
+      rmSync(path.join(assetsDir, `native/cpamp-native-v2_${releaseTag}_windows_arm64.zip`));
+      const missingMwnCli = spawnSync(
+        process.execPath,
+        [
+          'bin/release/verify-v2-recovery-source.mjs',
+          '--verify-release-assets-dir',
+          assetsDir,
+          '--tag',
+          releaseTag,
+        ],
+        { cwd: repoRoot, encoding: 'utf8' }
+      );
+      expect(missingMwnCli.status).not.toBe(0);
+      expect(missingMwnCli.stderr).toContain('MWN 6-platform native archive');
+      expect(missingMwnCli.stderr).toContain('Minimum v2 Beta recovery contract');
+
+      // Reject wrong original_failed_run_id or wrong checkpointRunAttempt
+      expect(() =>
+        verifyV2RecoveryCheckpoint({
+          checkpointDir: cpDir,
+          releaseTag,
+          releaseSha,
+          failedRunId: '111111111',
+          recoveryCheckpointRunId: checkpointRunId,
+          checkpointRunAttempt: 2,
+        })
+      ).toThrow(/original_failed_run_id.*does not match/);
+      expect(() =>
+        verifyV2RecoveryCheckpoint({
+          checkpointDir: cpDir,
+          releaseTag,
+          releaseSha,
+          failedRunId,
+          recoveryCheckpointRunId: checkpointRunId,
+          checkpointRunAttempt: 3,
+        })
+      ).toThrow(/recovery_run_attempt.*does not match/);
+
+      // Reject altered full.oci.tar bytes
+      writeFileSync(path.join(cpDir, 'full.oci.tar'), Buffer.from('corrupted-full-oci-tar-bytes'));
+      expect(() =>
+        verifyV2RecoveryCheckpoint({
+          checkpointDir: cpDir,
+          releaseTag,
+          releaseSha,
+          failedRunId,
+          recoveryCheckpointRunId: checkpointRunId,
+          checkpointRunAttempt: 2,
+          requireOciArchives: true,
+        })
+      ).toThrow(/SHA-256 mismatch/);
+    } finally {
+      rmSync(cpDir, { recursive: true, force: true });
+    }
   });
 
   it('scopes Telegram secrets to the delivery step', () => {
