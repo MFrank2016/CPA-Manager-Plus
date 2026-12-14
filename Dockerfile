@@ -40,7 +40,7 @@ RUN set -eu; \
       "$executable_sha256" > /out/cpa-artifact.json; \
     chmod 0444 /out/cpa-artifact.json /out/CPA-LICENSE
 
-FROM --platform=$BUILDPLATFORM golang:1.26.11-alpine AS supervisor-build
+FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine AS supervisor-build
 
 ARG VERSION
 ARG SOURCE_COMMIT
@@ -92,13 +92,15 @@ COPY apps/web ./apps/web
 # Full Web TypeScript tests import this source-shared R1 fixture.
 # Keep the in-image module path identical to the repository layout.
 COPY tests/fixtures/r1-embedded-api-transport.json ./tests/fixtures/r1-embedded-api-transport.json
+# The Panel Lite artifact check compares its inline icon with the canonical PNG.
+COPY apps/manager-server/internal/httpapi/web/apple-touch-icon.png ./apps/manager-server/internal/httpapi/web/apple-touch-icon.png
 COPY bin/build ./bin/build
 COPY bin/release/hash-fullweb.mjs ./bin/release/hash-fullweb.mjs
 WORKDIR /app/apps/web
 RUN VERSION="$VERSION" npm run build
 RUN mkdir -p /out && node /app/bin/release/hash-fullweb.mjs /app/apps/web/dist/fullweb /out/fullweb-manifest.json
 
-FROM --platform=$BUILDPLATFORM golang:1.26.11-alpine AS service-build
+FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine AS service-build
 ARG VERSION
 ARG SOURCE_COMMIT
 # Fail closed on malformed identity before the Go build and license collection.
@@ -142,7 +144,7 @@ FROM service-build AS web-package-test
 RUN CPAMP_FULLWEB_PACKAGED_TEST=1 go test -run '^TestPackagedFullWeb(Dist|Manifest)$' ./internal/httpapi
 RUN go test -run '^TestR1EmbeddedPublicAPITransportFixture$' ./internal/domain/routing
 
-FROM --platform=$BUILDPLATFORM golang:1.26.11-alpine AS ingress-build
+FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine AS ingress-build
 ARG VERSION
 ARG SOURCE_COMMIT
 ARG TARGETOS
