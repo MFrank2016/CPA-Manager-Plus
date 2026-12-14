@@ -118,7 +118,106 @@ func IsCanonicalBridgedOuterRequest(r *http.Request, resource string) bool {
 	if !strings.HasSuffix(r.URL.Path, "/api/v2/"+resource) {
 		return false
 	}
-	return isCanonicalDecodedProxyPath("/" + resource)
+	if !isCanonicalDecodedProxyPath("/" + resource) {
+		return false
+	}
+	if strings.HasPrefix(resource, "cpamp/") && isTrailingSlashFencedManagementPath(strings.TrimPrefix(resource, "cpamp")) {
+		return false
+	}
+	return true
+}
+
+// RequestWithinControlPrefix reports whether r addresses controlPrefix itself
+// or a slash-delimited subpath beneath it on either the decoded path or wire
+// request target.
+func RequestWithinControlPrefix(r *http.Request, controlPrefix string) bool {
+	if r == nil || r.URL == nil || controlPrefix == "" || controlPrefix == "/" {
+		return false
+	}
+	if r.URL.Path == controlPrefix || strings.HasPrefix(r.URL.Path, controlPrefix+"/") {
+		return true
+	}
+	for _, raw := range rawProxyRequestCandidates(r) {
+		if raw == controlPrefix || strings.HasPrefix(raw, controlPrefix+"/") {
+			return true
+		}
+		cleaned := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(raw, "\\", "/"), "/"))
+		if cleaned == controlPrefix || strings.HasPrefix(cleaned, controlPrefix+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// IsNonCanonicalBridgedControlRequest reports whether an outer request under
+// controlPrefix addresses or traverses the bridged `/api/v2/cpamp` namespace
+// (or escapes into a top-level proxied CPA namespace) in a non-canonical form.
+// Callers run this check before static-shell normalization and authentication
+// so every non-canonical bridged target fails closed with 404 and
+// Cache-Control: no-store.
+func IsNonCanonicalBridgedControlRequest(r *http.Request, controlPrefix string) bool {
+	if !RequestWithinControlPrefix(r, controlPrefix) {
+		return false
+	}
+	if IsCanonicalControlWireRequest(r) {
+		if r.URL.Path != controlPrefix && !strings.HasPrefix(r.URL.Path, controlPrefix+"/") {
+			return false
+		}
+		suffix := strings.TrimPrefix(r.URL.Path, controlPrefix)
+		if !hasBoundaryPrefix(suffix, "/api/v2/cpamp") && !hasBoundaryPrefix(stripMatrixParameters(suffix), "/api/v2/cpamp") {
+			return false
+		}
+		if !strings.HasPrefix(suffix, "/api/v2/") {
+			return true
+		}
+		return !IsCanonicalBridgedOuterRequest(r, strings.TrimPrefix(suffix, "/api/v2/"))
+	}
+	for _, raw := range rawProxyRequestCandidates(r) {
+		cleaned := path.Clean("/" + strings.TrimPrefix(strings.ReplaceAll(raw, "\\", "/"), "/"))
+		for _, candidate := range []string{raw, cleaned} {
+			if !strings.HasPrefix(candidate, controlPrefix) {
+				continue
+			}
+			suffix := strings.TrimPrefix(candidate, controlPrefix)
+			if suffix != "" && !strings.HasPrefix(suffix, "/") {
+				continue
+			}
+			if candidateTouchesBridgedCPAMP(suffix) || candidateTouchesProxiedNamespace(suffix) || candidateTouchesProxiedNamespace(raw) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func candidateTouchesBridgedCPAMP(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	const maxUnescapePasses = 8
+	current := raw
+	converged := false
+	for range maxUnescapePasses + 1 {
+		normalized := strings.ReplaceAll(current, "\\", "/")
+		if !strings.HasPrefix(normalized, "/") {
+			normalized = "/" + normalized
+		}
+		for _, variant := range []string{normalized, stripMatrixParameters(normalized)} {
+			if hasBoundaryPrefix(variant, "/api/v2/cpamp") || hasBoundaryPrefix(path.Clean(variant), "/api/v2/cpamp") {
+				return true
+			}
+		}
+		decoded, err := url.PathUnescape(current)
+		if err != nil {
+			return true
+		}
+		if decoded == current {
+			converged = true
+			break
+		}
+		current = decoded
+	}
+	return !converged
 }
 
 func rejectNonCanonicalRequest(w http.ResponseWriter, writeError func(http.ResponseWriter, int, error), err error) {
@@ -128,8 +227,75 @@ func rejectNonCanonicalRequest(w http.ResponseWriter, writeError func(http.Respo
 	writeError(w, http.StatusNotFound, err)
 }
 
+func isTrailingSlashFencedManagementPath(p string) bool {
+	switch strings.ToLower(p) {
+	case "/v0/management/api-keys/",
+		"/v0/management/auth-files/",
+		"/v0/management/auth-files/status/",
+		"/v0/management/auth-files/fields/",
+		"/v0/management/auth-files/download/",
+		"/v0/management/auth-files/models/",
+		"/v0/management/auth-files/refresh/":
+		return true
+	default:
+		return false
+	}
+}
+
+// sanitizeUpstreamProxyHeaders strips inbound hop-by-hop headers nominated by
+// Connection, along with Cookie and Cookie2, before the reverse proxy Director
+// sets upstream headers so httputil.ReverseProxy's post-Director hop-by-hop
+// removal cannot drop proxy-managed headers and caller cookies never leak
+// upstream. When useSavedManagementKey is true, caller-supplied
+// X-Management-Key is also removed so upstream authenticates strictly with the
+// proxy-managed Bearer credential.
+func sanitizeUpstreamProxyHeaders(header http.Header, useSavedManagementKey bool) {
+	if header == nil {
+		return
+	}
+	keepUpgrade := false
+	var connectionValues []string
+	for k, vals := range header {
+		if strings.EqualFold(k, "Connection") {
+			connectionValues = append(connectionValues, vals...)
+		}
+	}
+	for _, value := range connectionValues {
+		for _, rawToken := range strings.Split(value, ",") {
+			token := strings.TrimSpace(rawToken)
+			if token == "" {
+				continue
+			}
+			if strings.EqualFold(token, "Upgrade") {
+				keepUpgrade = true
+				continue
+			}
+			deleteProxyHeaderCaseInsensitive(header, token)
+		}
+	}
+	deleteProxyHeaderCaseInsensitive(header, "Connection")
+	deleteProxyHeaderCaseInsensitive(header, "Proxy-Connection")
+	if keepUpgrade && strings.TrimSpace(header.Get("Upgrade")) != "" {
+		header.Set("Connection", "Upgrade")
+	}
+	deleteProxyHeaderCaseInsensitive(header, "Cookie")
+	deleteProxyHeaderCaseInsensitive(header, "Cookie2")
+	if useSavedManagementKey {
+		deleteProxyHeaderCaseInsensitive(header, "X-Management-Key")
+	}
+}
+
+func deleteProxyHeaderCaseInsensitive(header http.Header, name string) {
+	header.Del(name)
+	for k := range header {
+		if strings.EqualFold(k, name) {
+			delete(header, k)
+		}
+	}
+}
+
 func isCanonicalDecodedProxyPath(p string) bool {
-	if p == "" || !strings.HasPrefix(p, "/") {
+	if p == "" || !strings.HasPrefix(p, "/") || isTrailingSlashFencedManagementPath(p) {
 		return false
 	}
 	if strings.Contains(p, "//") || strings.ContainsAny(p, "\\%?#;") {
@@ -157,6 +323,9 @@ func isCanonicalDecodedProxyPath(p string) bool {
 func IsNonCanonicalProxyNamespaceRequest(r *http.Request) bool {
 	if r == nil || r.URL == nil {
 		return false
+	}
+	if isTrailingSlashFencedManagementPath(r.URL.Path) {
+		return true
 	}
 	if IsNonCanonicalV8APIKeysConfigRequest(r) ||
 		IsNonCanonicalV8ModelsRefreshRequest(r) ||

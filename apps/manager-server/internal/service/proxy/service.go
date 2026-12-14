@@ -15,6 +15,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -629,6 +630,8 @@ func (s *Service) proxyWithResponseHook(w http.ResponseWriter, r *http.Request, 
 	originalDirector := proxy.Director
 	proxy.Director = func(req *http.Request) {
 		originalDirector(req)
+		hadInviteOrigin := rewritePluginOrigin && hasNonEmptyHeaderValue(req.Header, codexInviteOriginHeader)
+		sanitizeUpstreamProxyHeaders(req.Header, useSavedManagementKey)
 		req.URL.Scheme = target.Scheme
 		req.URL.Host = target.Host
 		req.Host = target.Host
@@ -640,10 +643,16 @@ func (s *Service) proxyWithResponseHook(w http.ResponseWriter, r *http.Request, 
 			NoteSavedManagementKey(req.Context())
 		}
 		if rewritePluginOrigin {
-			rewriteCodexInviteOrigin(req.Header, target)
+			for k := range req.Header {
+				if strings.EqualFold(k, codexInviteOriginHeader) {
+					delete(req.Header, k)
+				}
+			}
+			if hadInviteOrigin && target.Scheme != "" && target.Host != "" {
+				req.Header.Set(codexInviteOriginHeader, "placeholder")
+				rewriteCodexInviteOrigin(req.Header, target)
+			}
 		}
-		req.Header.Del("Cookie")
-		req.Header.Del("Cookie2")
 		if isPluginResource {
 			req.Header.Del("Referer")
 		}
@@ -947,6 +956,9 @@ func (s *Service) prepareAuthFileStatusMutation(
 			mutation.statusMutation.selector,
 			mutation.statusMutation.authIndex,
 		)
+		if err == nil && strings.TrimSpace(statusMutation.physicalName) != "" && strings.TrimSpace(target.File.Name) != strings.TrimSpace(statusMutation.physicalName) {
+			err = fmt.Errorf("%w: physical auth file %q does not match selector %q (%q)", cpaauthfiles.ErrIdentityMismatch, strings.TrimSpace(statusMutation.physicalName), mutation.statusMutation.selector, target.File.Name)
+		}
 	}
 	if err != nil {
 		return authFileOwnershipMutation{}, err
@@ -989,7 +1001,37 @@ func (s *Service) prepareAuthFileDeleteMutation(
 		return mutation, nil
 	}
 	if len(deleteMutation.identities) == 0 {
-		return authFileOwnershipMutation{}, fmt.Errorf("%w: delete identity is required", cpaauthfiles.ErrAuthFileNotFound)
+		requestedSelector := strings.TrimSpace(deleteMutation.selector)
+		physicalName := strings.TrimSpace(deleteMutation.physicalName)
+		if requestedSelector == "" || physicalName == "" {
+			return authFileOwnershipMutation{}, fmt.Errorf("%w: delete selector and physical name are required", cpaauthfiles.ErrAuthFileNotFound)
+		}
+		client := cpaauthfiles.New(nil)
+		var (
+			target cpaauthfiles.StatusMutationTarget
+			err    error
+		)
+		if requestedSelector == physicalName {
+			target, err = client.ResolveSourceFileStatusMutationTarget(ctx, setup.CPAUpstreamURL, setup.ManagementKey, physicalName, "")
+		} else {
+			target, err = client.ResolveStatusMutationTarget(ctx, setup.CPAUpstreamURL, setup.ManagementKey, requestedSelector, "")
+			if err == nil && strings.TrimSpace(target.File.Name) != physicalName {
+				return authFileOwnershipMutation{}, fmt.Errorf(
+					"%w: physical auth file %q does not match selector %q (%q)",
+					cpaauthfiles.ErrIdentityMismatch,
+					physicalName,
+					requestedSelector,
+					target.File.Name,
+				)
+			}
+		}
+		if err != nil {
+			return authFileOwnershipMutation{}, err
+		}
+		mutation.fileNames = []string{strings.TrimSpace(target.File.Name)}
+		mutation.ownershipTargets = nil
+		mutation.deleteMutation = nil
+		return mutation, nil
 	}
 
 	target, forwardSelector, err := resolveVerifiedAuthFileDelete(ctx, setup, deleteMutation)
@@ -1182,40 +1224,126 @@ func inspectAuthFileOwnershipMutation(r *http.Request) (authFileOwnershipMutatio
 	case http.MethodPatch:
 		return readJSONAuthFileOwnershipMutation(r, path == "/v0/management/auth-files/status")
 	case http.MethodDelete:
-		if all := strings.TrimSpace(r.URL.Query().Get("all")); strings.EqualFold(all, "true") || all == "1" || all == "*" {
-			return authFileOwnershipMutation{clearAll: true}, nil
+		queryValues, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil {
+			return authFileOwnershipMutation{}, errors.New("invalid auth file query parameters")
+		}
+		if rawAlls, ok := queryValues["all"]; ok {
+			if len(rawAlls) > 1 {
+				return authFileOwnershipMutation{}, errors.New("auth file delete allows at most one all query parameter")
+			}
+			if len(rawAlls) == 1 {
+				firstAll := rawAlls[0]
+				if firstAll == "true" || firstAll == "1" || firstAll == "*" {
+					return authFileOwnershipMutation{clearAll: true}, nil
+				}
+				if trimmed := strings.TrimSpace(firstAll); strings.EqualFold(trimmed, "true") || trimmed == "1" || trimmed == "*" {
+					return authFileOwnershipMutation{}, errors.New("invalid auth file delete all query parameter")
+				}
+			}
 		}
 		identities, err := readAuthFileDeleteIdentities(r)
 		if err != nil {
 			return authFileOwnershipMutation{}, err
 		}
-		physicalNameProvided := strings.TrimSpace(r.Header.Get(authFilePhysicalNameHeader)) != ""
-		fileNames := normalizeFileNames([]string{r.Header.Get(authFilePhysicalNameHeader)})
-		if len(fileNames) == 0 {
-			fileNames = normalizeFileNames([]string{r.URL.Query().Get("name")})
+		headerPhysicalNames := normalizeFileNames(r.Header.Values(authFilePhysicalNameHeader))
+		if len(headerPhysicalNames) > 1 {
+			return authFileOwnershipMutation{}, errors.New("auth file delete physical name must be unambiguous")
 		}
-		if len(fileNames) > 0 {
+		queryNames := normalizeFileNames(queryValues["name"])
+		if len(headerPhysicalNames) == 1 {
+			if len(queryNames) != 1 {
+				return authFileOwnershipMutation{}, errors.New("physical auth file name header requires a single delete selector")
+			}
+			if r.Body != nil {
+				raw, bodyErr := readAndRestoreRequestBody(r, maxAuthFileMutationRequestBytes)
+				if bodyErr != nil {
+					return authFileOwnershipMutation{}, bodyErr
+				}
+				if len(bytes.TrimSpace(raw)) > 0 {
+					return authFileOwnershipMutation{}, errors.New("auth file delete with physical name header must not include a request body")
+				}
+			}
+			return authFileOwnershipMutation{
+				fileNames: headerPhysicalNames,
+				lockAll:   len(identities) == 0,
+				deleteMutation: &authFileDeleteMutation{
+					selector:     queryNames[0],
+					physicalName: headerPhysicalNames[0],
+					identities:   identities,
+				},
+			}, nil
+		}
+		if len(queryNames) > 0 {
+			if len(identities) > 0 {
+				if len(queryNames) != 1 {
+					return authFileOwnershipMutation{}, errors.New("verified auth file delete requires a single unambiguous target")
+				}
+				if r.Body != nil {
+					raw, bodyErr := readAndRestoreRequestBody(r, maxAuthFileMutationRequestBytes)
+					if bodyErr != nil {
+						return authFileOwnershipMutation{}, bodyErr
+					}
+					if len(bytes.TrimSpace(raw)) > 0 {
+						return authFileOwnershipMutation{}, errors.New("verified auth file delete must not include a request body")
+					}
+				}
+			}
 			mutation := authFileOwnershipMutation{
-				fileNames: fileNames,
-				lockAll:   !physicalNameProvided && len(identities) == 0,
+				fileNames: queryNames,
+				lockAll:   len(identities) == 0,
 			}
 			if len(identities) > 0 {
 				mutation.deleteMutation = &authFileDeleteMutation{
-					selector:     strings.TrimSpace(r.URL.Query().Get("name")),
-					physicalName: fileNames[0],
+					selector:     queryNames[0],
+					physicalName: queryNames[0],
 					identities:   identities,
 				}
 			}
 			return mutation, nil
 		}
+		if len(identities) > 0 {
+			return authFileOwnershipMutation{}, errors.New("verified auth file delete requires a target")
+		}
 		return readJSONAuthFileOwnershipMutation(r, false)
 	case http.MethodPost:
-		fileNames, err := readMultipartAuthFileNames(r)
+		queryValues, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil {
+			return authFileOwnershipMutation{}, errors.New("invalid auth file query parameters")
+		}
+		isMultipart, boundary, err := classifyAuthFileUpload(r)
 		if err != nil {
 			return authFileOwnershipMutation{}, err
 		}
-		if len(fileNames) == 0 && !strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "multipart/form-data") {
-			fileNames = normalizeFileNames([]string{r.URL.Query().Get("name")})
+		var fileNames []string
+		if isMultipart {
+			if len(queryValues["name"]) > 0 {
+				return authFileOwnershipMutation{}, errors.New("multipart auth file upload does not accept name query parameter")
+			}
+			fileNames, err = readMultipartAuthFileNames(r, boundary)
+			if err != nil {
+				return authFileOwnershipMutation{}, err
+			}
+			if len(fileNames) == 0 {
+				return authFileOwnershipMutation{}, errors.New("no files uploaded")
+			}
+		} else if rawNames, ok := queryValues["name"]; ok {
+			if len(rawNames) > 1 {
+				return authFileOwnershipMutation{}, errors.New("raw auth file upload allows at most one name query parameter")
+			}
+			if len(rawNames) == 1 {
+				name := strings.TrimSpace(rawNames[0])
+				if name != "" {
+					if name == "." || name == ".." || strings.ContainsAny(name, "/\\") || filepath.VolumeName(name) != "" {
+						return authFileOwnershipMutation{}, errors.New("invalid auth file name")
+					}
+					base := filepath.Base(name)
+					if !strings.HasSuffix(strings.ToLower(base), ".json") {
+						base += ".json"
+					}
+					fileNames = normalizeFileNames([]string{base})
+				}
+			}
 		}
 		mutation := authFileOwnershipMutation{fileNames: fileNames}
 		identities, identityErr := readAuthFileIdentitiesHeader(
@@ -1369,6 +1497,28 @@ func readJSONAuthFileOwnershipMutation(r *http.Request, statusPath bool) (authFi
 	if err != nil {
 		return authFileOwnershipMutation{}, err
 	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return authFileOwnershipMutation{}, nil
+	}
+	if !statusPath && trimmed[0] == '[' {
+		var arr []string
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		if err := dec.Decode(&arr); err != nil {
+			return authFileOwnershipMutation{}, errors.New("invalid auth file request body")
+		}
+		if _, errEOF := dec.Token(); !errors.Is(errEOF, io.EOF) {
+			return authFileOwnershipMutation{}, errors.New("invalid auth file request body")
+		}
+		names := normalizeFileNames(arr)
+		return authFileOwnershipMutation{
+			fileNames: names,
+			lockAll:   len(names) > 0,
+		}, nil
+	}
+	if trimmed[0] != '{' {
+		return authFileOwnershipMutation{}, errors.New("invalid auth file request body")
+	}
 	var payload struct {
 		Name                  string                          `json:"name"`
 		Names                 []string                        `json:"names"`
@@ -1382,14 +1532,18 @@ func readJSONAuthFileOwnershipMutation(r *http.Request, statusPath bool) (authFi
 		CPAMPAccountSnapshot  string                          `json:"cpamp_account_snapshot"`
 		CPAMPSourceIdentities []authFileSourceIdentityPayload `json:"cpamp_source_identities"`
 	}
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		return authFileOwnershipMutation{}, nil
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	if err := dec.Decode(&payload); err != nil {
+		return authFileOwnershipMutation{}, errors.New("invalid auth file request body")
+	}
+	if _, errEOF := dec.Token(); !errors.Is(errEOF, io.EOF) {
+		return authFileOwnershipMutation{}, errors.New("invalid auth file request body")
 	}
 	fileNames := normalizeFileNames(append(payload.Names, payload.Name))
 	physicalName := strings.TrimSpace(payload.CPAMPPhysicalName)
 	mutation := authFileOwnershipMutation{
 		fileNames: fileNames,
-		lockAll:   len(fileNames) > 0 && physicalName == "",
+		lockAll:   len(fileNames) > 0,
 	}
 	if statusPath || len(payload.Disabled) > 0 {
 		sourceIdentities, sourceIdentityErr := normalizeAuthFileSourceIdentities(payload.CPAMPSourceIdentities)
@@ -1525,19 +1679,57 @@ func rewriteAuthFileFieldsMutationRequest(r *http.Request, selector string) erro
 	return nil
 }
 
-func readMultipartAuthFileNames(r *http.Request) ([]string, error) {
-	if r.Body == nil {
-		return nil, nil
+func classifyAuthFileUpload(r *http.Request) (bool, string, error) {
+	if r == nil {
+		return false, "", nil
 	}
-	_, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || params["boundary"] == "" {
+	contentTypes := r.Header.Values("Content-Type")
+	if len(contentTypes) > 1 {
+		return false, "", errors.New("multiple Content-Type headers are not allowed")
+	}
+	rawCT := ""
+	if len(contentTypes) == 1 {
+		rawCT = contentTypes[0]
+	}
+	ginCT := ginContentTypeToken(rawCT)
+	var (
+		mediaType string
+		params    map[string]string
+		parseErr  error
+	)
+	if strings.TrimSpace(rawCT) != "" {
+		mediaType, params, parseErr = mime.ParseMediaType(rawCT)
+	}
+	lowerTrimmed := strings.ToLower(strings.TrimSpace(rawCT))
+	looksMultipart := strings.EqualFold(mediaType, "multipart/form-data") ||
+		strings.HasPrefix(lowerTrimmed, "multipart/") ||
+		(params != nil && params["boundary"] != "") ||
+		strings.Contains(strings.ToLower(rawCT), "boundary=")
+	if !looksMultipart {
+		return false, "", nil
+	}
+	if parseErr != nil || mediaType != "multipart/form-data" || ginCT != "multipart/form-data" || strings.TrimSpace(params["boundary"]) == "" {
+		return false, "", errors.New("invalid multipart Content-Type header")
+	}
+	return true, params["boundary"], nil
+}
+
+func ginContentTypeToken(raw string) string {
+	if idx := strings.IndexAny(raw, " ;"); idx >= 0 {
+		return raw[:idx]
+	}
+	return raw
+}
+
+func readMultipartAuthFileNames(r *http.Request, boundary string) ([]string, error) {
+	if r == nil || r.Body == nil {
 		return nil, nil
 	}
 	raw, err := readAndRestoreRequestBody(r, maxAuthFileMutationRequestBytes)
 	if err != nil {
 		return nil, err
 	}
-	reader := multipart.NewReader(bytes.NewReader(raw), params["boundary"])
+	reader := multipart.NewReader(bytes.NewReader(raw), boundary)
 	fileNames := make([]string, 0)
 	for {
 		part, err := reader.NextPart()
@@ -1547,7 +1739,23 @@ func readMultipartAuthFileNames(r *http.Request) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		fileNames = append(fileNames, part.FileName())
+		if part.FormName() == "" {
+			_ = part.Close()
+			continue
+		}
+		if rawFileName := part.FileName(); rawFileName != "" {
+			trimmed := strings.TrimSpace(rawFileName)
+			if trimmed == "" {
+				_ = part.Close()
+				return nil, errors.New("invalid uploaded auth file name")
+			}
+			baseName := filepath.Base(trimmed)
+			if baseName == "" || baseName == "." || baseName == ".." || baseName == string(filepath.Separator) {
+				_ = part.Close()
+				return nil, errors.New("invalid uploaded auth file name")
+			}
+			fileNames = append(fileNames, baseName)
+		}
 		_ = part.Close()
 	}
 	return normalizeFileNames(fileNames), nil
@@ -1896,10 +2104,10 @@ func (s *Service) ProxyModelList(w http.ResponseWriter, r *http.Request, writeEr
 	originalDirector := proxy.Director
 	proxy.Director = func(req *http.Request) {
 		originalDirector(req)
+		sanitizeUpstreamProxyHeaders(req.Header, false)
 		req.URL.Scheme = target.Scheme
 		req.URL.Host = target.Host
 		req.Host = target.Host
-		req.Header.Del("Cookie")
 	}
 	proxy.ModifyResponse = func(response *http.Response) error {
 		if response != nil {
@@ -1939,10 +2147,11 @@ func IsCPAPluginManagementPath(path string) bool {
 	if head == "" {
 		return false
 	}
-	if _, reserved := cpaBuiltinManagementPathHeads[head]; reserved {
+	lowerHead := strings.ToLower(head)
+	if _, reserved := cpaBuiltinManagementPathHeads[lowerHead]; reserved {
 		return false
 	}
-	if !strings.Contains(rest, "/") && strings.HasSuffix(head, "-auth-url") && len(head) > len("-auth-url") {
+	if !strings.Contains(rest, "/") && strings.HasSuffix(lowerHead, "-auth-url") && len(lowerHead) > len("-auth-url") {
 		return false
 	}
 	return true

@@ -196,7 +196,7 @@ func rootHandler(
 			middleware.WithCORS(appCtx.Config, usageHandler.Handle)(w, r)
 			return
 		}
-		if r.URL.Path == "/v0/management/cpa-connection/validate" {
+		if strings.TrimRight(r.URL.Path, "/") == "/v0/management/cpa-connection/validate" {
 			middleware.WithCORS(appCtx.Config, managerConfigHandler.ValidateCPAConnection)(w, r)
 			return
 		}

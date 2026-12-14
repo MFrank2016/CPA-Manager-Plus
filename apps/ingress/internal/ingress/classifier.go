@@ -62,6 +62,9 @@ func NewOwnershipClassifier(control ControlMatcher, retired ControlMatcher) Clas
 }
 
 func (c Classifier) Classify(path string) Route {
+	if isCanonicalControlIngressPath(path) && !privateRoutingExactPath(path) && !pluginResourceExactPath(path) && c.control != nil && c.control.Matches(path) {
+		return resolveOwnership(fixedDiscoveryCandidate(path), true, c.retired != nil && c.retired.Matches(path))
+	}
 	if pluginResourceCandidate(path) {
 		return RouteDeny // A path-only query cannot prove the request method.
 	}
@@ -83,15 +86,18 @@ func (c Classifier) ClassifyRequest(r *http.Request) Route {
 	if r == nil || r.URL == nil {
 		return RouteGateway
 	}
-	if route, handled := classifyPluginResource(r); handled {
-		return route
-	}
 	if exactBrandResource(r) {
 		return RouteManager
 	}
 	pathValue := r.URL.Path
 	if pathValue == "" {
 		pathValue = "/"
+	}
+	if isCanonicalControlIngressRequest(r, pathValue) && !privateRoutingExactPath(pathValue) && !pluginResourceExactPath(pathValue) && c.control != nil && c.control.Matches(pathValue) {
+		return resolveOwnership(fixedDiscoveryCandidate(pathValue), true, c.retired != nil && c.retired.Matches(pathValue))
+	}
+	if route, handled := classifyPluginResource(r); handled {
+		return route
 	}
 	values := []string{pathValue, r.URL.RawPath, r.URL.EscapedPath(), r.RequestURI}
 	fixed, active, retired := false, false, false
@@ -286,6 +292,69 @@ func privateRoutingCandidate(candidates []string) bool {
 		}
 	}
 	return false
+}
+
+func privateRoutingExactPath(p string) bool {
+	lower := strings.ToLower(p)
+	for _, private := range []string{
+		IngressDrainControlPath,
+		FreshRoutingControlPath,
+		FreshRoutingAuthorityPath,
+		"/internal/fresh-client-key-stage/probe",
+		PrivateChatAdmissionPath,
+		"/internal/v1/trial/release",
+		"/internal/v1/trial",
+	} {
+		target := strings.ToLower(private)
+		if lower == target || strings.HasPrefix(lower, target+"/") {
+			return true
+		}
+	}
+	for _, management := range CPAManagementPaths {
+		target := strings.ToLower(management)
+		if lower == target || strings.HasPrefix(lower, target+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func pluginResourceExactPath(p string) bool {
+	lower := strings.ToLower(p)
+	return lower == PluginResourcesPathPrefix || strings.HasPrefix(lower, PluginResourcesPathPrefix+"/")
+}
+
+func isCanonicalControlIngressRequest(r *http.Request, pathValue string) bool {
+	if r == nil || r.URL == nil || r.URL.RawPath != "" || r.URL.Opaque != "" || r.URL.Fragment != "" {
+		return false
+	}
+	if r.URL.EscapedPath() != pathValue {
+		return false
+	}
+	if r.RequestURI != "" && !matchesIngressRequestTarget(r.RequestURI, r.URL, pathValue) {
+		return false
+	}
+	return isCanonicalControlIngressPath(pathValue)
+}
+
+func isCanonicalControlIngressPath(p string) bool {
+	if p == "" || !strings.HasPrefix(p, "/") {
+		return false
+	}
+	if strings.Contains(p, "//") || strings.ContainsAny(p, "\\%?#") {
+		return false
+	}
+	for i := range len(p) {
+		if p[i] <= 0x20 || p[i] >= 0x7f {
+			return false
+		}
+	}
+	for _, segment := range strings.Split(p, "/") {
+		if segment == "." || segment == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 func fixedDiscoveryCandidate(value string) bool {

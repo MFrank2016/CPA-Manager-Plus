@@ -172,4 +172,63 @@ func TestIngressCanonicalSecurityRejectsMultiEncodedAndMatrixSmuggling(t *testin
 		t.Fatalf("SharedEntry /app/v1;x=1/models leaked upstream: mgr %d->%d gw %d->%d",
 			beforeSharedMgr, managerHits.Load(), beforeSharedGw, gatewayHits.Load())
 	}
+
+	// Semicolon-containing committed controlBasePaths (including reserved-name-adjacent
+	// "/models;blue", "/v0;blue/resource/plugins", and "/console;blue" after retiring
+	// "/console") must classify as RouteManager in both Classify and ClassifyRequest
+	// without matrix-stripping false-denies, while genuine and smuggled plugin-resource
+	// probes remain strictly enforced.
+	for _, semiPrefix := range []string{"/models;blue", "/v0;blue/resource/plugins"} {
+		semiFresh := &FreshRoutes{}
+		applyControlState(t, semiFresh, FreshRouteState{
+			InstallationID: "inst-semi-" + semiPrefix,
+			Generation:     "gen-semi-" + semiPrefix,
+			OperationID:    "op-semi-" + semiPrefix,
+			Revision:       1,
+			Target:         semiPrefix,
+			Committed:      true,
+		}, http.StatusOK)
+		semiClassifier := NewClassifier(semiFresh)
+		for _, target := range []string{semiPrefix, semiPrefix + "/overview", semiPrefix + "/api/v2/operation"} {
+			if got := semiClassifier.Classify(target); got != RouteManager {
+				t.Fatalf("Classify(%s) with active %s = %v, want RouteManager", target, semiPrefix, got)
+			}
+			for _, method := range []string{http.MethodGet, http.MethodPost} {
+				req := httptest.NewRequest(method, target, nil)
+				if got := semiClassifier.ClassifyRequest(req); got != RouteManager {
+					t.Fatalf("ClassifyRequest(%s %s) with active %s = %v, want RouteManager", method, target, semiPrefix, got)
+				}
+			}
+		}
+		if got := semiClassifier.Classify("/v0/resource/plugins/demo"); got != RouteDeny {
+			t.Fatalf("Classify(/v0/resource/plugins/demo) with active %s = %v, want RouteDeny", semiPrefix, got)
+		}
+		if got := semiClassifier.ClassifyRequest(httptest.NewRequest(http.MethodGet, "/v0/resource/plugins/demo", nil)); got != RouteManager {
+			t.Fatalf("ClassifyRequest(GET /v0/resource/plugins/demo) with active %s = %v, want RouteManager", semiPrefix, got)
+		}
+		if got := semiClassifier.ClassifyRequest(httptest.NewRequest(http.MethodPost, "/v0/resource/plugins/demo", nil)); got != RouteDeny {
+			t.Fatalf("ClassifyRequest(POST /v0/resource/plugins/demo) with active %s = %v, want RouteDeny", semiPrefix, got)
+		}
+		if got := semiClassifier.ClassifyRequest(httptest.NewRequest(http.MethodGet, "/v0;other/resource/plugins/demo", nil)); got != RouteDeny {
+			t.Fatalf("ClassifyRequest(GET /v0;other/resource/plugins/demo) with active %s = %v, want RouteDeny", semiPrefix, got)
+		}
+	}
+
+	rotatedClassifier := NewOwnershipClassifier(
+		ControlMatcherFunc(func(p string) bool {
+			return p == "/console;blue" || len(p) > len("/console;blue") && p[:len("/console;blue")+1] == "/console;blue/"
+		}),
+		ControlMatcherFunc(func(p string) bool {
+			return p == "/console" || len(p) > len("/console") && p[:len("/console")+1] == "/console/"
+		}),
+	)
+	if got := rotatedClassifier.ClassifyRequest(httptest.NewRequest(http.MethodGet, "/console;blue/api/v2/operation", nil)); got != RouteManager {
+		t.Fatalf("ClassifyRequest(/console;blue/api/v2/operation) after retiring /console = %v, want RouteManager", got)
+	}
+	if got := rotatedClassifier.ClassifyRequest(httptest.NewRequest(http.MethodGet, "/console/api/v2/operation", nil)); got != RouteDeny {
+		t.Fatalf("ClassifyRequest(/console/api/v2/operation) on retired /console = %v, want RouteDeny", got)
+	}
+	if got := rotatedClassifier.ClassifyRequest(httptest.NewRequest(http.MethodGet, "/console;other/api/v2/operation", nil)); got != RouteDeny {
+		t.Fatalf("ClassifyRequest(/console;other/api/v2/operation) against retired /console = %v, want RouteDeny", got)
+	}
 }
