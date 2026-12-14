@@ -2560,7 +2560,7 @@ test('Legacy 33-key manifest on /host_mnt resumed from phase=preflighted preserv
 
   // First resume advances from preflighted -> copied-in and fails at reconcile (exit 2); write_state must NOT persist unprobed target_*_source keys.
   f.change(s => { s.exitCodes = { reconcile: 2 }; });
-  assert.notEqual(f.invoke().status, 0);
+  assert.notEqual(f.invoke(['--authorize-cpa-stop-import']).status, 0);
   const afterFirstResume = manifestMap(f.stateDir);
   assert.equal(afterFirstResume.phase, 'copied-in');
   assert.equal('target_source_source' in afterFirstResume, false);
