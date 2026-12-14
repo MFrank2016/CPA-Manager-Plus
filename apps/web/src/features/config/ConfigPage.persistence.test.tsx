@@ -1211,4 +1211,55 @@ describe('ConfigPage CPA v8 visual persistence', () => {
       'warning'
     );
   });
+
+  it('blocks save, preserves dirty state, and notifies when visual YAML transform fails during preview', async () => {
+    mocks.useRealVisualConfig = false;
+    mocks.visualState.dirty = true;
+    mocks.fetchConfigYaml.mockResolvedValue('port: 8317\n');
+    mocks.applyVisualChangesToYaml.mockImplementation(() => {
+      throw new Error('YAML transform failed');
+    });
+
+    await mountPage();
+    await clickSave();
+
+    expect(mocks.saveConfigYaml).not.toHaveBeenCalled();
+    expect(renderer?.root.findAllByProps({ 'data-testid': 'diff-modal' })).toHaveLength(0);
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      'notification.save_failed: YAML transform failed',
+      'error'
+    );
+    expect(mocks.showNotification).not.toHaveBeenCalledWith(
+      'config_management.diff.no_changes',
+      'info'
+    );
+  });
+
+  it('blocks confirm save and notifies when visual YAML transform fails on server refresh', async () => {
+    mocks.useRealVisualConfig = false;
+    mocks.visualState.dirty = true;
+    mocks.fetchConfigYaml
+      .mockResolvedValueOnce('port: 8317\n')
+      .mockResolvedValueOnce('port: 8317\n')
+      .mockResolvedValueOnce('port: 9000\n');
+    mocks.applyVisualChangesToYaml
+      .mockImplementationOnce(() => 'port: 8318\n')
+      .mockImplementationOnce(() => {
+        throw new Error('Refresh transform failed');
+      });
+
+    await mountPage();
+    await clickSave();
+    await click('confirm-save');
+
+    expect(mocks.saveConfigYaml).not.toHaveBeenCalled();
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      'notification.save_failed: Refresh transform failed',
+      'error'
+    );
+    expect(mocks.showNotification).not.toHaveBeenCalledWith(
+      'config_management.diff.no_changes',
+      'info'
+    );
+  });
 });

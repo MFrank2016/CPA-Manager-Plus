@@ -1705,4 +1705,178 @@ describe('useVisualConfig', () => {
 
     harness.unmount();
   });
+
+  it('keeps an explicit empty override when clearing a root-merged inherited field', () => {
+    const harness = mountUseVisualConfig();
+    const yaml = [
+      'defaults: &defaults',
+      '  observability:',
+      '    logs:',
+      '      logs-max-total-size-mb: 256',
+      '<<: *defaults',
+      '',
+    ].join('\n');
+
+    act(() => {
+      expect(harness.getCurrent().loadVisualValuesFromYaml(yaml).ok).toBe(true);
+    });
+    expect(harness.getCurrent().visualValues.logsMaxTotalSizeMb).toBe('256');
+
+    act(() => {
+      harness.getCurrent().setVisualValues({ logsMaxTotalSizeMb: '' });
+    });
+
+    const updated = harness.getCurrent().applyVisualChangesToYaml(yaml);
+    const effective = parseYaml(updated, { merge: true }) as {
+      observability?: { logs?: Record<string, unknown> };
+    };
+    expect(effective.observability?.logs?.['logs-max-total-size-mb']).toBeUndefined();
+
+    act(() => {
+      expect(harness.getCurrent().loadVisualValuesFromYaml(updated).ok).toBe(true);
+    });
+    expect(harness.getCurrent().visualValues.logsMaxTotalSizeMb).toBe('');
+    harness.unmount();
+  });
+
+  it('prevents multi-level merge resurrection on deletion and preserves sibling writes', () => {
+    const harness = mountUseVisualConfig();
+    const yaml = [
+      'base_logs: &base_logs',
+      '  logs-max-total-size-mb: 256',
+      'obs_defaults: &obs_defaults',
+      '  logs:',
+      '    <<: *base_logs',
+      'defaults: &defaults',
+      '  observability:',
+      '    <<: *obs_defaults',
+      '<<: *defaults',
+      '',
+    ].join('\n');
+
+    act(() => {
+      expect(harness.getCurrent().loadVisualValuesFromYaml(yaml).ok).toBe(true);
+    });
+    expect(harness.getCurrent().visualValues.logsMaxTotalSizeMb).toBe('256');
+
+    act(() => {
+      harness.getCurrent().setVisualValues({
+        logsMaxTotalSizeMb: '',
+        debug: true,
+      });
+    });
+
+    const updated = harness.getCurrent().applyVisualChangesToYaml(yaml);
+    const effective = parseYaml(updated, { merge: true }) as {
+      observability?: { logs?: Record<string, unknown> };
+    };
+    expect(effective.observability?.logs?.['logs-max-total-size-mb']).toBeUndefined();
+    expect(effective.observability?.logs?.debug).toBe(true);
+
+    act(() => {
+      expect(harness.getCurrent().loadVisualValuesFromYaml(updated).ok).toBe(true);
+    });
+    expect(harness.getCurrent().visualValues.logsMaxTotalSizeMb).toBe('');
+    expect(harness.getCurrent().visualValues.debug).toBe(true);
+    harness.unmount();
+  });
+
+  it('preserves alias integrity and unedited alias values when materializing an anchored map', () => {
+    const harness = mountUseVisualConfig();
+    const yaml = [
+      'defaults: &defaults',
+      '  debug: false',
+      'observability:',
+      '  logs: &logs',
+      '    <<: *defaults',
+      '    logging-to-file: true',
+      'custom-logs-1: *logs',
+      'custom-logs-2: *logs',
+      '',
+    ].join('\n');
+
+    act(() => {
+      expect(harness.getCurrent().loadVisualValuesFromYaml(yaml).ok).toBe(true);
+    });
+    expect(harness.getCurrent().visualValues.debug).toBe(false);
+    expect(harness.getCurrent().visualValues.loggingToFile).toBe(true);
+
+    act(() => {
+      harness.getCurrent().setVisualValues({ debug: true });
+    });
+
+    const updated = harness.getCurrent().applyVisualChangesToYaml(yaml);
+    const effective = parseYaml(updated, { merge: true }) as {
+      observability?: { logs?: Record<string, unknown> };
+      'custom-logs-1'?: Record<string, unknown>;
+      'custom-logs-2'?: Record<string, unknown>;
+    };
+    expect(effective.observability?.logs).toEqual({
+      debug: true,
+      'logging-to-file': true,
+    });
+    expect(effective['custom-logs-1']).toEqual({
+      debug: false,
+      'logging-to-file': true,
+    });
+    expect(effective['custom-logs-2']).toEqual({
+      debug: false,
+      'logging-to-file': true,
+    });
+    harness.unmount();
+  });
+
+  it('throws on invalid YAML instead of silently returning the original string', () => {
+    const harness = mountUseVisualConfig();
+    const brokenYaml = 'server:\n  port: [unclosed\n';
+    expect(() => harness.getCurrent().applyVisualChangesToYaml(brokenYaml)).toThrow();
+    harness.unmount();
+  });
+
+  it('clears camelCase and legacy aliases consistently on write and delete without disturbing siblings', () => {
+    const harness = mountUseVisualConfig();
+    const yaml = [
+      'observability:',
+      '  usage:',
+      '    usage-statistics-enabled: true',
+      '    redis-usage-queue-retention-seconds: 120',
+      'usageStatisticsEnabled: true',
+      'redisUsageQueueRetentionSeconds: 60',
+      'custom-unrelated: keep-me',
+      '',
+    ].join('\n');
+
+    act(() => {
+      expect(harness.getCurrent().loadVisualValuesFromYaml(yaml).ok).toBe(true);
+    });
+    expect(harness.getCurrent().visualValues.usageStatisticsEnabled).toBe(true);
+    expect(harness.getCurrent().visualValues.redisUsageQueueRetentionSeconds).toBe('120');
+
+    act(() => {
+      harness.getCurrent().setVisualValues({
+        usageStatisticsEnabled: false,
+        redisUsageQueueRetentionSeconds: '',
+      });
+    });
+
+    const updated = harness.getCurrent().applyVisualChangesToYaml(yaml);
+    const parsed = parseYaml(updated, { merge: true }) as {
+      observability?: { usage?: Record<string, unknown> };
+      usageStatisticsEnabled?: unknown;
+      redisUsageQueueRetentionSeconds?: unknown;
+      'custom-unrelated'?: unknown;
+    };
+    expect(parsed.observability?.usage?.['usage-statistics-enabled']).toBe(false);
+    expect(parsed.observability?.usage?.['redis-usage-queue-retention-seconds']).toBeUndefined();
+    expect(parsed.usageStatisticsEnabled).toBeUndefined();
+    expect(parsed.redisUsageQueueRetentionSeconds).toBeUndefined();
+    expect(parsed['custom-unrelated']).toBe('keep-me');
+
+    act(() => {
+      expect(harness.getCurrent().loadVisualValuesFromYaml(updated).ok).toBe(true);
+    });
+    expect(harness.getCurrent().visualValues.usageStatisticsEnabled).toBe(false);
+    expect(harness.getCurrent().visualValues.redisUsageQueueRetentionSeconds).toBe('');
+    harness.unmount();
+  });
 });

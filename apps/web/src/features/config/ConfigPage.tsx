@@ -1313,10 +1313,17 @@ export function ConfigPage() {
             updateSourceSnapshotStale(false);
 
             if (visualDirty) {
-              const nextContent = applyVisualChangesToYaml(latestYaml);
-              if (nextContent !== latestYaml) {
-                setContent(nextContent);
-                setDirty(true);
+              try {
+                const nextContent = applyVisualChangesToYaml(latestYaml);
+                if (nextContent !== latestYaml) {
+                  setContent(nextContent);
+                  setDirty(true);
+                }
+              } catch (transformError: unknown) {
+                const message =
+                  transformError instanceof Error ? transformError.message : '';
+                showNotification(`${t('notification.save_failed')}: ${message}`, 'error');
+                return;
               }
             }
           } catch {
@@ -1326,10 +1333,16 @@ export function ConfigPage() {
           }
         } else if (visualDirty) {
           // Only rewrite YAML when there are pending visual changes; otherwise preserve raw YAML + comments.
-          const nextContent = applyVisualChangesToYaml(content);
-          if (nextContent !== content) {
-            setContent(nextContent);
-            setDirty(true);
+          try {
+            const nextContent = applyVisualChangesToYaml(content);
+            if (nextContent !== content) {
+              setContent(nextContent);
+              setDirty(true);
+            }
+          } catch (transformError: unknown) {
+            const message = transformError instanceof Error ? transformError.message : '';
+            showNotification(`${t('notification.save_failed')}: ${message}`, 'error');
+            return;
           }
         }
       } else {
