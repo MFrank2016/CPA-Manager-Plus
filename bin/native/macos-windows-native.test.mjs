@@ -71,6 +71,7 @@ test('macOS cpampctl.sh resolves bin/cpamp-launcher, starts/stops non-root, and 
         '  comp="${comp_spec%%:*}"; bin_name="${comp_spec#*:}"',
         `  "${binDir}/\${bin_name}" >/dev/null 2>&1 </dev/null &`,
         '  child_pid=$!',
+        '  sleep 0.1',
         '  printf "pid=%s\\nstart=%s\\ncommand=%s\\n" "${child_pid}" "$(ps -o lstart= -p "${child_pid}" | awk \'{$1=$1;print}\')" "$(ps -o args= -p "${child_pid}" | awk \'{$1=$1;print}\')" >"${CPAMP_RUN_DIR}/${comp}.pid"',
         'done',
         'touch "${CPAMP_RUN_DIR}/launcher.ready"',

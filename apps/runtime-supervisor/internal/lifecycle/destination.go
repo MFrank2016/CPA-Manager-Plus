@@ -542,6 +542,13 @@ func writeDestinationFile(name string, data []byte, mode os.FileMode) error {
 	return errors.Join(err, f.Close())
 }
 
+func syncDestinationDirectory(name string) error {
+	f, err := os.Open(name)
+	if err != nil {
+		return err
+	}
+	return errors.Join(f.Sync(), f.Close())
+}
 
 func (e *Executor) startProcess(ctx context.Context, executable string) (cpaprocess.Observation, error) {
 	spec := cpaprocess.StartSpec{Executable: executable}
