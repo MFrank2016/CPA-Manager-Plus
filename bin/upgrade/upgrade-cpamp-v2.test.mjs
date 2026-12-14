@@ -1471,6 +1471,59 @@ test('Managed resume and rollback enforce persisted cpa_stop_import_authorized b
 
     succeeded(f.invoke(['--rollback', '--confirm']));
   }
+
+  // 5. Legacy post-stop/pre-target (phase=stopped, no target) fails closed without persisting pending public_host update.
+  {
+    const f = fixture(t, { bind: true });
+    f.change(s => { s.failTargetCreateOnce = true; });
+    const stopped = f.invoke(['--confirm', '--authorize-cpa-stop-import'], true);
+    assert.notEqual(stopped.status, 0);
+    assert.equal(manifestMap(f.stateDir).phase, 'reconciled');
+    const manifestPath = join(f.stateDir, 'manifest');
+    const legacyStopped = readFileSync(manifestPath, 'utf8')
+      .split('\n')
+      .filter(line => !line.startsWith('cpa_stop_import_authorized\t'))
+      .join('\n');
+    writeFileSync(manifestPath, legacyStopped, { mode: 0o600 });
+    f.change(s => { s.calls = []; });
+
+    const denied = f.invoke(['--public-host', 'resumed.example.test']);
+    assert.notEqual(denied.status, 0);
+    assert.match(denied.stderr, /requires explicit CPA stop\/import authorization/);
+    assert.equal(targetCreates(f.get()).length, 0);
+    assert.equal(readFileSync(manifestPath, 'utf8'), legacyStopped);
+
+    const allowed = f.invoke(['--authorize-cpa-stop-import', '--public-host', 'resumed.example.test']);
+    succeeded(allowed);
+    const m = manifestMap(f.stateDir);
+    assert.equal(m.phase, 'deployed');
+    assert.equal(m.cpa_stop_import_authorized, '1');
+    assert.equal(m.public_host, 'resumed.example.test');
+  }
+
+  // 6. Malformed cpa_stop_import_authorized values and External manifest with authorization marker fail closed.
+  {
+    const f = fixture(t, { bind: true });
+    succeeded(f.invoke(['--confirm', '--authorize-cpa-stop-import'], true));
+    const manifestPath = join(f.stateDir, 'manifest');
+    const original = readFileSync(manifestPath, 'utf8');
+    for (const badVal of ['0', 'yes']) {
+      const corrupted = original.replace(/^cpa_stop_import_authorized\t1$/m, `cpa_stop_import_authorized\t${badVal}`);
+      writeFileSync(manifestPath, corrupted, { mode: 0o600 });
+      const res = f.invoke();
+      assert.notEqual(res.status, 0, `Expected rejection for cpa_stop_import_authorized=${badVal}`);
+      assert.match(res.stderr, /Invalid recorded CPA stop\/import authorization/);
+    }
+
+    const ext = fixture(t, { bind: true });
+    succeeded(ext.invoke(['--mode', 'external', '--confirm'], true));
+    const extManifestPath = join(ext.stateDir, 'manifest');
+    const extCorrupted = readFileSync(extManifestPath, 'utf8') + 'cpa_stop_import_authorized\t1\n';
+    writeFileSync(extManifestPath, extCorrupted, { mode: 0o600 });
+    const extRes = ext.invoke();
+    assert.notEqual(extRes.status, 0);
+    assert.match(extRes.stderr, /Invalid recorded CPA stop\/import authorization/);
+  }
 });
 
 
