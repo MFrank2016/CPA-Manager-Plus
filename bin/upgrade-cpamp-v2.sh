@@ -31,7 +31,11 @@ Usage: bash bin/upgrade-cpamp-v2.sh --image REPOSITORY:EXPLICIT_V2_TAG [options]
   --confirm-v2-removed   allow rollback after verified removal of the handed-off v2 service
   --plan-only            preview a new operation using Docker metadata; do not stop,
                          pull, create, write state, or qualify source data
-  --confirm              accept the printed stop/backup/deployment plan
+  --confirm              accept the printed Manager stop/backup/deployment plan
+  --authorize-cpa-stop-import
+                         explicitly authorize stopping the exclusively owned CPA
+                         and importing its config/auths (required for managed mode
+                         with --confirm; rejected for external/--plan-only)
 
 An explicit v2 image is mandatory on first use; mutable latest/slim/full tags
 are not accepted. Release tags/digests are pulled before services stop, then
@@ -814,17 +818,30 @@ confirm() {
   printf '%s ' "$1"; IFS= read -r reply
   [ "$reply" = "$2" ] || fail 'Not confirmed; no source service was stopped'
 }
+confirm_cpa_stop_import() {
+  local reply
+  [ "$mode" = managed ] || return 0
+  [ "$authorize_cpa_stop_import" = 1 ] && return 0
+  if [ "$confirmed" = 1 ]; then
+    fail 'Managed mode requires explicit CPA stop/import authorization: pass --authorize-cpa-stop-import only if this CPA is exclusively owned and may be stopped and imported, or pass --mode external to keep it running'
+  fi
+  [ -t 0 ] || fail 'Managed mode requires explicit CPA stop/import authorization; review the plan and pass --authorize-cpa-stop-import or --mode external'
+  printf '%s ' "Type STOP-CPA-IMPORT to confirm CPA $cpa_id is exclusively owned, stop it, and import its config/auths:"
+  IFS= read -r reply
+  [ "$reply" = STOP-CPA-IMPORT ] || fail 'CPA stop/import not authorized; no source service was stopped (pass --mode external to keep the CPA running)'
+}
 
 image=''; manager=''; source_destination=''; source_version=''; cpa=''; cpa_version=''
 mode=''; extra_network=''; public_host=''; public_origin=''; env_public_origin="${CPAMP_PUBLIC_ORIGIN:-}"
 inherited_env_names=''; target_data_dir=''; scratch_dir=''
 handoff_compose=0; compose_file=''; compose_project=''; handoff_env_file=''
-state_dir=''; confirmed=0; rollback=0; plan_only=0
+state_dir=''; confirmed=0; authorize_cpa_stop_import=0; rollback=0; plan_only=0
 confirm_v2_removed=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --help|-h) usage; exit 0 ;;
     --confirm) confirmed=1; shift ;;
+    --authorize-cpa-stop-import) authorize_cpa_stop_import=1; shift ;;
     --plan-only) plan_only=1; shift ;;
     --rollback) rollback=1; shift ;;
     --confirm-v2-removed) confirm_v2_removed=1; shift ;;
@@ -856,8 +873,13 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 if [ "$plan_only" = 1 ]; then
-  [ "$confirmed" = 0 ] && [ "$rollback" = 0 ] && [ "$handoff_compose" = 0 ] && [ "$confirm_v2_removed" = 0 ] ||
-    fail '--plan-only cannot be combined with confirmation, rollback or Compose handoff'
+  [ "$confirmed" = 0 ] && [ "$authorize_cpa_stop_import" = 0 ] && [ "$rollback" = 0 ] && [ "$handoff_compose" = 0 ] && [ "$confirm_v2_removed" = 0 ] ||
+    fail '--plan-only cannot be combined with confirmation, CPA stop/import authorization, rollback or Compose handoff'
+fi
+if [ "$authorize_cpa_stop_import" = 1 ]; then
+  [ "$rollback" = 0 ] && [ "$handoff_compose" = 0 ] && [ "$confirm_v2_removed" = 0 ] ||
+    fail '--authorize-cpa-stop-import cannot be combined with rollback or Compose handoff'
+  [ "$mode" != external ] || fail '--authorize-cpa-stop-import cannot be combined with --mode external'
 fi
 command -v docker >/dev/null 2>&1 || fail 'Docker CLI is required'
 [ "$rollback" = 0 ] || [ "$handoff_compose" = 0 ] || fail 'Cannot combine --rollback with --handoff-compose'
@@ -1553,6 +1575,7 @@ if [ -n "$state_dir" ] && [ -e "$state_dir/manifest" ]; then
   [ -z "$req_source_version" ] || [ "$req_source_version" = "$source_version" ] || fail 'Conflicting --source-version for existing state directory'
   [ -z "$req_cpa_version" ] || [ "$req_cpa_version" = "$cpa_version" ] || fail 'Conflicting --cpa-version for existing state directory'
   [ -z "$req_mode" ] || [ "$req_mode" = "$mode" ] || fail 'Conflicting --mode for existing state directory'
+  [ "$authorize_cpa_stop_import" = 0 ] || [ "$mode" = managed ] || fail '--authorize-cpa-stop-import is only valid for managed mode'
   if [ "$rollback" = 0 ] && [ -n "$extra_network" ]; then
     resolve_extra_network "$extra_network"
     if [ "$resolved_extra_network" != "$extra_network" ]; then
@@ -1747,6 +1770,9 @@ else
   if [ -z "$mode" ]; then
     if [ -n "$cpa_config_source" ] && [ -n "$cpa_auth_source" ]; then mode=managed; else mode=external; fi
   fi
+  if [ "$authorize_cpa_stop_import" = 1 ] && [ "$mode" != managed ]; then
+    fail '--authorize-cpa-stop-import is only valid for managed mode'
+  fi
   if [ "$mode" = managed ]; then
     [ -n "$cpa_config_source" ] && [ -n "$cpa_auth_source" ] || fail 'Managed import needs exact CPA config.yaml and auth mounts; select --cpa with those mounts or --mode external'
   fi
@@ -1880,7 +1906,11 @@ else
   say "Target: $image_ref (will pull and verify v2 release identity after confirmation, before stopping any source service)"
 fi
 say "Mode: $mode; associated CPA: ${cpa_id:-not identified (external connection must be proven in UI)}; observed release: ${cpa_version:-unknown}"
-say "Will stop only original Manager (clearing --restart always until explicit rollback); CPA is stopped only for managed mode. Source data remains intact."
+if [ "$mode" = managed ]; then
+  say "Will stop original Manager ($manager_id) AND associated CPA ($cpa_id) after separate authorizations (clearing --restart always until explicit rollback). Source data remains intact."
+else
+  say "Will stop only original Manager ($manager_id) (clearing --restart always until explicit rollback); CPA is NOT stopped in external mode. Source data remains intact."
+fi
 if [ "$target_topology" = single-bind-data ]; then
   say "Target bind data directory: $target_data_dir (no separate /runtime volume); backup volume: $backup_volume"
 else
@@ -1893,7 +1923,7 @@ if [ "$plan_only" = 1 ]; then
   say 'Mode and version information above are candidate selections from Docker metadata or operator input, not verified admission.'
   say 'No approval is saved by this preview; re-identify the source, image, mounts, and CPA ownership before execution.'
   if [ "$mode" = managed ]; then
-    say 'Full Embedded is a candidate only for an exclusively controlled CPA with explicit permission to stop and import it. Otherwise choose --mode external or stop here.'
+    say 'Full Embedded is a candidate only for an exclusively controlled CPA with explicit permission to stop and import it (requires --authorize-cpa-stop-import with --confirm). Otherwise choose --mode external or stop here.'
   else
     say 'External keeps the CPA under its existing owner; verify the connection and single collector before activation.'
   fi
@@ -3584,7 +3614,8 @@ case "$phase" in
     fail 'Upgrade has already handed off to Docker Compose; manage via docker compose, pass --handoff-compose to inspect, or --rollback for recovery' ;;
 esac
 if [ "$resume" = 0 ]; then
-  confirm 'Type UPGRADE to stop the identified source and prepare the new deployment:' UPGRADE
+  confirm 'Type UPGRADE to stop the identified Manager and prepare the new deployment:' UPGRADE
+  confirm_cpa_stop_import
   if [[ ! "$image" =~ ^sha256:[a-f0-9]{64}$ ]]; then
     say "Prefetching explicit image $image before stopping any source service."
     docker pull "$image"

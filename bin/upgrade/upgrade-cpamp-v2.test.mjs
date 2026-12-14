@@ -1212,7 +1212,19 @@ function fixture(t, overrides = {}) {
     const cli = [];
     if (fresh && !args.includes('--image')) cli.push('--image', 'synthetic/manager:v2.0.0-beta.1');
     if (!options.omitStateDir) cli.push('--state-dir', options.stateDir ?? stateDir);
+    const modeIdx = args.indexOf('--mode');
+    const explicitMode = modeIdx >= 0 ? args[modeIdx + 1] : '';
+    const autoManagedAuth = fresh &&
+      !options.omitCpaAuth &&
+      args.includes('--confirm') &&
+      !args.includes('--authorize-cpa-stop-import') &&
+      !args.includes('--plan-only') &&
+      !args.includes('--rollback') &&
+      !args.includes('--handoff-compose') &&
+      explicitMode !== 'external' &&
+      !overrides.noCPA;
     cli.push(...args);
+    if (autoManagedAuth) cli.push('--authorize-cpa-stop-import');
     return spawnSync('/bin/bash', [options.scriptPath ?? script, ...cli], {
       cwd: options.cwd ?? root,
       encoding: 'utf8',
@@ -1243,6 +1255,46 @@ const manifestMap = stateDir => Object.fromEntries(
     return [line.slice(0, tab), line.slice(tab + 1)];
   }),
 );
+test('Managed mode requires explicit --authorize-cpa-stop-import separately from --confirm and fails closed on conflicts', t => {
+  const f = fixture(t, { bind: true });
+  const before = f.get();
+  // Managed with --confirm alone must fail closed before pull, stop, or state creation.
+  const missingAuth = f.invoke(['--confirm'], true, { omitCpaAuth: true });
+  assert.notEqual(missingAuth.status, 0);
+  assert.match(missingAuth.stderr, /requires explicit CPA stop\/import authorization/);
+  assert.equal(existsSync(f.stateDir), false);
+  assert.equal(commands(f.get()).length, 0);
+  assert.deepEqual(f.get().containers, before.containers);
+
+  // External mode succeeds with --confirm alone (no CPA stop/import authorization needed).
+  const extOk = f.invoke(['--mode', 'external', '--confirm'], true, { omitCpaAuth: true });
+  succeeded(extOk);
+
+  // Conflicting combinations with --authorize-cpa-stop-import fail closed before any Docker calls.
+  const f2 = fixture(t, { bind: true });
+  for (const args of [
+    ['--mode', 'external', '--confirm', '--authorize-cpa-stop-import'],
+    ['--plan-only', '--authorize-cpa-stop-import'],
+    ['--rollback', '--authorize-cpa-stop-import'],
+    ['--handoff-compose', '--authorize-cpa-stop-import'],
+    ['--confirm-v2-removed', '--authorize-cpa-stop-import'],
+  ]) {
+    const res = f2.invoke(args, true, { omitCpaAuth: true });
+    assert.notEqual(res.status, 0, `Expected conflict rejection for ${args.join(' ')}`);
+    assert.match(res.stderr, /cannot be combined/);
+  }
+  assert.equal(f2.get().calls.length, 0);
+  assert.equal(existsSync(f2.stateDir), false);
+
+  // Inferred external (no CPA) with --authorize-cpa-stop-import fails closed before writes.
+  const noCpa = fixture(t, { noCPA: true });
+  const inferredExt = noCpa.invoke(['--confirm', '--authorize-cpa-stop-import'], true, { omitCpaAuth: true });
+  assert.notEqual(inferredExt.status, 0);
+  assert.match(inferredExt.stderr, /only valid for managed mode/);
+  assert.equal(existsSync(noCpa.stateDir), false);
+  assert.equal(commands(noCpa.get()).length, 0);
+});
+
 
 test('Plan-only previews new Managed and External candidates without any deployment mutation or credential output', t => {
   for (const mode of ['managed', 'external']) {
