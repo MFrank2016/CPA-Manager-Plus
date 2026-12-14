@@ -5473,8 +5473,28 @@ migrate_from_v1_darwin() {
              [ -n "${now_bin}" ] && [ "${now_bin}" = "${current_bin}" ] && \
              _darwin_pid_belongs_to_home "${canon_from_home}" "${now_bin}"; then
             kill -KILL "${record_pid}" >/dev/null 2>&1 || true
-          else
-            echo "Refusing to SIGKILL PID ${record_pid}: process identity changed during stop wait." >&2
+            local kill_wait=0
+            while [ "${kill_wait}" -lt 50 ]; do
+              if ! is_pid_running "${record_pid}"; then
+                break
+              fi
+              now_start="$(process_start_marker "${record_pid}" || true)"
+              if [ -n "${now_start}" ] && [ "${now_start}" != "${orig_start}" ]; then
+                break
+              fi
+              sleep 0.1
+              kill_wait=$((kill_wait + 1))
+            done
+          elif [ -z "${now_start}" ] || [ -z "${now_bin}" ]; then
+            echo "Refusing to proceed: unable to verify PID ${record_pid} identity during stop wait." >&2
+            exit 1
+          fi
+        fi
+        if is_pid_running "${record_pid}"; then
+          now_start="$(process_start_marker "${record_pid}" || true)"
+          if [ -z "${now_start}" ] || [ "${now_start}" = "${orig_start}" ]; then
+            echo "Failed to confirm 1.x ${legacy_name} (PID ${record_pid}) stopped; refusing to proceed with migration." >&2
+            exit 1
           fi
         fi
         ;;

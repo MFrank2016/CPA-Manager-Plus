@@ -722,10 +722,11 @@ jobs:
         working-directory: apps/runtime-supervisor
         run: go test ./internal/selection -run '^TestSelectionStoreAcceptsPlatformNativeDirectoryPermissions$' -count=1
 
-      - name: Test Windows native launcher
+      - name: Test Windows native launcher and journal/observation paths
         working-directory: apps/runtime-supervisor
-        run: go test -count=1 ./cmd/cpamp-launcher
-
+        run: |
+          go test -count=1 ./cmd/cpamp-launcher ./internal/journal
+          go test -count=1 ./internal/lifecycle -run '^TestObserveUpdateOperation'
   ingress:
     name: Ingress
     needs: changes
