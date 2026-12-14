@@ -12,6 +12,11 @@ on:
         required: false
         default: ''
         type: string
+      failed_run_attempt:
+        description: 'Optional positive attempt number of failed_run_id to recover from (v2 Beta only; defaults to latest attempt)'
+        required: false
+        default: ''
+        type: string
       artifact_id:
         description: 'Exact release-assets artifact ID from the failed run (required for live 1.x recovery; optional pin for live v2 recovery)'
         required: false
@@ -19,6 +24,11 @@ on:
         type: string
       recovery_checkpoint_run_id:
         description: 'Optional failed Recover Release Publication run ID carrying a verified pre-push OCI recovery checkpoint (v2 Beta only)'
+        required: false
+        default: ''
+        type: string
+      recovery_checkpoint_attempt:
+        description: 'Optional positive attempt number of recovery_checkpoint_run_id carrying the verified checkpoint (v2 Beta only; defaults to latest attempt)'
         required: false
         default: ''
         type: string
@@ -67,17 +77,26 @@ jobs:
       release_state: ${{ steps.prepared_release.outputs.release_state || steps.v2_source.outputs.release_state || '' }}
       needs_publish: ${{ steps.prepared_release.outputs.needs_publish || steps.v2_source.outputs.needs_publish || 'false' }}
       v2_release_assets_artifact_id: ${{ steps.v2_source.outputs.release_assets_artifact_id || '' }}
+      v2_release_assets_artifact_name: ${{ steps.v2_source.outputs.release_assets_artifact_name || '' }}
       v2_embedded_candidate_artifact_id: ${{ steps.v2_source.outputs.embedded_candidate_artifact_id || '' }}
+      v2_embedded_candidate_artifact_name: ${{ steps.v2_source.outputs.embedded_candidate_artifact_name || '' }}
       v2_release_bundle_artifact_id: ${{ steps.v2_source.outputs.release_bundle_artifact_id || '' }}
+      v2_release_bundle_artifact_name: ${{ steps.v2_source.outputs.release_bundle_artifact_name || '' }}
       v2_allow_fresh_oci_build: ${{ steps.v2_source.outputs.allow_fresh_oci_build || 'false' }}
       v2_failed_run_attempt: ${{ steps.v2_source.outputs.failed_run_attempt || '' }}
       v2_embedded_oci_slim_artifact_id: ${{ steps.v2_source.outputs.embedded_oci_slim_artifact_id || '' }}
+      v2_embedded_oci_slim_artifact_name: ${{ steps.v2_source.outputs.embedded_oci_slim_artifact_name || '' }}
       v2_embedded_oci_full_artifact_id: ${{ steps.v2_source.outputs.embedded_oci_full_artifact_id || '' }}
+      v2_embedded_oci_full_artifact_name: ${{ steps.v2_source.outputs.embedded_oci_full_artifact_name || '' }}
       v2_checkpoint_run_id: ${{ steps.v2_source.outputs.checkpoint_run_id || '' }}
       v2_checkpoint_run_attempt: ${{ steps.v2_source.outputs.checkpoint_run_attempt || '' }}
+      v2_checkpoint_producer_attempt: ${{ steps.v2_source.outputs.checkpoint_producer_attempt || '' }}
       v2_checkpoint_artifact_id: ${{ steps.v2_source.outputs.checkpoint_artifact_id || '' }}
+      v2_checkpoint_artifact_name: ${{ steps.v2_source.outputs.checkpoint_artifact_name || '' }}
       v2_checkpoint_oci_slim_artifact_id: ${{ steps.v2_source.outputs.checkpoint_oci_slim_artifact_id || '' }}
+      v2_checkpoint_oci_slim_artifact_name: ${{ steps.v2_source.outputs.checkpoint_oci_slim_artifact_name || '' }}
       v2_checkpoint_oci_full_artifact_id: ${{ steps.v2_source.outputs.checkpoint_oci_full_artifact_id || '' }}
+      v2_checkpoint_oci_full_artifact_name: ${{ steps.v2_source.outputs.checkpoint_oci_full_artifact_name || '' }}
     steps:
       - name: Checkout recovery source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -100,8 +119,10 @@ jobs:
           CONFIRM_PUBLISH: ${{ inputs.confirm_publish }}
           RELEASE_TAG: ${{ inputs.release_tag }}
           FAILED_RUN_ID: ${{ inputs.failed_run_id }}
+          FAILED_RUN_ATTEMPT: ${{ inputs.failed_run_attempt }}
           ARTIFACT_ID: ${{ inputs.artifact_id }}
           RECOVERY_CHECKPOINT_RUN_ID: ${{ inputs.recovery_checkpoint_run_id }}
+          RECOVERY_CHECKPOINT_ATTEMPT: ${{ inputs.recovery_checkpoint_attempt }}
         run: |
           set -euo pipefail
           dry_run="false"
@@ -179,6 +200,20 @@ jobs:
               exit 1
             fi
           fi
+          if [ -n "${FAILED_RUN_ATTEMPT}" ]; then
+            if ! [[ "${FAILED_RUN_ATTEMPT}" =~ ^[1-9][0-9]*$ ]]; then
+              echo "failed_run_attempt must be a positive decimal integer when provided." >&2
+              exit 1
+            fi
+            if [ "${release_major}" != "2" ] || [ "${release_channel}" != "beta" ]; then
+              echo "failed_run_attempt is only permitted for v2 Beta release recovery." >&2
+              exit 1
+            fi
+            if [ -z "${FAILED_RUN_ID}" ]; then
+              echo "failed_run_attempt requires failed_run_id." >&2
+              exit 1
+            fi
+          fi
           if [ -n "${RECOVERY_CHECKPOINT_RUN_ID}" ]; then
             if ! [[ "${RECOVERY_CHECKPOINT_RUN_ID}" =~ ^[1-9][0-9]*$ ]]; then
               echo "recovery_checkpoint_run_id must be a positive decimal integer when provided." >&2
@@ -197,6 +232,16 @@ jobs:
               exit 1
             fi
           fi
+          if [ -n "${RECOVERY_CHECKPOINT_ATTEMPT}" ]; then
+            if ! [[ "${RECOVERY_CHECKPOINT_ATTEMPT}" =~ ^[1-9][0-9]*$ ]]; then
+              echo "recovery_checkpoint_attempt must be a positive decimal integer when provided." >&2
+              exit 1
+            fi
+            if [ -z "${RECOVERY_CHECKPOINT_RUN_ID}" ]; then
+              echo "recovery_checkpoint_attempt requires recovery_checkpoint_run_id." >&2
+              exit 1
+            fi
+          fi
           {
             echo "release_major=${release_major}"
             echo "release_channel=${release_channel}"
@@ -212,8 +257,10 @@ jobs:
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
           FAILED_RUN_ID: ${{ inputs.failed_run_id }}
+          FAILED_RUN_ATTEMPT: ${{ inputs.failed_run_attempt }}
           ARTIFACT_ID: ${{ inputs.artifact_id }}
           RECOVERY_CHECKPOINT_RUN_ID: ${{ inputs.recovery_checkpoint_run_id }}
+          RECOVERY_CHECKPOINT_ATTEMPT: ${{ inputs.recovery_checkpoint_attempt }}
           RELEASE_MAJOR: ${{ steps.policy.outputs.release_major }}
           RELEASE_CHANNEL: ${{ steps.policy.outputs.release_channel }}
           V2_SOURCE_REF: ${{ steps.policy.outputs.v2_source_ref }}
@@ -253,11 +300,17 @@ jobs:
               candidate_sha="$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
               if [ "${RELEASE_CHANNEL}" = "beta" ] && [ -n "${FAILED_RUN_ID}" ]; then
                 verify_args=(--tag "${RELEASE_TAG}" --sha "${candidate_sha}" --failed-run-id "${FAILED_RUN_ID}")
+                if [ -n "${FAILED_RUN_ATTEMPT}" ]; then
+                  verify_args+=(--failed-run-attempt "${FAILED_RUN_ATTEMPT}")
+                fi
                 if [ -n "${ARTIFACT_ID}" ]; then
                   verify_args+=(--artifact-id "${ARTIFACT_ID}")
                 fi
                 if [ -n "${RECOVERY_CHECKPOINT_RUN_ID}" ]; then
                   verify_args+=(--recovery-checkpoint-run-id "${RECOVERY_CHECKPOINT_RUN_ID}")
+                fi
+                if [ -n "${RECOVERY_CHECKPOINT_ATTEMPT}" ]; then
+                  verify_args+=(--checkpoint-run-attempt "${RECOVERY_CHECKPOINT_ATTEMPT}")
                 fi
                 node bin/release/verify-v2-recovery-source.mjs "${verify_args[@]}" > "${RUNNER_TEMP}/v2-dryrun-source-provenance.json"
               fi
@@ -855,8 +908,10 @@ jobs:
           DISPATCH_SHA: ${{ github.sha }}
           RELEASE_TAG: ${{ inputs.release_tag }}
           FAILED_RUN_ID: ${{ inputs.failed_run_id }}
+          FAILED_RUN_ATTEMPT: ${{ inputs.failed_run_attempt }}
           ARTIFACT_ID: ${{ inputs.artifact_id }}
           RECOVERY_CHECKPOINT_RUN_ID: ${{ inputs.recovery_checkpoint_run_id }}
+          RECOVERY_CHECKPOINT_ATTEMPT: ${{ inputs.recovery_checkpoint_attempt }}
           V2_SOURCE_REF: ${{ steps.policy.outputs.v2_source_ref }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -893,27 +948,42 @@ jobs:
             --sha "${release_sha}"
             --failed-run-id "${FAILED_RUN_ID}"
           )
+          if [ -n "${FAILED_RUN_ATTEMPT}" ]; then
+            verify_args+=(--failed-run-attempt "${FAILED_RUN_ATTEMPT}")
+          fi
           if [ -n "${ARTIFACT_ID}" ]; then
             verify_args+=(--artifact-id "${ARTIFACT_ID}")
           fi
           if [ -n "${RECOVERY_CHECKPOINT_RUN_ID}" ]; then
             verify_args+=(--recovery-checkpoint-run-id "${RECOVERY_CHECKPOINT_RUN_ID}")
           fi
+          if [ -n "${RECOVERY_CHECKPOINT_ATTEMPT}" ]; then
+            verify_args+=(--checkpoint-run-attempt "${RECOVERY_CHECKPOINT_ATTEMPT}")
+          fi
           provenance_json="${RUNNER_TEMP}/v2-source-provenance.json"
           node bin/release/verify-v2-recovery-source.mjs "${verify_args[@]}" > "${provenance_json}"
           failed_run_attempt="$(jq -er '.failed_run_attempt' "${provenance_json}")"
           release_assets_artifact_id="$(jq -er '.release_assets_artifact_id' "${provenance_json}")"
+          release_assets_artifact_name="$(jq -er '.release_assets_artifact_name' "${provenance_json}")"
           embedded_candidate_artifact_id="$(jq -r '.embedded_candidate_artifact_id // empty' "${provenance_json}")"
+          embedded_candidate_artifact_name="$(jq -r '.embedded_candidate_artifact_name // empty' "${provenance_json}")"
           embedded_oci_slim_artifact_id="$(jq -r '.embedded_oci_slim_artifact_id // empty' "${provenance_json}")"
+          embedded_oci_slim_artifact_name="$(jq -r '.embedded_oci_slim_artifact_name // empty' "${provenance_json}")"
           embedded_oci_full_artifact_id="$(jq -r '.embedded_oci_full_artifact_id // empty' "${provenance_json}")"
+          embedded_oci_full_artifact_name="$(jq -r '.embedded_oci_full_artifact_name // empty' "${provenance_json}")"
           release_bundle_artifact_id="$(jq -r '.release_bundle_artifact_id // empty' "${provenance_json}")"
+          release_bundle_artifact_name="$(jq -r '.release_bundle_artifact_name // empty' "${provenance_json}")"
           allow_fresh_oci_build="$(jq -r 'if .allow_fresh_oci_build == true then "true" else "false" end' "${provenance_json}")"
           checkpoint_run_id="$(jq -r '.checkpoint_run_id // empty' "${provenance_json}")"
           checkpoint_run_attempt="$(jq -r '.checkpoint_run_attempt // empty' "${provenance_json}")"
+          checkpoint_producer_attempt="$(jq -r '.checkpoint_producer_attempt // empty' "${provenance_json}")"
           checkpoint_head_sha="$(jq -r '.checkpoint_head_sha // empty' "${provenance_json}")"
           checkpoint_artifact_id="$(jq -r '.checkpoint_artifact_id // empty' "${provenance_json}")"
+          checkpoint_artifact_name="$(jq -r '.checkpoint_artifact_name // empty' "${provenance_json}")"
           checkpoint_oci_slim_artifact_id="$(jq -r '.checkpoint_oci_slim_artifact_id // empty' "${provenance_json}")"
+          checkpoint_oci_slim_artifact_name="$(jq -r '.checkpoint_oci_slim_artifact_name // empty' "${provenance_json}")"
           checkpoint_oci_full_artifact_id="$(jq -r '.checkpoint_oci_full_artifact_id // empty' "${provenance_json}")"
+          checkpoint_oci_full_artifact_name="$(jq -r '.checkpoint_oci_full_artifact_name // empty' "${provenance_json}")"
 
           if [ -n "${checkpoint_run_id}" ]; then
             if ! git merge-base --is-ancestor "${release_sha}" "${checkpoint_head_sha}" ||
@@ -959,7 +1029,7 @@ jobs:
               --sha "${release_sha}" \
               --failed-run-id "${FAILED_RUN_ID}" \
               --recovery-checkpoint-run-id "${checkpoint_run_id}" \
-              --checkpoint-run-attempt "${checkpoint_run_attempt}" > /dev/null
+              --checkpoint-run-attempt "${checkpoint_producer_attempt:-${checkpoint_run_attempt}}" > /dev/null
           fi
           git checkout --detach "${release_sha}"
           npm run --silent release:validate -- \
@@ -1051,18 +1121,27 @@ jobs:
             echo "needs_publish=${needs_publish}"
             echo "failed_run_attempt=${failed_run_attempt}"
             echo "release_assets_artifact_id=${release_assets_artifact_id}"
+            echo "release_assets_artifact_name=${release_assets_artifact_name}"
             echo "embedded_candidate_artifact_id=${embedded_candidate_artifact_id}"
+            echo "embedded_candidate_artifact_name=${embedded_candidate_artifact_name}"
             echo "embedded_oci_slim_artifact_id=${embedded_oci_slim_artifact_id}"
+            echo "embedded_oci_slim_artifact_name=${embedded_oci_slim_artifact_name}"
             echo "embedded_oci_full_artifact_id=${embedded_oci_full_artifact_id}"
+            echo "embedded_oci_full_artifact_name=${embedded_oci_full_artifact_name}"
             echo "release_bundle_artifact_id=${release_bundle_artifact_id}"
+            echo "release_bundle_artifact_name=${release_bundle_artifact_name}"
             echo "allow_fresh_oci_build=${allow_fresh_oci_build}"
             echo "checkpoint_run_id=${checkpoint_run_id}"
             echo "checkpoint_run_attempt=${checkpoint_run_attempt}"
+            echo "checkpoint_producer_attempt=${checkpoint_producer_attempt}"
             echo "checkpoint_artifact_id=${checkpoint_artifact_id}"
+            echo "checkpoint_artifact_name=${checkpoint_artifact_name}"
             echo "checkpoint_oci_slim_artifact_id=${checkpoint_oci_slim_artifact_id}"
+            echo "checkpoint_oci_slim_artifact_name=${checkpoint_oci_slim_artifact_name}"
             echo "checkpoint_oci_full_artifact_id=${checkpoint_oci_full_artifact_id}"
+            echo "checkpoint_oci_full_artifact_name=${checkpoint_oci_full_artifact_name}"
           } >> "${GITHUB_OUTPUT}"
-          echo "Verified failed Build and Release run ${FAILED_RUN_ID} (attempt ${failed_run_attempt}) for ${RELEASE_TAG} (${release_sha}); release-assets=${release_assets_artifact_id}, embedded-candidate=${embedded_candidate_artifact_id:-none}, oci-slim=${embedded_oci_slim_artifact_id:-none}, oci-full=${embedded_oci_full_artifact_id:-none}, release-bundle=${release_bundle_artifact_id:-none}, checkpoint-run=${checkpoint_run_id:-none}." >> "${GITHUB_STEP_SUMMARY}"
+          echo "Verified failed Build and Release run ${FAILED_RUN_ID} (attempt ${failed_run_attempt}) for ${RELEASE_TAG} (${release_sha}); release-assets=${release_assets_artifact_name}#${release_assets_artifact_id}, embedded-candidate=${embedded_candidate_artifact_name:-none}#${embedded_candidate_artifact_id:-none}, oci-slim=${embedded_oci_slim_artifact_name:-none}#${embedded_oci_slim_artifact_id:-none}, oci-full=${embedded_oci_full_artifact_name:-none}#${embedded_oci_full_artifact_id:-none}, release-bundle=${release_bundle_artifact_name:-none}#${release_bundle_artifact_id:-none}, checkpoint-run=${checkpoint_run_id:-none} (attempt ${checkpoint_run_attempt:-none}, producer ${checkpoint_producer_attempt:-none})." >> "${GITHUB_STEP_SUMMARY}"
   build_and_push_docker:
     name: Inspect and publish Docker images
     needs: prepare_release
@@ -1697,17 +1776,26 @@ jobs:
       RELEASE_STATE: ${{ needs.prepare_release.outputs.release_state }}
       EXISTING_RELEASE_ID: ${{ needs.prepare_release.outputs.release_id }}
       RELEASE_ASSETS_ARTIFACT_ID: ${{ needs.prepare_release.outputs.v2_release_assets_artifact_id }}
+      RELEASE_ASSETS_ARTIFACT_NAME: ${{ needs.prepare_release.outputs.v2_release_assets_artifact_name }}
       EMBEDDED_CANDIDATE_ARTIFACT_ID: ${{ needs.prepare_release.outputs.v2_embedded_candidate_artifact_id }}
+      EMBEDDED_CANDIDATE_ARTIFACT_NAME: ${{ needs.prepare_release.outputs.v2_embedded_candidate_artifact_name }}
       RELEASE_BUNDLE_ARTIFACT_ID: ${{ needs.prepare_release.outputs.v2_release_bundle_artifact_id }}
+      RELEASE_BUNDLE_ARTIFACT_NAME: ${{ needs.prepare_release.outputs.v2_release_bundle_artifact_name }}
       ALLOW_FRESH_OCI_BUILD: ${{ needs.prepare_release.outputs.v2_allow_fresh_oci_build }}
       FAILED_RUN_ATTEMPT: ${{ needs.prepare_release.outputs.v2_failed_run_attempt }}
       EMBEDDED_OCI_SLIM_ARTIFACT_ID: ${{ needs.prepare_release.outputs.v2_embedded_oci_slim_artifact_id }}
+      EMBEDDED_OCI_SLIM_ARTIFACT_NAME: ${{ needs.prepare_release.outputs.v2_embedded_oci_slim_artifact_name }}
       EMBEDDED_OCI_FULL_ARTIFACT_ID: ${{ needs.prepare_release.outputs.v2_embedded_oci_full_artifact_id }}
+      EMBEDDED_OCI_FULL_ARTIFACT_NAME: ${{ needs.prepare_release.outputs.v2_embedded_oci_full_artifact_name }}
       RECOVERY_CHECKPOINT_RUN_ID: ${{ needs.prepare_release.outputs.v2_checkpoint_run_id }}
       CHECKPOINT_RUN_ATTEMPT: ${{ needs.prepare_release.outputs.v2_checkpoint_run_attempt }}
+      CHECKPOINT_PRODUCER_ATTEMPT: ${{ needs.prepare_release.outputs.v2_checkpoint_producer_attempt }}
       CHECKPOINT_ARTIFACT_ID: ${{ needs.prepare_release.outputs.v2_checkpoint_artifact_id }}
+      CHECKPOINT_ARTIFACT_NAME: ${{ needs.prepare_release.outputs.v2_checkpoint_artifact_name }}
       CHECKPOINT_OCI_SLIM_ARTIFACT_ID: ${{ needs.prepare_release.outputs.v2_checkpoint_oci_slim_artifact_id }}
+      CHECKPOINT_OCI_SLIM_ARTIFACT_NAME: ${{ needs.prepare_release.outputs.v2_checkpoint_oci_slim_artifact_name }}
       CHECKPOINT_OCI_FULL_ARTIFACT_ID: ${{ needs.prepare_release.outputs.v2_checkpoint_oci_full_artifact_id }}
+      CHECKPOINT_OCI_FULL_ARTIFACT_NAME: ${{ needs.prepare_release.outputs.v2_checkpoint_oci_full_artifact_name }}
     steps:
       - name: Checkout immutable v2 Beta tag commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1746,11 +1834,28 @@ jobs:
 
           download_verified_artifact() {
             local artifact_id="$1"
-            local extract_dir="$2"
+            local expected_name="$2"
+            local extract_dir="$3"
+            local meta_path="${RUNNER_TEMP}/v2-artifact-${artifact_id}-meta.json"
             local zip_path="${RUNNER_TEMP}/v2-artifact-${artifact_id}.zip"
             local paths_file="${RUNNER_TEMP}/v2-artifact-${artifact_id}-paths.txt"
-            rm -rf "${extract_dir}" "${zip_path}" "${paths_file}"
+            rm -rf "${extract_dir}" "${meta_path}" "${zip_path}" "${paths_file}"
             mkdir -p "${extract_dir}"
+            curl \
+              --silent \
+              --show-error \
+              --fail \
+              --header "Accept: application/vnd.github+json" \
+              --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+              --header "X-GitHub-Api-Version: 2022-11-28" \
+              --output "${meta_path}" \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}"
+            actual_name="$(jq -er '.name' "${meta_path}")"
+            actual_expired="$(jq -r 'if .expired == false then "false" elif .expired == true then "true" else "invalid" end' "${meta_path}")"
+            if [ "${actual_name}" != "${expected_name}" ] || [ "${actual_expired}" != "false" ]; then
+              echo "Failed-run artifact ${artifact_id} metadata mismatch: expected name=${expected_name} expired=false, got name=${actual_name} expired=${actual_expired}." >&2
+              exit 1
+            fi
             curl \
               --silent \
               --show-error \
@@ -1786,7 +1891,7 @@ jobs:
           verify_source_script="${dispatch_tools}/bin/release/verify-v2-recovery-source.mjs"
 
           assets_dir="${RUNNER_TEMP}/v2-release-assets"
-          download_verified_artifact "${RELEASE_ASSETS_ARTIFACT_ID}" "${assets_dir}"
+          download_verified_artifact "${RELEASE_ASSETS_ARTIFACT_ID}" "${RELEASE_ASSETS_ARTIFACT_NAME}" "${assets_dir}"
           node "${verify_source_script}" \
             --verify-release-assets-dir "${assets_dir}" \
             --tag "${RELEASE_TAG}" > /dev/null
@@ -1829,17 +1934,16 @@ jobs:
           candidate_dir="${RUNNER_TEMP}/v2-embedded-candidate"
           rm -rf "${candidate_dir}"
           if [ -n "${CHECKPOINT_ARTIFACT_ID}" ]; then
-            download_verified_artifact "${CHECKPOINT_ARTIFACT_ID}" "${candidate_dir}"
+            download_verified_artifact "${CHECKPOINT_ARTIFACT_ID}" "${CHECKPOINT_ARTIFACT_NAME}" "${candidate_dir}"
             unexpected_checkpoint="$(find "${candidate_dir}" -type f -print | sed "s#^${candidate_dir}/##" | grep -Ev '^(recovery-checkpoint\.json|candidate-evidence\.json|docker-compose\.v2-embedded\.yml|embedded-release-pairing\.json)$' || true)"
             if [ -n "${unexpected_checkpoint}" ]; then
               echo "Recovery checkpoint artifact ${CHECKPOINT_ARTIFACT_ID} contains unexpected files: ${unexpected_checkpoint}" >&2
               exit 1
             fi
-            for role_spec in "slim:${CHECKPOINT_OCI_SLIM_ARTIFACT_ID}" "full:${CHECKPOINT_OCI_FULL_ARTIFACT_ID}"; do
-              role="${role_spec%%:*}"
-              oci_artifact_id="${role_spec#*:}"
+            for role_spec in "slim:${CHECKPOINT_OCI_SLIM_ARTIFACT_ID}:${CHECKPOINT_OCI_SLIM_ARTIFACT_NAME}" "full:${CHECKPOINT_OCI_FULL_ARTIFACT_ID}:${CHECKPOINT_OCI_FULL_ARTIFACT_NAME}"; do
+              IFS=':' read -r role oci_artifact_id oci_artifact_name <<< "${role_spec}"
               oci_extract="${RUNNER_TEMP}/v2-cp-oci-${role}"
-              download_verified_artifact "${oci_artifact_id}" "${oci_extract}"
+              download_verified_artifact "${oci_artifact_id}" "${oci_artifact_name}" "${oci_extract}"
               oci_files="$(find "${oci_extract}" -type f -print | sed "s#^${oci_extract}/##" | sort)"
               if [ "${oci_files}" != "${role}.oci.tar" ]; then
                 echo "Recovery checkpoint ${role} OCI artifact ${oci_artifact_id} must contain only ${role}.oci.tar, got: ${oci_files}" >&2
@@ -1853,9 +1957,9 @@ jobs:
               --sha "${RELEASE_SHA}" \
               --failed-run-id "${FAILED_RUN_ID}" \
               --recovery-checkpoint-run-id "${RECOVERY_CHECKPOINT_RUN_ID}" \
-              --checkpoint-run-attempt "${CHECKPOINT_RUN_ATTEMPT}" > /dev/null
+              --checkpoint-run-attempt "${CHECKPOINT_PRODUCER_ATTEMPT:-${CHECKPOINT_RUN_ATTEMPT}}" > /dev/null
           elif [ -n "${EMBEDDED_CANDIDATE_ARTIFACT_ID}" ]; then
-            download_verified_artifact "${EMBEDDED_CANDIDATE_ARTIFACT_ID}" "${candidate_dir}"
+            download_verified_artifact "${EMBEDDED_CANDIDATE_ARTIFACT_ID}" "${EMBEDDED_CANDIDATE_ARTIFACT_NAME}" "${candidate_dir}"
             unexpected_candidate="$(find "${candidate_dir}" -type f -print | sed "s#^${candidate_dir}/##" | grep -Ev '^(candidate-evidence\.json|docker-compose\.v2-embedded\.yml|embedded-release-pairing\.json)$' || true)"
             if [ -n "${unexpected_candidate}" ]; then
               echo "Failed-run embedded-candidate-${RELEASE_TAG} contains unexpected files: ${unexpected_candidate}" >&2
@@ -1879,16 +1983,15 @@ jobs:
             throw new Error(`Failed-run docker-compose size ${composeBytes.byteLength} mismatches pairing ${pairing.compose.size}`);
           }
           NODE
-            for role_spec in "slim:${EMBEDDED_OCI_SLIM_ARTIFACT_ID}" "full:${EMBEDDED_OCI_FULL_ARTIFACT_ID}"; do
-              role="${role_spec%%:*}"
-              oci_artifact_id="${role_spec#*:}"
+            for role_spec in "slim:${EMBEDDED_OCI_SLIM_ARTIFACT_ID}:${EMBEDDED_OCI_SLIM_ARTIFACT_NAME}" "full:${EMBEDDED_OCI_FULL_ARTIFACT_ID}:${EMBEDDED_OCI_FULL_ARTIFACT_NAME}"; do
+              IFS=':' read -r role oci_artifact_id oci_artifact_name <<< "${role_spec}"
               if [ -n "${oci_artifact_id}" ]; then
                 if [ ! -s "${candidate_dir}/candidate-evidence.json" ]; then
-                  echo "STOP: embedded-oci-${role}-${RELEASE_TAG} requires candidate-evidence.json inside embedded-candidate-${RELEASE_TAG}." >&2
+                  echo "STOP: ${oci_artifact_name} requires candidate-evidence.json inside ${EMBEDDED_CANDIDATE_ARTIFACT_NAME}." >&2
                   exit 1
                 fi
                 oci_extract="${RUNNER_TEMP}/v2-failed-oci-${role}"
-                download_verified_artifact "${oci_artifact_id}" "${oci_extract}"
+                download_verified_artifact "${oci_artifact_id}" "${oci_artifact_name}" "${oci_extract}"
                 oci_files="$(find "${oci_extract}" -type f -print | sed "s#^${oci_extract}/##" | sort)"
                 if [ "${oci_files}" != "${role}.oci.tar" ]; then
                   echo "Failed-run ${role} OCI artifact ${oci_artifact_id} must contain only ${role}.oci.tar, got: ${oci_files}" >&2
@@ -1910,7 +2013,7 @@ jobs:
               echo "STOP: v2-release-bundle-${RELEASE_TAG} requires verified embedded-candidate-${RELEASE_TAG} from failed run ${FAILED_RUN_ID}." >&2
               exit 1
             fi
-            download_verified_artifact "${RELEASE_BUNDLE_ARTIFACT_ID}" "${bundle_dir}"
+            download_verified_artifact "${RELEASE_BUNDLE_ARTIFACT_ID}" "${RELEASE_BUNDLE_ARTIFACT_NAME}" "${bundle_dir}"
             if [ -f "${bundle_dir}/ephemeral-slot-signing-key.pub.json" ]; then
               echo "STOP: ephemeral slot signing keys are forbidden in failed-run release bundle." >&2
               exit 1
@@ -2029,7 +2132,10 @@ jobs:
               echo "STOP: missing embedded-candidate-${RELEASE_TAG} artifact while fresh OCI build is forbidden. Minimum v2 Beta recovery contract: embedded-candidate-<tag> + 6-platform MWN native + dual-arch production-signed slot + OCI layout archive for single-role partial recovery." >&2
               exit 1
             fi
-            REGISTRY_OPERATION=probe-absent bash "${oci_script}"
+            if ! REGISTRY_OPERATION=probe-absent bash "${oci_script}"; then
+              echo "STOP: exact OCI tag state is not all-absent for ${RELEASE_TAG}; if an earlier attempt of failed_run_id=${FAILED_RUN_ID} published OCI tags, re-dispatch recovery with failed_run_attempt=<attempt>." >&2
+              exit 1
+            fi
             echo "needs_fresh_oci_build=true" >> "${GITHUB_OUTPUT}"
             echo "oci_mode=fresh_build" >> "${GITHUB_OUTPUT}"
           fi
@@ -2082,26 +2188,30 @@ jobs:
             "${RELEASE_TAG}" \
             "${RELEASE_SHA}" <<'NODE'
           import { createHash } from 'node:crypto';
-          import { readFileSync, writeFileSync } from 'node:fs';
+          import { createReadStream, readFileSync, writeFileSync } from 'node:fs';
           import path from 'node:path';
 
           const [candidateDir, originalFailedRunId, recoveryRunId, recoveryRunAttemptRaw, releaseTag, releaseSha] = process.argv.slice(2);
-          const sha256AndSize = (filePath) => {
-            const bytes = readFileSync(filePath);
-            return {
-              sha256: 'sha256:' + createHash('sha256').update(bytes).digest('hex'),
-              size: bytes.byteLength,
-            };
-          };
+          const sha256AndSizeStreaming = (filePath) => new Promise((resolvePromise, rejectPromise) => {
+            const hash = createHash('sha256');
+            let size = 0;
+            const stream = createReadStream(filePath, { highWaterMark: 1024 * 1024 });
+            stream.on('data', (chunk) => {
+              size += chunk.length;
+              hash.update(chunk);
+            });
+            stream.on('error', rejectPromise);
+            stream.on('end', () => resolvePromise({ sha256: 'sha256:' + hash.digest('hex'), size }));
+          });
           const pairingPath = path.join(candidateDir, 'embedded-release-pairing.json');
           const composePath = path.join(candidateDir, 'docker-compose.v2-embedded.yml');
           const slimPath = path.join(candidateDir, 'slim.oci.tar');
           const fullPath = path.join(candidateDir, 'full.oci.tar');
           const pairing = JSON.parse(readFileSync(pairingPath, 'utf8'));
-          const pairingInfo = sha256AndSize(pairingPath);
-          const composeInfo = sha256AndSize(composePath);
-          const slimInfo = sha256AndSize(slimPath);
-          const fullInfo = sha256AndSize(fullPath);
+          const pairingInfo = await sha256AndSizeStreaming(pairingPath);
+          const composeInfo = await sha256AndSizeStreaming(composePath);
+          const slimInfo = await sha256AndSizeStreaming(slimPath);
+          const fullInfo = await sha256AndSizeStreaming(fullPath);
           const checkpoint = {
             schema_version: 1,
             original_failed_run_id: String(originalFailedRunId),
@@ -2135,24 +2245,25 @@ jobs:
         if: steps.oci_recovery.outputs.needs_fresh_oci_build == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: embedded-recovery-checkpoint-${{ inputs.release_tag }}
+          name: embedded-recovery-checkpoint-${{ inputs.release_tag }}-attempt-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/v2-embedded-candidate/recovery-checkpoint.json
             ${{ runner.temp }}/v2-embedded-candidate/embedded-release-pairing.json
             ${{ runner.temp }}/v2-embedded-candidate/docker-compose.v2-embedded.yml
             ${{ runner.temp }}/v2-embedded-candidate/candidate-evidence.json
           if-no-files-found: error
-          overwrite: true
+          overwrite: false
           retention-days: 7
 
+      # Attempt-scoped immutable OCI recovery checkpoint archives (7-day retention, compression-level: 0 avoids recompressing gzipped OCI layers).
       - name: Upload v2 Beta recovery slim OCI archive
         if: steps.oci_recovery.outputs.needs_fresh_oci_build == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: embedded-recovery-oci-slim-${{ inputs.release_tag }}
+          name: embedded-recovery-oci-slim-${{ inputs.release_tag }}-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/v2-embedded-candidate/slim.oci.tar
           if-no-files-found: error
-          overwrite: true
+          overwrite: false
           retention-days: 7
           compression-level: 0
 
@@ -2160,10 +2271,10 @@ jobs:
         if: steps.oci_recovery.outputs.needs_fresh_oci_build == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: embedded-recovery-oci-full-${{ inputs.release_tag }}
+          name: embedded-recovery-oci-full-${{ inputs.release_tag }}-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/v2-embedded-candidate/full.oci.tar
           if-no-files-found: error
-          overwrite: true
+          overwrite: false
           retention-days: 7
           compression-level: 0
 

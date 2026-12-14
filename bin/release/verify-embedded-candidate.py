@@ -127,6 +127,19 @@ def digest(data):
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
+def sha256_file_streaming(path, chunk_size=1024 * 1024):
+    hasher = hashlib.sha256()
+    total_size = 0
+    with open(path, "rb") as handle:
+        while True:
+            chunk = handle.read(chunk_size)
+            if not chunk:
+                break
+            hasher.update(chunk)
+            total_size += len(chunk)
+    return "sha256:" + hasher.hexdigest(), total_size
+
+
 def require(condition, message):
     if not condition:
         raise ValueError(message)
@@ -769,11 +782,11 @@ def inspect(path, role, source_sha, event, root_license, seed, expected_version=
                 platform_records["linux/arm64"]["packagedFiles"][arch_independent],
                 f"arch-independent file digest differs across platforms in {role}: {arch_independent}",
             )
-        raw_archive = path.read_bytes()
+        archive_sha, archive_size = sha256_file_streaming(path)
         return {
             "archive": path.name,
-            "archiveSHA256": "sha256:" + hashlib.sha256(raw_archive).hexdigest(),
-            "archiveSize": len(raw_archive),
+            "archiveSHA256": archive_sha,
+            "archiveSize": archive_size,
             "ociLayoutIndexDigest": digest(raw_index),
             "manifestDigest": image_index_digest,
             "platforms": platform_records,
@@ -914,12 +927,11 @@ def verify_archive_anchor(path, role, evidence, pairing, source_commit, expected
     require(path.is_file(), "missing OCI archive: " + str(path))
     ev_img = evidence["images"][role]
     pair_img = pairing["images"][role]
-    raw_archive = path.read_bytes()
-    actual_archive_sha = digest(raw_archive)
+    actual_archive_sha, actual_archive_size = sha256_file_streaming(path)
     require(actual_archive_sha == ev_img["archiveSHA256"],
             "OCI archive SHA256 mismatch against evidence: " + role)
     if "archiveSize" in ev_img:
-        require(type(ev_img["archiveSize"]) is int and ev_img["archiveSize"] > 0 and len(raw_archive) == ev_img["archiveSize"],
+        require(type(ev_img["archiveSize"]) is int and ev_img["archiveSize"] > 0 and actual_archive_size == ev_img["archiveSize"],
                 "OCI archive size mismatch against evidence: " + role)
     cpa_bundled = role == "full"
     with tarfile.open(path, mode="r:*") as archive:

@@ -387,7 +387,7 @@ if [ "${REGISTRY_OPERATION}" = recover ]; then
           sources[i]="${slim_local_source}"
           used_local_oci="true"
         else
-          echo "STOP: partial OCI publication lacks a verified registry source and verified SLIM_OCI_LAYOUT archive for missing slim tag ${targets[i]}; minimum v2 Beta recovery contract requires embedded-oci-slim-${RELEASE_TAG} (or checkpoint OCI archive) matching ${slim_digest} for single-role partial recovery; refusing rebuild over already-published exact tags" >&2
+          echo "STOP: partial OCI publication lacks a verified registry source and verified SLIM_OCI_LAYOUT archive for missing slim tag ${targets[i]}; minimum v2 Beta recovery contract requires embedded-oci-slim-${RELEASE_TAG}-attempt-<N> (or checkpoint OCI archive) matching ${slim_digest} for single-role partial recovery; refusing rebuild over already-published exact tags" >&2
           exit 1
         fi
       else
@@ -397,7 +397,7 @@ if [ "${REGISTRY_OPERATION}" = recover ]; then
           sources[i]="${full_local_source}"
           used_local_oci="true"
         else
-          echo "STOP: partial OCI publication lacks a verified registry source and verified FULL_OCI_LAYOUT archive for missing full tag ${targets[i]}; minimum v2 Beta recovery contract requires embedded-oci-full-${RELEASE_TAG} (or checkpoint OCI archive) matching ${full_digest} for single-role partial recovery; refusing rebuild over already-published exact tags" >&2
+          echo "STOP: partial OCI publication lacks a verified registry source and verified FULL_OCI_LAYOUT archive for missing full tag ${targets[i]}; minimum v2 Beta recovery contract requires embedded-oci-full-${RELEASE_TAG}-attempt-<N> (or checkpoint OCI archive) matching ${full_digest} for single-role partial recovery; refusing rebuild over already-published exact tags" >&2
           exit 1
         fi
       fi
