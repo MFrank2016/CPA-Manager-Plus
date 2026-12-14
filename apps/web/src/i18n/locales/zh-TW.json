@@ -1920,6 +1920,7 @@
     "operational_automation": "待處理自動化",
     "operational_recovered": "已恢復但仍停用",
     "plan_filter": "方案篩選",
+    "plan_filter_clear": "恢復全部方案",
     "quota_filter": "額度篩選",
     "view_mode_table": "表格",
     "view_mode_grid": "卡片",

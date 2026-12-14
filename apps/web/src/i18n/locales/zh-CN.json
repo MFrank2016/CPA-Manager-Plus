@@ -1920,6 +1920,7 @@
     "operational_automation": "待处理自动化",
     "operational_recovered": "已恢复但仍禁用",
     "plan_filter": "套餐筛选",
+    "plan_filter_clear": "恢复全部套餐",
     "quota_filter": "额度筛选",
     "view_mode_table": "表格",
     "view_mode_grid": "卡片",
