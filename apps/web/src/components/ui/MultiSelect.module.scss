@@ -223,6 +223,10 @@
   font-weight: 600;
 }
 
+.optionHighlighted {
+  background: var(--app-accent-soft);
+}
+
 .checkbox {
   display: inline-flex;
   align-items: center;

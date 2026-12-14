@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
@@ -98,7 +99,9 @@ export function MultiSelect({
   const selectId = id ?? generatedId;
   const listboxId = `${selectId}-listbox`;
   const [open, setOpen] = useState(false);
+  const [highlightedIndex, setHighlightedIndex] = useState(-1);
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
   const dropdownRef = useRef<HTMLDivElement | null>(null);
   const [dropdownStyle, setDropdownStyle] = useState<CSSProperties | null>(null);
   const isOpen = open && !disabled;
@@ -110,14 +113,38 @@ export function MultiSelect({
   }, [options, values]);
 
   const summaryText = selectedLabels.length === 0 ? allLabel : selectedLabels.join(', ');
+  // Index 0 is the "All" option; indices 1..options.length map to options[index - 1].
+  const totalItemCount = options.length + 1;
+  const resolvedHighlightedIndex =
+    highlightedIndex >= 0 && highlightedIndex < totalItemCount ? highlightedIndex : 0;
 
-  const openDropdown = useCallback(() => {
-    if (disabled) return;
-    if (typeof document !== 'undefined') {
-      document.dispatchEvent(new CustomEvent(SELECT_OPEN_EVENT, { detail: selectId }));
-    }
-    setOpen(true);
-  }, [disabled, selectId]);
+  const focusTrigger = useCallback(() => {
+    triggerRef.current?.focus();
+  }, []);
+
+  const openDropdown = useCallback(
+    (initialIndex?: number) => {
+      if (disabled) return;
+      if (typeof document !== 'undefined') {
+        document.dispatchEvent(new CustomEvent(SELECT_OPEN_EVENT, { detail: selectId }));
+      }
+      const firstSelectedOptionIndex = options.findIndex((opt) => selectedSet.has(opt.value));
+      const fallbackIndex = firstSelectedOptionIndex >= 0 ? firstSelectedOptionIndex + 1 : 0;
+      setHighlightedIndex(initialIndex ?? fallbackIndex);
+      setOpen(true);
+    },
+    [disabled, options, selectId, selectedSet]
+  );
+
+  const closeDropdown = useCallback(
+    (restoreFocus = false) => {
+      setOpen(false);
+      if (restoreFocus) {
+        focusTrigger();
+      }
+    },
+    [focusTrigger]
+  );
 
   const updatePosition = useCallback(() => {
     if (!wrapRef.current || typeof window === 'undefined') return;
@@ -141,7 +168,7 @@ export function MultiSelect({
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.stopPropagation();
-        setOpen(false);
+        closeDropdown(true);
       }
     };
 
@@ -165,20 +192,120 @@ export function MultiSelect({
       window.removeEventListener('resize', updatePosition);
       window.removeEventListener('scroll', updatePosition, true);
     };
-  }, [isOpen, selectId, updatePosition]);
+  }, [closeDropdown, isOpen, selectId, updatePosition]);
 
-  const toggleOption = (optionValue: string) => {
-    if (selectedSet.has(optionValue)) {
-      onChange(values.filter((item) => item !== optionValue));
-    } else {
-      onChange([...values, optionValue]);
-    }
-  };
+  useEffect(() => {
+    if (!isOpen || typeof document === 'undefined') return;
+    const highlightedEl = document.getElementById(
+      `${selectId}-option-${resolvedHighlightedIndex}`
+    );
+    highlightedEl?.scrollIntoView?.({ block: 'nearest' });
+  }, [isOpen, resolvedHighlightedIndex, selectId]);
+
+  const toggleOption = useCallback(
+    (optionValue: string) => {
+      if (selectedSet.has(optionValue)) {
+        onChange(values.filter((item) => item !== optionValue));
+      } else {
+        onChange([...values, optionValue]);
+      }
+    },
+    [onChange, selectedSet, values]
+  );
+
+  const selectAll = useCallback(() => {
+    onChange([]);
+    closeDropdown(true);
+  }, [closeDropdown, onChange]);
 
   const handleClear = (event: ReactMouseEvent<HTMLButtonElement>) => {
     event.stopPropagation();
     onChange([]);
+    focusTrigger();
   };
+
+  const moveHighlight = useCallback(
+    (direction: 1 | -1) => {
+      if (totalItemCount === 0) return;
+      setHighlightedIndex((resolvedHighlightedIndex + direction + totalItemCount) % totalItemCount);
+    },
+    [resolvedHighlightedIndex, totalItemCount]
+  );
+
+  const handleTriggerKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLButtonElement>) => {
+      if (disabled) return;
+
+      switch (event.key) {
+        case 'ArrowDown':
+          event.preventDefault();
+          if (!isOpen) {
+            openDropdown();
+            return;
+          }
+          moveHighlight(1);
+          return;
+        case 'ArrowUp':
+          event.preventDefault();
+          if (!isOpen) {
+            openDropdown(totalItemCount - 1);
+            return;
+          }
+          moveHighlight(-1);
+          return;
+        case 'Home':
+          if (!isOpen) return;
+          event.preventDefault();
+          setHighlightedIndex(0);
+          return;
+        case 'End':
+          if (!isOpen) return;
+          event.preventDefault();
+          setHighlightedIndex(totalItemCount - 1);
+          return;
+        case 'Enter':
+        case ' ': {
+          event.preventDefault();
+          if (!isOpen) {
+            openDropdown();
+            return;
+          }
+          if (resolvedHighlightedIndex === 0) {
+            selectAll();
+          } else {
+            const option = options[resolvedHighlightedIndex - 1];
+            if (option) toggleOption(option.value);
+          }
+          return;
+        }
+        case 'Escape':
+          if (!isOpen) return;
+          event.preventDefault();
+          event.stopPropagation();
+          closeDropdown(true);
+          return;
+        case 'Tab':
+          if (isOpen) setOpen(false);
+          return;
+        default:
+          return;
+      }
+    },
+    [
+      closeDropdown,
+      disabled,
+      isOpen,
+      moveHighlight,
+      openDropdown,
+      options,
+      resolvedHighlightedIndex,
+      selectAll,
+      toggleOption,
+      totalItemCount,
+    ]
+  );
+
+  const activeDescendantId = isOpen ? `${selectId}-option-${resolvedHighlightedIndex}` : undefined;
 
   const dropdownNode = isOpen ? (
     <div
@@ -191,16 +318,20 @@ export function MultiSelect({
       style={dropdownStyle ?? undefined}
     >
       <button
+        id={`${selectId}-option-0`}
         type="button"
         role="option"
+        tabIndex={-1}
         aria-selected={values.length === 0}
-        className={[styles.option, values.length === 0 ? styles.optionActive : '']
+        className={[
+          styles.option,
+          values.length === 0 ? styles.optionActive : '',
+          resolvedHighlightedIndex === 0 ? styles.optionHighlighted : '',
+        ]
           .filter(Boolean)
           .join(' ')}
-        onClick={() => {
-          onChange([]);
-          setOpen(false);
-        }}
+        onMouseEnter={() => setHighlightedIndex(0)}
+        onClick={selectAll}
       >
         <span
           className={[styles.checkbox, values.length === 0 ? styles.checkboxChecked : '']
@@ -215,17 +346,26 @@ export function MultiSelect({
 
       {options.length > 0 ? <div className={styles.divider} aria-hidden="true" /> : null}
 
-      {options.map((option) => {
+      {options.map((option, index) => {
+        const itemIndex = index + 1;
         const selected = selectedSet.has(option.value);
+        const highlighted = resolvedHighlightedIndex === itemIndex;
         return (
           <button
             key={option.value}
+            id={`${selectId}-option-${itemIndex}`}
             type="button"
             role="option"
+            tabIndex={-1}
             aria-selected={selected}
-            className={[styles.option, selected ? styles.optionActive : '']
+            className={[
+              styles.option,
+              selected ? styles.optionActive : '',
+              highlighted ? styles.optionHighlighted : '',
+            ]
               .filter(Boolean)
               .join(' ')}
+            onMouseEnter={() => setHighlightedIndex(itemIndex)}
             onClick={() => toggleOption(option.value)}
           >
             <span
@@ -263,6 +403,7 @@ export function MultiSelect({
           .join(' ')}
       >
         <button
+          ref={triggerRef}
           id={selectId}
           type="button"
           disabled={disabled}
@@ -270,11 +411,13 @@ export function MultiSelect({
           aria-haspopup="listbox"
           aria-expanded={isOpen}
           aria-controls={listboxId}
+          aria-activedescendant={activeDescendantId}
           title={summaryText}
           className={[styles.trigger, size === 'sm' ? styles.triggerSm : '']
             .filter(Boolean)
             .join(' ')}
-          onClick={() => (isOpen ? setOpen(false) : openDropdown())}
+          onClick={() => (isOpen ? closeDropdown(false) : openDropdown())}
+          onKeyDown={handleTriggerKeyDown}
         >
           <span className={styles.triggerText}>{summaryText}</span>
           <span className={styles.triggerMeta}>
