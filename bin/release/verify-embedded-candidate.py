@@ -295,8 +295,18 @@ def _normalize_archive_member_path(raw_name):
     parts = [p for p in rel.split("/") if p not in ("", ".")]
     if not parts or ".." in parts:
         raise ValueError("unsafe archive member path: " + raw_name)
+    windows_reserved = {
+        "con", "prn", "aux", "nul",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    }
+    for seg in parts:
+        if ":" in seg or seg.endswith(".") or seg.endswith(" "):
+            raise ValueError("unsafe Windows archive member segment: " + raw_name)
+        stem = seg.split(".", 1)[0].lower()
+        if stem in windows_reserved:
+            raise ValueError("reserved Windows device name in archive path: " + raw_name)
     return "/".join(parts)
-
 
 def _read_native_archive_entries(archive_path, archive_format):
     entries = {}

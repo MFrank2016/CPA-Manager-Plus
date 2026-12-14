@@ -1023,6 +1023,7 @@ function Invoke-MigrateFromV1 {
   }
 
   Prepare-RuntimePaths
+  Write-MigrateEvidence -BundleDir $bundleDir -Status 'stopping_v1' -FromDir $normFromDir -LegacyDataDir $legacyDataDir -TargetDataDir $targetDataDir
 
   foreach ($legacyName in @('cpa-manager-plus', 'cpamp')) {
     $legacyPidFile = Join-Path (Join-Path $normFromDir 'run') "$legacyName.pid"
@@ -1038,10 +1039,20 @@ function Invoke-MigrateFromV1 {
         Write-Host "Stopping running 1.x $legacyName (PID $($legacyState.Record.Pid))..."
         Stop-Process -Id $legacyState.Record.Pid -ErrorAction SilentlyContinue
         Start-Sleep -Seconds 2
-        if (Test-ProcessAlive -ProcessId $legacyState.Record.Pid) {
-          if (Test-ProcessSnapshotMatches -Expected $legacyState.Snapshot) {
-            Stop-Process -Id $legacyState.Record.Pid -Force -ErrorAction SilentlyContinue
+        $idStatus = Get-ProcessIdentityStatus -Expected $legacyState.Snapshot
+        if ($idStatus -eq 'match') {
+          Stop-Process -Id $legacyState.Record.Pid -Force -ErrorAction SilentlyContinue
+          $killDeadline = (Get-Date).AddSeconds(5)
+          while ((Get-Date) -lt $killDeadline) {
+            $idStatus = Get-ProcessIdentityStatus -Expected $legacyState.Snapshot
+            if ($idStatus -eq 'absent' -or $idStatus -eq 'mismatch') {
+              break
+            }
+            Start-Sleep -Milliseconds 100
           }
+        }
+        if ($idStatus -ne 'absent' -and $idStatus -ne 'mismatch') {
+          throw "Failed to confirm 1.x ${legacyName} (PID $($legacyState.Record.Pid)) stopped (status: $idStatus); refusing to proceed with migration."
         }
       }
       'conflict' {
