@@ -26,6 +26,7 @@ const EPHEMERAL_SLOT_KEY_FILENAME = 'ephemeral-slot-signing-key.pub.json';
 export const MINIMUM_V2_RECOVERY_CONTRACT =
   'Minimum v2 Beta recovery contract: embedded-candidate-<tag>-attempt-<N> + 6-platform MWN native (linux/darwin/windows x amd64/arm64) + dual-arch production-signed slot (linux/amd64 + linux/arm64) + OCI layout archive (embedded-oci-slim-<tag>-attempt-<N> / embedded-oci-full-<tag>-attempt-<N>) for single-role partial recovery.';
 
+export const RECOVERY_CHECKPOINT_SCHEMA_VERSION = 2;
 export const RECOVERABLE_RUN_CONCLUSIONS = Object.freeze(['failure', 'timed_out', 'cancelled']);
 export const RECOVERABLE_JOB_CONCLUSIONS = Object.freeze(['failure', 'timed_out', 'cancelled']);
 
@@ -106,33 +107,201 @@ const resolveRunAttemptWindow = (run, runLabel, runAttempt) => {
   return { raw: '', ms: null };
 };
 
-const resolveJobWindow = (job, label, { selectedAttempt, runStartedWindow }) => {
-  const startedMs = parseIsoTimestamp(job?.started_at, `${label}.started_at`);
-  const completedMs = parseIsoTimestamp(job?.completed_at, `${label}.completed_at`);
-  if (completedMs < startedMs) {
+async function resolveAttemptJobProvenance({
+  jobMap,
+  run,
+  runAttempt,
+  runStartedWindow,
+  runIdText,
+  runLabel,
+  repoApi,
+  ctx,
+}) {
+  const parsedWindows = new Map();
+  let needsHistoricalLookup = false;
+
+  for (const [name, job] of jobMap.entries()) {
+    // Live GitHub REST API on "Re-run failed jobs" returns reused skipped jobs
+    // with started_at >= T_attempt and completed_at from the prior attempt
+    // (completed_at < started_at). Skipped jobs never execute or produce artifacts.
+    if (job.conclusion === 'skipped') {
+      continue;
+    }
+    if (job.status !== 'completed') {
+      continue;
+    }
+    const startedMs = parseIsoTimestamp(job?.started_at, `${runLabel} job "${name}".started_at`);
+    const completedMs = parseIsoTimestamp(job?.completed_at, `${runLabel} job "${name}".completed_at`);
+    if (completedMs < startedMs) {
+      fail(
+        `${runLabel} job "${name}" has completed_at (${String(job.completed_at)}) earlier than started_at (${String(job.started_at)}).`
+      );
+    }
+    parsedWindows.set(name, {
+      startedRaw: String(job.started_at),
+      completedRaw: String(job.completed_at),
+      startedMs,
+      completedMs,
+    });
+    if (runAttempt === 1) {
+      if (runStartedWindow.ms !== null && startedMs < runStartedWindow.ms) {
+        fail(
+          `${runLabel} job "${name}" (attempt 1) started_at (${String(job.started_at)}) predates verified attempt 1 run_started_at (${runStartedWindow.raw}).`
+        );
+      }
+    } else if (job.run_attempt < runAttempt || startedMs < runStartedWindow.ms) {
+      needsHistoricalLookup = true;
+    }
+  }
+
+  const historicalAttempts = new Map();
+  if (runAttempt > 1 && needsHistoricalLookup) {
+    for (let k = 1; k < runAttempt; k++) {
+      const histRun = await githubJson(`${repoApi}/actions/runs/${runIdText}/attempts/${k}`, ctx);
+      if (String(histRun?.id ?? '') !== runIdText) {
+        fail(`${runLabel} historical attempt ${k} lookup ID mismatch for ${runIdText}.`);
+      }
+      if (histRun?.run_attempt !== k) {
+        fail(
+          `${runLabel} historical attempt lookup mismatch for ${runIdText}: expected attempt ${k}, got ${String(histRun?.run_attempt)}.`
+        );
+      }
+      if (histRun?.head_sha !== run.head_sha) {
+        fail(
+          `${runLabel} historical attempt ${k} head_sha (${String(histRun?.head_sha)}) does not match attempt ${runAttempt} (${String(run.head_sha)}).`
+        );
+      }
+      const histStartedMs = parseIsoTimestamp(
+        histRun?.run_started_at,
+        `${runLabel} historical attempt ${k}.run_started_at`
+      );
+      const histJobs = await listPaginated(
+        `${repoApi}/actions/runs/${runIdText}/attempts/${k}/jobs`,
+        'jobs',
+        ctx
+      );
+      const histJobMap = indexUniqueJobs(histJobs, {
+        runIdText,
+        runAttempt: k,
+        runLabel: `${runLabel} historical attempt ${k}`,
+      });
+      historicalAttempts.set(k, {
+        attempt: k,
+        run: histRun,
+        runStartedRaw: String(histRun.run_started_at),
+        runStartedMs: histStartedMs,
+        jobMap: histJobMap,
+      });
+    }
+    for (let k = 1; k < runAttempt; k++) {
+      const curr = historicalAttempts.get(k);
+      const nextMs =
+        k + 1 === runAttempt ? runStartedWindow.ms : historicalAttempts.get(k + 1).runStartedMs;
+      const nextRaw =
+        k + 1 === runAttempt ? runStartedWindow.raw : historicalAttempts.get(k + 1).runStartedRaw;
+      if (curr.runStartedMs >= nextMs) {
+        fail(
+          `${runLabel} (${runIdText}) historical attempt ${k} run_started_at (${curr.runStartedRaw}) is not earlier than attempt ${k + 1} run_started_at (${nextRaw}).`
+        );
+      }
+    }
+  }
+
+  const provenanceMap = new Map();
+  let executedInSelectedAttempt = 0;
+
+  for (const [name, job] of jobMap.entries()) {
+    if (job.conclusion === 'skipped') {
+      provenanceMap.set(name, {
+        job,
+        skipped: true,
+        producingAttempt: null,
+        window: null,
+        attemptStartedWindow: null,
+      });
+      continue;
+    }
+    if (job.status !== 'completed') {
+      provenanceMap.set(name, {
+        job,
+        skipped: false,
+        producingAttempt: null,
+        window: null,
+        attemptStartedWindow: null,
+      });
+      continue;
+    }
+    const win = parsedWindows.get(name);
+    if (
+      job.run_attempt === runAttempt &&
+      (runStartedWindow.ms === null || win.startedMs >= runStartedWindow.ms)
+    ) {
+      executedInSelectedAttempt++;
+      provenanceMap.set(name, {
+        job,
+        skipped: false,
+        producingAttempt: runAttempt,
+        window: win,
+        attemptStartedWindow: runStartedWindow,
+      });
+      continue;
+    }
+    if (job.conclusion !== 'success') {
+      fail(
+        `${runLabel} (${runIdText}, attempt ${runAttempt}) job "${name}" has non-success conclusion "${String(job.conclusion)}" with started_at (${win.startedRaw}) predating attempt ${runAttempt} run_started_at (${runStartedWindow.raw}) or lower run_attempt (${job.run_attempt}); only succeeded jobs may be reused across attempts.`
+      );
+    }
+    const matchedAttempts = [];
+    for (let k = 1; k < runAttempt; k++) {
+      const hist = historicalAttempts.get(k);
+      const nextStartMs =
+        k + 1 === runAttempt ? runStartedWindow.ms : historicalAttempts.get(k + 1).runStartedMs;
+      if (win.startedMs < hist.runStartedMs || win.startedMs >= nextStartMs) {
+        continue;
+      }
+      if (win.completedMs > nextStartMs) {
+        continue;
+      }
+      if (job.run_attempt < runAttempt && job.run_attempt !== k) {
+        continue;
+      }
+      const histJob = hist.jobMap.get(name);
+      if (!histJob) {
+        continue;
+      }
+      if (
+        histJob.status === 'completed' &&
+        histJob.conclusion === job.conclusion &&
+        histJob.run_attempt === k &&
+        histJob.started_at === job.started_at &&
+        histJob.completed_at === job.completed_at
+      ) {
+        matchedAttempts.push(hist);
+      }
+    }
+    if (matchedAttempts.length !== 1) {
+      fail(
+        `${runLabel} (${runIdText}, attempt ${runAttempt}) reused job "${name}" (run_attempt=${job.run_attempt}, started_at=${win.startedRaw}, completed_at=${win.completedRaw}) did not match a unique verified historical attempt in 1..${runAttempt - 1} (matched ${matchedAttempts.length}).`
+      );
+    }
+    const matched = matchedAttempts[0];
+    provenanceMap.set(name, {
+      job,
+      skipped: false,
+      producingAttempt: matched.attempt,
+      window: win,
+      attemptStartedWindow: { raw: matched.runStartedRaw, ms: matched.runStartedMs },
+    });
+  }
+
+  if (executedInSelectedAttempt === 0) {
     fail(
-      `${label} has completed_at (${String(job.completed_at)}) earlier than started_at (${String(job.started_at)}).`
+      `${runLabel} (${runIdText}) attempt ${runAttempt} has no jobs that genuinely executed in attempt ${runAttempt} (started_at >= ${runStartedWindow.raw || 'attempt start'}).`
     );
   }
-  if (runStartedWindow.ms !== null) {
-    if (job.run_attempt === selectedAttempt && startedMs < runStartedWindow.ms) {
-      fail(
-        `${label} (attempt ${job.run_attempt}) started_at (${String(job.started_at)}) predates verified attempt ${selectedAttempt} run_started_at (${runStartedWindow.raw}).`
-      );
-    }
-    if (job.run_attempt < selectedAttempt && completedMs > runStartedWindow.ms) {
-      fail(
-        `Reused ${label} (attempt ${job.run_attempt}) completed_at (${String(job.completed_at)}) postdates attempt ${selectedAttempt} run_started_at (${runStartedWindow.raw}).`
-      );
-    }
-  }
-  return {
-    startedRaw: String(job.started_at),
-    completedRaw: String(job.completed_at),
-    startedMs,
-    completedMs,
-  };
-};
+
+  return provenanceMap;
+}
 
 async function githubJson(url, { token, fetchImpl }) {
   const headers = {
@@ -166,7 +335,6 @@ async function listPaginated(baseUrl, collectionKey, ctx) {
 
 function indexUniqueJobs(jobs, { runIdText, runAttempt, runLabel }) {
   const byName = new Map();
-  let sawSelectedAttemptJob = false;
   for (const job of jobs) {
     const name = String(job?.name ?? '');
     if (!name) continue;
@@ -179,15 +347,12 @@ function indexUniqueJobs(jobs, { runIdText, runAttempt, runLabel }) {
         `Invalid job run_attempt in ${runLabel} (${runIdText}, selected attempt ${runAttempt}): job "${name}" has run_attempt=${String(job?.run_attempt)} (expected integer in 1..${runAttempt}).`
       );
     }
-    if (job.run_attempt === runAttempt) {
-      sawSelectedAttemptJob = true;
-    }
     if (byName.has(name)) {
       fail(`${runLabel} (${runIdText}) has duplicate job name "${name}" in attempt ${runAttempt}.`);
     }
     byName.set(name, job);
   }
-  if (byName.size === 0 || !sawSelectedAttemptJob) {
+  if (byName.size === 0) {
     fail(
       `${runLabel} (${runIdText}) attempt ${runAttempt} has no jobs recorded for attempt ${runAttempt}.`
     );
@@ -209,12 +374,16 @@ function resolveUniqueJobByNames(jobMap, allowedNames, slotLabel, { runIdText, r
   return matched[0] ?? null;
 }
 
-function assertJobAttemptOrder(edges, { runIdText, runAttempt, runLabel }) {
+function assertJobAttemptOrder(edges, provenanceMap, { runIdText, runAttempt, runLabel }) {
   for (const [upstream, downstream] of edges) {
     if (!upstream || !downstream) continue;
-    if (upstream.run_attempt > downstream.run_attempt) {
+    const upProv = provenanceMap.get(upstream.name);
+    const downProv = provenanceMap.get(downstream.name);
+    if (!upProv || !downProv || upProv.skipped || downProv.skipped) continue;
+    if (upProv.producingAttempt === null || downProv.producingAttempt === null) continue;
+    if (upProv.producingAttempt > downProv.producingAttempt) {
       fail(
-        `Cross-attempt job ordering violation in ${runLabel} (${runIdText}, attempt ${runAttempt}): upstream job "${upstream.name}" (attempt ${upstream.run_attempt}) is newer than downstream job "${downstream.name}" (attempt ${downstream.run_attempt}).`
+        `Cross-attempt job ordering violation in ${runLabel} (${runIdText}, attempt ${runAttempt}): upstream job "${upstream.name}" (producing attempt ${upProv.producingAttempt}) is newer than downstream job "${downstream.name}" (producing attempt ${downProv.producingAttempt}).`
       );
     }
   }
@@ -237,7 +406,9 @@ async function verifyNamedArtifact({
   runIdText,
   selectedAttempt,
   producingJob,
+  producingAttempt,
   producingJobWindow,
+  producingAttemptStartedWindow = null,
   runStartedWindow,
   expectedHeadSha,
   repoApi,
@@ -317,13 +488,15 @@ async function verifyNamedArtifact({
   );
   if (createdAtMs < producingJobWindow.startedMs || createdAtMs > producingJobWindow.completedMs) {
     fail(
-      `Artifact "${expectedName}" (${resolvedId}) created_at=${detail.created_at} is outside producing job "${producingJob.name}" (attempt ${producingJob.run_attempt}) window [${producingJobWindow.startedRaw}, ${producingJobWindow.completedRaw}]; refusing stale or mismatched cross-attempt artifact.`
+      `Artifact "${expectedName}" (${resolvedId}) created_at=${detail.created_at} is outside producing job "${producingJob.name}" (attempt ${producingAttempt}) window [${producingJobWindow.startedRaw}, ${producingJobWindow.completedRaw}]; refusing stale or mismatched cross-attempt artifact.`
     );
   }
-  if (producingJob.run_attempt === selectedAttempt && runStartedWindow.ms !== null) {
-    if (createdAtMs < runStartedWindow.ms) {
+  const effectiveStartWindow =
+    producingAttempt === selectedAttempt ? runStartedWindow : producingAttemptStartedWindow;
+  if (effectiveStartWindow?.ms !== null && effectiveStartWindow?.ms !== undefined) {
+    if (createdAtMs < effectiveStartWindow.ms) {
       fail(
-        `Artifact "${expectedName}" (${resolvedId}) predates verified attempt ${selectedAttempt} of ${runLabel} (${runIdText}) (created_at=${detail.created_at} < run_started_at=${runStartedWindow.raw}); refusing stale cross-attempt artifact.`
+        `Artifact "${expectedName}" (${resolvedId}) predates verified attempt ${producingAttempt} of ${runLabel} (${runIdText}) (created_at=${detail.created_at} < run_started_at=${effectiveStartWindow.raw}); refusing stale cross-attempt artifact.`
       );
     }
   }
@@ -334,23 +507,23 @@ async function verifyNamedArtifact({
     );
     if (updatedAtMs < createdAtMs || updatedAtMs < producingJobWindow.startedMs) {
       fail(
-        `Artifact "${expectedName}" (${resolvedId}) has inconsistent updated_at=${detail.updated_at} for producing job "${producingJob.name}" attempt ${producingJob.run_attempt} (started_at=${producingJobWindow.startedRaw}, created_at=${detail.created_at}).`
+        `Artifact "${expectedName}" (${resolvedId}) has inconsistent updated_at=${detail.updated_at} for producing job "${producingJob.name}" attempt ${producingAttempt} (started_at=${producingJobWindow.startedRaw}, created_at=${detail.created_at}).`
       );
     }
     if (
-      producingJob.run_attempt === selectedAttempt &&
-      runStartedWindow.ms !== null &&
-      updatedAtMs < runStartedWindow.ms
+      effectiveStartWindow?.ms !== null &&
+      effectiveStartWindow?.ms !== undefined &&
+      updatedAtMs < effectiveStartWindow.ms
     ) {
       fail(
-        `Artifact "${expectedName}" (${resolvedId}) has updated_at=${detail.updated_at} predating verified attempt ${selectedAttempt} (run_started_at=${runStartedWindow.raw}).`
+        `Artifact "${expectedName}" (${resolvedId}) has updated_at=${detail.updated_at} predating verified attempt ${producingAttempt} (run_started_at=${effectiveStartWindow.raw}).`
       );
     }
   }
   return {
     id: resolvedId,
     name: expectedName,
-    attempt: producingJob.run_attempt,
+    attempt: producingAttempt,
     size_in_bytes: detail.size_in_bytes,
     digest: detailDigest || listDigest,
     created_at: detail.created_at ?? '',
@@ -478,36 +651,146 @@ export async function verifyV2OciArchiveAgainstEvidence({ ociPath, role, evidenc
 
 export function verifyV2RecoveryCheckpointRecord(
   checkpoint,
-  { releaseTag, releaseSha, failedRunId, recoveryCheckpointRunId, checkpointRunAttempt }
+  {
+    releaseTag,
+    releaseSha,
+    failedRunId,
+    failedRunAttempt,
+    releaseAssetsArtifactId,
+    releaseAssetsArtifactName,
+    releaseAssetsProducerAttempt,
+    recoveryCheckpointRunId,
+    checkpointRunAttempt,
+  }
 ) {
   if (!checkpoint || typeof checkpoint !== 'object' || Array.isArray(checkpoint)) {
     fail('recovery-checkpoint.json must be a JSON object.');
   }
-  if (checkpoint.schema_version !== 1) {
+  if (checkpoint.schema_version !== RECOVERY_CHECKPOINT_SCHEMA_VERSION) {
     fail(
-      `Unsupported recovery-checkpoint.json schema_version: ${String(checkpoint.schema_version)} (expected 1).`
+      `Incompatible recovery-checkpoint.json schema_version: ${String(checkpoint.schema_version)} (expected schema_version=${RECOVERY_CHECKPOINT_SCHEMA_VERSION}; legacy schema_version=1 checkpoints are not supported).`
     );
   }
-  if (String(checkpoint.original_failed_run_id ?? '') !== String(failedRunId)) {
+  if (typeof releaseTag !== 'string' || !releaseTag) {
+    fail(`Missing or invalid expected release_tag (${String(releaseTag)}) for recovery-checkpoint.json verification.`);
+  }
+  if (typeof releaseSha !== 'string' || !SHA40_RE.test(releaseSha)) {
+    fail(`Missing or invalid expected release_sha (${String(releaseSha)}) for recovery-checkpoint.json verification.`);
+  }
+  const expectedFailedRunId = String(failedRunId ?? '');
+  if (!POSITIVE_INT_RE.test(expectedFailedRunId)) {
     fail(
-      `recovery-checkpoint.json original_failed_run_id (${String(checkpoint.original_failed_run_id)}) does not match failed_run_id (${String(failedRunId)}).`
+      `Missing or invalid expected original_failed_run_id (${expectedFailedRunId}) for recovery-checkpoint.json verification.`
     );
   }
-  if (String(checkpoint.recovery_run_id ?? '') !== String(recoveryCheckpointRunId)) {
+  const actualFailedRunId =
+    typeof checkpoint.original_failed_run_id === 'string' ||
+    Number.isSafeInteger(checkpoint.original_failed_run_id)
+      ? String(checkpoint.original_failed_run_id)
+      : '';
+  if (!POSITIVE_INT_RE.test(actualFailedRunId) || actualFailedRunId !== expectedFailedRunId) {
     fail(
-      `recovery-checkpoint.json recovery_run_id (${String(checkpoint.recovery_run_id)}) does not match recovery_checkpoint_run_id (${String(recoveryCheckpointRunId)}).`
+      `recovery-checkpoint.json original_failed_run_id (${String(checkpoint.original_failed_run_id)}) does not match failed_run_id (${expectedFailedRunId}).`
+    );
+  }
+  const expectedFailedAttemptText = String(failedRunAttempt ?? '');
+  if (!POSITIVE_INT_RE.test(expectedFailedAttemptText)) {
+    fail(
+      `Missing or invalid expected original_failed_run_attempt (${expectedFailedAttemptText}) for recovery-checkpoint.json verification.`
+    );
+  }
+  const expectedFailedAttempt = Number(expectedFailedAttemptText);
+  if (
+    !Number.isSafeInteger(checkpoint.original_failed_run_attempt) ||
+    checkpoint.original_failed_run_attempt < 1 ||
+    checkpoint.original_failed_run_attempt !== expectedFailedAttempt
+  ) {
+    fail(
+      `recovery-checkpoint.json original_failed_run_attempt (${String(checkpoint.original_failed_run_attempt)}) does not match expected failed_run_attempt (${expectedFailedAttempt}).`
+    );
+  }
+  const expectedAssetsIdText = String(releaseAssetsArtifactId ?? '');
+  if (!POSITIVE_INT_RE.test(expectedAssetsIdText)) {
+    fail(
+      `Missing or invalid expected original_release_assets_artifact_id (${expectedAssetsIdText}) for recovery-checkpoint.json verification.`
+    );
+  }
+  const actualAssetsIdText =
+    typeof checkpoint.original_release_assets_artifact_id === 'string' ||
+    Number.isSafeInteger(checkpoint.original_release_assets_artifact_id)
+      ? String(checkpoint.original_release_assets_artifact_id)
+      : '';
+  if (!POSITIVE_INT_RE.test(actualAssetsIdText) || actualAssetsIdText !== expectedAssetsIdText) {
+    fail(
+      `recovery-checkpoint.json original_release_assets_artifact_id (${String(checkpoint.original_release_assets_artifact_id)}) does not match expected release_assets_artifact_id (${expectedAssetsIdText}).`
+    );
+  }
+  const expectedProducerAttemptText = String(releaseAssetsProducerAttempt ?? '');
+  if (!POSITIVE_INT_RE.test(expectedProducerAttemptText)) {
+    fail(
+      `Missing or invalid expected original_release_assets_producer_attempt (${expectedProducerAttemptText}) for recovery-checkpoint.json verification.`
+    );
+  }
+  const expectedProducerAttempt = Number(expectedProducerAttemptText);
+  if (expectedProducerAttempt > expectedFailedAttempt) {
+    fail(
+      `Expected original_release_assets_producer_attempt (${expectedProducerAttempt}) exceeds original_failed_run_attempt (${expectedFailedAttempt}).`
+    );
+  }
+  if (
+    !Number.isSafeInteger(checkpoint.original_release_assets_producer_attempt) ||
+    checkpoint.original_release_assets_producer_attempt < 1 ||
+    checkpoint.original_release_assets_producer_attempt > checkpoint.original_failed_run_attempt ||
+    checkpoint.original_release_assets_producer_attempt !== expectedProducerAttempt
+  ) {
+    fail(
+      `recovery-checkpoint.json original_release_assets_producer_attempt (${String(checkpoint.original_release_assets_producer_attempt)}) does not match expected release_assets_producer_attempt (${expectedProducerAttempt}).`
+    );
+  }
+  const expectedAssetsName = String(releaseAssetsArtifactName ?? '');
+  const canonicalAssetsName = `release-assets-${releaseTag}-attempt-${expectedProducerAttempt}`;
+  if (!expectedAssetsName || expectedAssetsName !== canonicalAssetsName) {
+    fail(
+      `Invalid expected original_release_assets_artifact_name (${expectedAssetsName}); expected "${canonicalAssetsName}".`
+    );
+  }
+  if (
+    typeof checkpoint.original_release_assets_artifact_name !== 'string' ||
+    checkpoint.original_release_assets_artifact_name !== expectedAssetsName
+  ) {
+    fail(
+      `recovery-checkpoint.json original_release_assets_artifact_name (${String(checkpoint.original_release_assets_artifact_name)}) does not match expected release_assets_artifact_name (${expectedAssetsName}).`
+    );
+  }
+  const expectedCheckpointRunId = String(recoveryCheckpointRunId ?? '');
+  if (!POSITIVE_INT_RE.test(expectedCheckpointRunId)) {
+    fail(
+      `Missing or invalid expected recovery_run_id (${expectedCheckpointRunId}) for recovery-checkpoint.json verification.`
+    );
+  }
+  const actualCheckpointRunId =
+    typeof checkpoint.recovery_run_id === 'string' ||
+    Number.isSafeInteger(checkpoint.recovery_run_id)
+      ? String(checkpoint.recovery_run_id)
+      : '';
+  if (!POSITIVE_INT_RE.test(actualCheckpointRunId) || actualCheckpointRunId !== expectedCheckpointRunId) {
+    fail(
+      `recovery-checkpoint.json recovery_run_id (${String(checkpoint.recovery_run_id)}) does not match recovery_checkpoint_run_id (${expectedCheckpointRunId}).`
+    );
+  }
+  const expectedCheckpointAttemptText = String(checkpointRunAttempt ?? '');
+  if (!POSITIVE_INT_RE.test(expectedCheckpointAttemptText)) {
+    fail(
+      `Missing or invalid expected recovery_run_attempt (${expectedCheckpointAttemptText}) for recovery-checkpoint.json verification.`
     );
   }
   if (
     !Number.isSafeInteger(checkpoint.recovery_run_attempt) ||
     checkpoint.recovery_run_attempt < 1 ||
-    (checkpointRunAttempt !== undefined &&
-      checkpointRunAttempt !== null &&
-      checkpointRunAttempt !== '' &&
-      checkpoint.recovery_run_attempt !== Number(checkpointRunAttempt))
+    checkpoint.recovery_run_attempt !== Number(expectedCheckpointAttemptText)
   ) {
     fail(
-      `recovery-checkpoint.json recovery_run_attempt (${String(checkpoint.recovery_run_attempt)}) does not match verified checkpoint run attempt (${String(checkpointRunAttempt)}).`
+      `recovery-checkpoint.json recovery_run_attempt (${String(checkpoint.recovery_run_attempt)}) does not match verified checkpoint run attempt (${expectedCheckpointAttemptText}).`
     );
   }
   if (checkpoint.release_tag !== releaseTag) {
@@ -554,6 +837,10 @@ export async function verifyV2RecoveryCheckpoint({
   releaseTag,
   releaseSha,
   failedRunId,
+  failedRunAttempt,
+  releaseAssetsArtifactId,
+  releaseAssetsArtifactName,
+  releaseAssetsProducerAttempt,
   recoveryCheckpointRunId,
   checkpointRunAttempt,
   requireOciArchives = true,
@@ -573,9 +860,18 @@ export async function verifyV2RecoveryCheckpoint({
 
   const checkpoint = verifyV2RecoveryCheckpointRecord(
     JSON.parse(readFileSync(checkpointPath, 'utf8')),
-    { releaseTag, releaseSha, failedRunId, recoveryCheckpointRunId, checkpointRunAttempt }
+    {
+      releaseTag,
+      releaseSha,
+      failedRunId,
+      failedRunAttempt,
+      releaseAssetsArtifactId,
+      releaseAssetsArtifactName,
+      releaseAssetsProducerAttempt,
+      recoveryCheckpointRunId,
+      checkpointRunAttempt,
+    }
   );
-
   const pairingFile = await sha256FileStreaming(pairingPath);
   if (pairingFile.sha256 !== checkpoint.pairing_sha256) {
     fail(
@@ -849,13 +1145,19 @@ export async function verifyV2RecoverySource({
     'jobs',
     ctx
   );
-  const jobMap = indexUniqueJobs(jobs, {
-    runIdText,
+  const jobScope = { runIdText, runAttempt, runLabel: 'Failed source run' };
+  const jobMap = indexUniqueJobs(jobs, jobScope);
+  const provenanceMap = await resolveAttemptJobProvenance({
+    jobMap,
+    run,
     runAttempt,
+    runStartedWindow,
+    runIdText,
     runLabel: 'Failed source run',
+    repoApi,
+    ctx,
   });
 
-  const jobScope = { runIdText, runAttempt, runLabel: 'Failed source run' };
   const preflight = resolveUniqueJobByNames(jobMap, RELEASE_WORKFLOW_JOB_NAMES.preflight, 'preflight', jobScope);
   const buildAssets = resolveUniqueJobByNames(jobMap, RELEASE_WORKFLOW_JOB_NAMES.buildAssets, 'build_release_assets', jobScope);
   const inspect = resolveUniqueJobByNames(jobMap, RELEASE_WORKFLOW_JOB_NAMES.inspect, 'inspect_github_release', jobScope);
@@ -900,6 +1202,7 @@ export async function verifyV2RecoverySource({
       [reconcileAliases, notify],
       [publishIndex, notify],
     ],
+    provenanceMap,
     jobScope
   );
 
@@ -921,7 +1224,9 @@ export async function verifyV2RecoverySource({
   }
   if (
     !eligibleDownstreamJobs.some(
-      (job) => RECOVERABLE_JOB_CONCLUSIONS.includes(job.conclusion) && job.run_attempt === runAttempt
+      (job) =>
+        RECOVERABLE_JOB_CONCLUSIONS.includes(job.conclusion) &&
+        provenanceMap.get(job.name)?.producingAttempt === runAttempt
     )
   ) {
     fail(
@@ -938,11 +1243,9 @@ export async function verifyV2RecoverySource({
   const aliasesConclusion = conclusionOf(reconcileAliases);
   const telegramConclusion = conclusionOf(notify);
 
-  const buildAssetsWindow = resolveJobWindow(
-    buildAssets,
-    `Failed source run job "${buildAssets.name}"`,
-    { selectedAttempt: runAttempt, runStartedWindow }
-  );
+  const buildAssetsProv = provenanceMap.get(buildAssets.name);
+  const dockerProv = docker ? provenanceMap.get(docker.name) : null;
+  const packageProv = packageV2 ? provenanceMap.get(packageV2.name) : null;
 
   const artifacts = await listPaginated(
     `${repoApi}/actions/runs/${runIdText}/artifacts`,
@@ -950,7 +1253,7 @@ export async function verifyV2RecoverySource({
     ctx
   );
 
-  const releaseAssetsExpectedName = `release-assets-${releaseTag}-attempt-${buildAssets.run_attempt}`;
+  const releaseAssetsExpectedName = `release-assets-${releaseTag}-attempt-${buildAssetsProv.producingAttempt}`;
   const releaseAssets = await verifyNamedArtifact({
     artifacts,
     expectedName: releaseAssetsExpectedName,
@@ -958,7 +1261,9 @@ export async function verifyV2RecoverySource({
     runIdText,
     selectedAttempt: runAttempt,
     producingJob: buildAssets,
-    producingJobWindow: buildAssetsWindow,
+    producingAttempt: buildAssetsProv.producingAttempt,
+    producingJobWindow: buildAssetsProv.window,
+    producingAttemptStartedWindow: buildAssetsProv.attemptStartedWindow,
     runStartedWindow,
     expectedHeadSha: releaseSha,
     repoApi,
@@ -973,19 +1278,17 @@ export async function verifyV2RecoverySource({
   let embeddedOciFull = null;
 
   if (docker && dockerConclusion !== 'skipped') {
-    const dockerWindow = resolveJobWindow(
-      docker,
-      `Failed source run job "${docker.name}"`,
-      { selectedAttempt: runAttempt, runStartedWindow }
-    );
-    const dockerAttempt = docker.run_attempt;
+    const dockerAttempt = dockerProv.producingAttempt;
+    const dockerWindow = dockerProv.window;
     embeddedCandidate = await verifyNamedArtifact({
       artifacts,
       expectedName: `embedded-candidate-${releaseTag}-attempt-${dockerAttempt}`,
       runIdText,
       selectedAttempt: runAttempt,
       producingJob: docker,
+      producingAttempt: dockerAttempt,
       producingJobWindow: dockerWindow,
+      producingAttemptStartedWindow: dockerProv.attemptStartedWindow,
       runStartedWindow,
       expectedHeadSha: releaseSha,
       repoApi,
@@ -1000,7 +1303,9 @@ export async function verifyV2RecoverySource({
       runIdText,
       selectedAttempt: runAttempt,
       producingJob: docker,
+      producingAttempt: dockerAttempt,
       producingJobWindow: dockerWindow,
+      producingAttemptStartedWindow: dockerProv.attemptStartedWindow,
       runStartedWindow,
       expectedHeadSha: releaseSha,
       repoApi,
@@ -1014,7 +1319,9 @@ export async function verifyV2RecoverySource({
       runIdText,
       selectedAttempt: runAttempt,
       producingJob: docker,
+      producingAttempt: dockerAttempt,
       producingJobWindow: dockerWindow,
+      producingAttemptStartedWindow: dockerProv.attemptStartedWindow,
       runStartedWindow,
       expectedHeadSha: releaseSha,
       repoApi,
@@ -1022,7 +1329,6 @@ export async function verifyV2RecoverySource({
       required: false,
       runLabel: 'Failed source run',
     });
-
     if ((embeddedOciSlim || embeddedOciFull) && !embeddedCandidate) {
       fail(
         `Failed source run (${runIdText}, attempt ${runAttempt}) has OCI archive artifact(s) without embedded-candidate-${releaseTag}-attempt-${dockerAttempt}; refusing inconsistent recovery provenance. ${MINIMUM_V2_RECOVERY_CONTRACT}`
@@ -1070,18 +1376,16 @@ export async function verifyV2RecoverySource({
 
   let v2ReleaseBundle = null;
   if (packageV2 && packageConclusion !== 'skipped') {
-    const packageWindow = resolveJobWindow(
-      packageV2,
-      `Failed source run job "${packageV2.name}"`,
-      { selectedAttempt: runAttempt, runStartedWindow }
-    );
+    const packageAttempt = packageProv.producingAttempt;
     v2ReleaseBundle = await verifyNamedArtifact({
       artifacts,
-      expectedName: `v2-release-bundle-${releaseTag}-attempt-${packageV2.run_attempt}`,
+      expectedName: `v2-release-bundle-${releaseTag}-attempt-${packageAttempt}`,
       runIdText,
       selectedAttempt: runAttempt,
       producingJob: packageV2,
-      producingJobWindow: packageWindow,
+      producingAttempt: packageAttempt,
+      producingJobWindow: packageProv.window,
+      producingAttemptStartedWindow: packageProv.attemptStartedWindow,
       runStartedWindow,
       expectedHeadSha: releaseSha,
       repoApi,
@@ -1192,6 +1496,16 @@ export async function verifyV2RecoverySource({
       runLabel: 'Recovery checkpoint run',
     };
     const cpJobMap = indexUniqueJobs(cpJobs, cpScope);
+    const cpProvenanceMap = await resolveAttemptJobProvenance({
+      jobMap: cpJobMap,
+      run: cpRun,
+      runAttempt: cpRunAttempt,
+      runStartedWindow: cpStartedWindow,
+      runIdText: checkpointRunIdText,
+      runLabel: 'Recovery checkpoint run',
+      repoApi,
+      ctx,
+    });
 
     const cpPrepare = resolveUniqueJobByNames(cpJobMap, RECOVERY_WORKFLOW_JOB_NAMES.prepare, 'prepare_release', cpScope);
     const cpRecover = resolveUniqueJobByNames(cpJobMap, RECOVERY_WORKFLOW_JOB_NAMES.recoverV2, 'recover_v2_beta_release', cpScope);
@@ -1218,6 +1532,7 @@ export async function verifyV2RecoverySource({
         [cpAliases, cpNotify],
         [cpPublishIndex, cpNotify],
       ],
+      cpProvenanceMap,
       cpScope
     );
 
@@ -1231,7 +1546,9 @@ export async function verifyV2RecoverySource({
     }
     if (
       !cpFailedCandidates.some(
-        (job) => RECOVERABLE_JOB_CONCLUSIONS.includes(job.conclusion) && job.run_attempt === cpRunAttempt
+        (job) =>
+          RECOVERABLE_JOB_CONCLUSIONS.includes(job.conclusion) &&
+          cpProvenanceMap.get(job.name)?.producingAttempt === cpRunAttempt
       )
     ) {
       fail(
@@ -1239,12 +1556,9 @@ export async function verifyV2RecoverySource({
       );
     }
 
-    const cpRecoverWindow = resolveJobWindow(
-      cpRecover,
-      `Recovery checkpoint run job "${cpRecover.name}"`,
-      { selectedAttempt: cpRunAttempt, runStartedWindow: cpStartedWindow }
-    );
-    const cpProducerAttempt = cpRecover.run_attempt;
+    const cpRecoverProv = cpProvenanceMap.get(cpRecover.name);
+    const cpRecoverWindow = cpRecoverProv.window;
+    const cpProducerAttempt = cpRecoverProv.producingAttempt;
 
     const cpArtifacts = await listPaginated(
       `${repoApi}/actions/runs/${checkpointRunIdText}/artifacts`,
@@ -1259,7 +1573,9 @@ export async function verifyV2RecoverySource({
       runIdText: checkpointRunIdText,
       selectedAttempt: cpRunAttempt,
       producingJob: cpRecover,
+      producingAttempt: cpProducerAttempt,
       producingJobWindow: cpRecoverWindow,
+      producingAttemptStartedWindow: cpRecoverProv.attemptStartedWindow,
       runStartedWindow: cpStartedWindow,
       expectedHeadSha: cpRun.head_sha,
       repoApi,
@@ -1274,7 +1590,9 @@ export async function verifyV2RecoverySource({
       runIdText: checkpointRunIdText,
       selectedAttempt: cpRunAttempt,
       producingJob: cpRecover,
+      producingAttempt: cpProducerAttempt,
       producingJobWindow: cpRecoverWindow,
+      producingAttemptStartedWindow: cpRecoverProv.attemptStartedWindow,
       runStartedWindow: cpStartedWindow,
       expectedHeadSha: cpRun.head_sha,
       repoApi,
@@ -1289,7 +1607,9 @@ export async function verifyV2RecoverySource({
       runIdText: checkpointRunIdText,
       selectedAttempt: cpRunAttempt,
       producingJob: cpRecover,
+      producingAttempt: cpProducerAttempt,
       producingJobWindow: cpRecoverWindow,
+      producingAttemptStartedWindow: cpRecoverProv.attemptStartedWindow,
       runStartedWindow: cpStartedWindow,
       expectedHeadSha: cpRun.head_sha,
       repoApi,
@@ -1314,11 +1634,14 @@ export async function verifyV2RecoverySource({
         releaseTag,
         releaseSha,
         failedRunId: runIdText,
+        failedRunAttempt: runAttempt,
+        releaseAssetsArtifactId: releaseAssets.id,
+        releaseAssetsArtifactName: releaseAssets.name,
+        releaseAssetsProducerAttempt: releaseAssets.attempt,
         recoveryCheckpointRunId: checkpointRunIdText,
         checkpointRunAttempt: cpProducerAttempt,
       });
     }
-
     allowFreshOciBuild = false;
     checkpointInfo = {
       checkpoint_run_id: checkpointRunIdText,
@@ -1347,9 +1670,9 @@ export async function verifyV2RecoverySource({
     failed_run_attempt: runAttempt,
     failed_run_conclusion: run.conclusion,
     run_attempt: runAttempt,
-    build_assets_job_attempt: buildAssets.run_attempt,
-    docker_job_attempt: docker?.run_attempt ?? null,
-    package_job_attempt: packageV2?.run_attempt ?? null,
+    build_assets_job_attempt: buildAssetsProv.producingAttempt,
+    docker_job_attempt: dockerProv && !dockerProv.skipped ? dockerProv.producingAttempt : null,
+    package_job_attempt: packageProv && !packageProv.skipped ? packageProv.producingAttempt : null,
     inspect_job_conclusion: inspectConclusion,
     docker_job_conclusion: dockerConclusion,
     package_job_conclusion: packageConclusion,
@@ -1359,8 +1682,10 @@ export async function verifyV2RecoverySource({
     telegram_job_conclusion: telegramConclusion,
     release_assets_artifact_id: releaseAssets.id,
     release_assets_artifact_name: releaseAssets.name,
+    release_assets_producer_attempt: releaseAssets.attempt,
     embedded_candidate_artifact_id: embeddedCandidate?.id ?? '',
     embedded_candidate_artifact_name: embeddedCandidate?.name ?? '',
+    embedded_candidate_producer_attempt: embeddedCandidate?.attempt ?? null,
     embedded_oci_slim_artifact_id: embeddedOciSlim?.id ?? '',
     embedded_oci_slim_artifact_name: embeddedOciSlim?.name ?? '',
     embedded_oci_full_artifact_id: embeddedOciFull?.id ?? '',
@@ -1413,6 +1738,18 @@ function parseCliArgs(argv) {
       i++;
     } else if (arg === '--failed-run-attempt') {
       opts.failedRunAttempt = next ?? '';
+      i++;
+    } else if (arg === '--expected-failed-run-attempt') {
+      opts.expectedFailedRunAttempt = next ?? '';
+      i++;
+    } else if (arg === '--expected-release-assets-artifact-id') {
+      opts.expectedReleaseAssetsArtifactId = next ?? '';
+      i++;
+    } else if (arg === '--expected-release-assets-artifact-name') {
+      opts.expectedReleaseAssetsArtifactName = next ?? '';
+      i++;
+    } else if (arg === '--expected-release-assets-producer-attempt') {
+      opts.expectedReleaseAssetsProducerAttempt = next ?? '';
       i++;
     } else if (arg === '--artifact-id') {
       opts.pinnedArtifactId = next ?? '';
@@ -1494,6 +1831,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
           releaseTag: opts.releaseTag,
           releaseSha: opts.releaseSha,
           failedRunId: opts.failedRunId,
+          failedRunAttempt: opts.expectedFailedRunAttempt,
+          releaseAssetsArtifactId: opts.expectedReleaseAssetsArtifactId,
+          releaseAssetsArtifactName: opts.expectedReleaseAssetsArtifactName,
+          releaseAssetsProducerAttempt: opts.expectedReleaseAssetsProducerAttempt,
           recoveryCheckpointRunId: opts.recoveryCheckpointRunId,
           checkpointRunAttempt: opts.checkpointRunAttempt,
           requireOciArchives: !opts.skipOciArchives,
