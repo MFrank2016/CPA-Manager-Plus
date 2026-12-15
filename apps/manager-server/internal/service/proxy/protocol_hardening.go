@@ -16,8 +16,9 @@ import (
 )
 
 const (
-	callerAuthMaxFailures   = 3
-	callerAuthBlockDuration = 3*time.Hour + 15*time.Minute
+	callerAuthMaxFailures         = 3
+	callerAuthBlockDuration       = 3*time.Hour + 15*time.Minute
+	maxAuthFileFieldsRequestBytes = int64(10 * 1024 * 1024)
 )
 
 var (
@@ -155,7 +156,8 @@ func clearResponseTrailers(response *http.Response) {
 	if response == nil {
 		return
 	}
-	response.Header.Del("Trailer")
+	deleteProxyHeaderCaseInsensitive(response.Header, "Trailer")
+	deleteProxyHeaderCaseInsensitive(response.Header, "X-Robots-Tag")
 	response.Trailer = nil
 	if response.Body != nil {
 		response.Body = &trailerClearingBody{

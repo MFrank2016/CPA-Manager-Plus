@@ -540,6 +540,7 @@ func newReverseProxy(target *url.URL, logger *log.Logger, stripCookies bool) *ht
 				request.Out.Header.Del("Cookie")
 				request.Out.Header.Del("Cookie2")
 			} else {
+				preserveManagerEntityHeaders(request.In.Header, request.Out.Header)
 				// Manager routes never upgrade protocols or carry hop-by-hop
 				// trailer/expect directives.
 				for _, name := range []string{"Upgrade", "Connection", "Te", "Trailer", "Expect"} {
@@ -554,9 +555,30 @@ func newReverseProxy(target *url.URL, logger *log.Logger, stripCookies bool) *ht
 				request.Out.Header.Set("X-Url-Scheme", "https")
 			}
 		},
-		ModifyResponse: func(resp *http.Response) error {
-			if resp != nil && resp.StatusCode != http.StatusSwitchingProtocols {
-				resp.Header.Set(robotsTagHeader, noIndexRobotsTag)
+		ModifyResponse: func(res *http.Response) error {
+			if !stripCookies {
+				if res == nil || res.StatusCode < http.StatusOK {
+					return errors.New("upstream returned unexpected informational status")
+				}
+				deleteHeaderCaseInsensitive(res.Header, "X-CPAMP-Route-Owner")
+				deleteHeaderCaseInsensitive(res.Header, robotsTagHeader)
+				res.Header.Set(robotsTagHeader, noIndexRobotsTag)
+				deleteHeaderCaseInsensitive(res.Header, "Trailer")
+				res.Trailer = nil
+				if res.Body != nil {
+					res.Body = &trailerClearingBody{
+						ReadCloser: res.Body,
+						res:        res,
+					}
+				}
+				return nil
+			}
+			if res != nil {
+				deleteHeaderCaseInsensitive(res.Header, "X-CPAMP-Route-Owner")
+				deleteHeaderCaseInsensitive(res.Header, robotsTagHeader)
+				if res.StatusCode != http.StatusSwitchingProtocols {
+					res.Header.Set(robotsTagHeader, noIndexRobotsTag)
+				}
 			}
 			return nil
 		},
@@ -569,38 +591,6 @@ func newReverseProxy(target *url.URL, logger *log.Logger, stripCookies bool) *ht
 			setNoIndexHeader(w)
 			http.Error(w, "upstream unavailable", http.StatusBadGateway)
 		},
-	}
-	if !stripCookies {
-		proxy.ModifyResponse = func(res *http.Response) error {
-			if res == nil || res.StatusCode < http.StatusOK {
-				return errors.New("upstream returned unexpected informational status")
-			}
-			for headerName := range res.Header {
-				if strings.EqualFold(headerName, "X-CPAMP-Route-Owner") {
-					delete(res.Header, headerName)
-				}
-			}
-			res.Header.Del("Trailer")
-			res.Trailer = nil
-			if res.Body != nil {
-				res.Body = &trailerClearingBody{
-					ReadCloser: res.Body,
-					res:        res,
-				}
-			}
-			return nil
-		}
-	} else {
-		proxy.ModifyResponse = func(res *http.Response) error {
-			if res != nil {
-				for headerName := range res.Header {
-					if strings.EqualFold(headerName, "X-CPAMP-Route-Owner") {
-						delete(res.Header, headerName)
-					}
-				}
-			}
-			return nil
-		}
 	}
 	return proxy
 }
@@ -645,6 +635,43 @@ func deleteHeaderCaseInsensitive(header http.Header, name string) {
 			delete(header, k)
 		}
 	}
+}
+
+func preserveManagerEntityHeaders(inHeader, outHeader http.Header) {
+	if inHeader == nil || outHeader == nil {
+		return
+	}
+	for _, canonical := range []string{"Content-Encoding", "Content-Type"} {
+		var vals []string
+		for k, v := range inHeader {
+			if strings.EqualFold(k, canonical) {
+				vals = append(vals, v...)
+			}
+		}
+		deleteHeaderCaseInsensitive(outHeader, canonical)
+		if len(vals) > 0 {
+			outHeader[canonical] = vals
+		}
+	}
+	if headerNominatedByConnection(inHeader, "Content-Encoding") {
+		outHeader.Set("Content-Encoding", "connection-nominated")
+	}
+}
+
+func headerNominatedByConnection(header http.Header, target string) bool {
+	for k, vals := range header {
+		if !strings.EqualFold(k, "Connection") {
+			continue
+		}
+		for _, raw := range vals {
+			for _, part := range strings.Split(raw, ",") {
+				if strings.EqualFold(strings.TrimSpace(part), target) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 type trailerClearingBody struct {

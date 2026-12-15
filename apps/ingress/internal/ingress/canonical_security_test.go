@@ -270,10 +270,12 @@ func TestIngressManagerLegEnforcesProtocolHardeningWhileGatewayAllowsWebSocket(t
 		case "/cpamp-admin/early-hints":
 			w.Header().Add("Link", "</early.js>; rel=preload")
 			w.Header().Set("X-Early-Hint", "must-not-leak")
+			w.Header().Set("X-Robots-Tag", "index, follow")
 			w.WriteHeader(http.StatusEarlyHints)
 			w.Header().Del("Link")
 			w.Header().Del("X-Early-Hint")
 			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Robots-Tag", "index, follow")
 			w.Header().Add("Vary", "Accept-Encoding")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"ok":true}`))
@@ -285,9 +287,18 @@ func TestIngressManagerLegEnforcesProtocolHardeningWhileGatewayAllowsWebSocket(t
 			w.Header().Set("Set-Cookie", "planted=1; Path=/")
 			w.Header().Set("X-Plugin-Trailer", "drop-me")
 			w.Header().Set(http.TrailerPrefix+"X-Unannounced", "drop-me-too")
+		case "/cpamp-admin/v0/management/config.yaml":
+			enc := r.Header.Values("Content-Encoding")
+			if len(enc) > 0 && !strings.EqualFold(strings.TrimSpace(strings.Join(enc, ",")), "identity") {
+				http.Error(w, "unsupported Content-Encoding", http.StatusUnsupportedMediaType)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			return
 		default:
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("X-CPAMP-Route-Owner", "gateway-spoofed")
+			w.Header().Set("X-Robots-Tag", "index, follow")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"status":"ok"}`))
 		}
@@ -306,7 +317,7 @@ func TestIngressManagerLegEnforcesProtocolHardeningWhileGatewayAllowsWebSocket(t
 				return
 			}
 			defer conn.Close()
-			_, _ = buf.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+			_, _ = buf.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nX-Robots-Tag: index, follow\r\n\r\n")
 			_ = buf.Flush()
 			line, err := buf.ReadString('\n')
 			if err == nil {
@@ -316,6 +327,7 @@ func TestIngressManagerLegEnforcesProtocolHardeningWhileGatewayAllowsWebSocket(t
 			return
 		}
 		w.Header().Set("X-CPAMP-Route-Owner", "manager-spoofed")
+		w.Header().Set("X-Robots-Tag", "index, follow")
 		w.WriteHeader(http.StatusOK)
 	}))
 	t.Cleanup(gateway.Close)
@@ -416,6 +428,9 @@ func TestIngressManagerLegEnforcesProtocolHardeningWhileGatewayAllowsWebSocket(t
 		if owner := resp.Header.Get("X-CPAMP-Route-Owner"); owner != "manager" {
 			t.Fatalf("X-CPAMP-Route-Owner=%q, want manager", owner)
 		}
+		if got := resp.Header.Values(robotsTagHeader); len(got) != 1 || got[0] != noIndexRobotsTag {
+			t.Fatalf("X-Robots-Tag = %v, want [%q]", got, noIndexRobotsTag)
+		}
 		if link := resp.Header.Get("Link"); link != "" {
 			t.Fatalf("103 Link header leaked: %q", link)
 		}
@@ -455,6 +470,9 @@ func TestIngressManagerLegEnforcesProtocolHardeningWhileGatewayAllowsWebSocket(t
 		if got := resp.Header.Values("X-CPAMP-Route-Owner"); len(got) != 1 || got[0] != "manager" {
 			t.Fatalf("X-CPAMP-Route-Owner = %v, want [manager]", got)
 		}
+		if got := resp.Header.Values(robotsTagHeader); len(got) != 1 || got[0] != noIndexRobotsTag {
+			t.Fatalf("X-Robots-Tag = %v, want [%q]", got, noIndexRobotsTag)
+		}
 	})
 
 	t.Run("gateway_strips_upstream_route_owner_spoofing", func(t *testing.T) {
@@ -469,6 +487,47 @@ func TestIngressManagerLegEnforcesProtocolHardeningWhileGatewayAllowsWebSocket(t
 		}
 		if got := resp.Header.Values("X-CPAMP-Route-Owner"); len(got) != 1 || got[0] != "gateway" {
 			t.Fatalf("X-CPAMP-Route-Owner = %v, want [gateway]", got)
+		}
+		if got := resp.Header.Values(robotsTagHeader); len(got) != 1 || got[0] != noIndexRobotsTag {
+			t.Fatalf("X-Robots-Tag = %v, want [%q]", got, noIndexRobotsTag)
+		}
+	})
+
+	t.Run("manager_preserves_content_encoding_across_connection_nomination_for_415", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			connection string
+			encoding   string
+			wantStatus int
+		}{
+			{"direct_gzip", "", "gzip", http.StatusUnsupportedMediaType},
+			{"connection_nominated_gzip", "Content-Encoding", "gzip", http.StatusUnsupportedMediaType},
+			{"connection_nominated_without_header", "keep-alive, Content-Encoding", "", http.StatusUnsupportedMediaType},
+			{"connection_nominated_identity", "Content-Encoding", "identity", http.StatusUnsupportedMediaType},
+			{"identity_allowed", "", "identity", http.StatusOK},
+		} {
+			req, err := http.NewRequest(http.MethodPut, ingressSrv.URL+"/cpamp-admin/v0/management/config.yaml", strings.NewReader("port: 8317\n"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.connection != "" {
+				req.Header.Set("Connection", tc.connection)
+			}
+			if tc.encoding != "" {
+				req.Header.Set("Content-Encoding", tc.encoding)
+			}
+			resp, err := ingressSrv.Client().Do(req)
+			if err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("%s status=%d, want %d", tc.name, resp.StatusCode, tc.wantStatus)
+			}
+			if got := resp.Header.Values(robotsTagHeader); len(got) != 1 || got[0] != noIndexRobotsTag {
+				t.Fatalf("%s X-Robots-Tag=%v, want [%q]", tc.name, got, noIndexRobotsTag)
+			}
 		}
 	})
 
@@ -493,6 +552,9 @@ func TestIngressManagerLegEnforcesProtocolHardeningWhileGatewayAllowsWebSocket(t
 			line, err := reader.ReadString('\n')
 			if err != nil {
 				t.Fatalf("read upgrade headers: %v", err)
+			}
+			if strings.HasPrefix(strings.ToLower(line), "x-robots-tag:") {
+				t.Fatalf("101 upgrade unexpectedly carried X-Robots-Tag header: %q", line)
 			}
 			if line == "\r\n" {
 				break

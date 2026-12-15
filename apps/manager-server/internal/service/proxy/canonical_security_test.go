@@ -23,6 +23,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/adapters/cpaidentityinventory"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/application/identitymutation"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	ports "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/ports/identitystore"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/managerconfig"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
@@ -1320,10 +1321,12 @@ func TestV2ProxyEnforcesProtocolHardeningAcrossManagementPluginAndModelList(t *t
 		case mode == "early-hints" || strings.Contains(r.URL.Path, "early-hints"):
 			w.Header().Add("Link", "</early.js>; rel=preload")
 			w.Header().Set("X-Early-Hint", "must-not-leak")
+			w.Header().Set("X-Robots-Tag", "index, follow")
 			w.WriteHeader(http.StatusEarlyHints)
 			w.Header().Del("Link")
 			w.Header().Del("X-Early-Hint")
 			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Robots-Tag", "index, follow")
 			w.Header().Add("Vary", "Origin, Accept-Encoding")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"ok":true}`))
@@ -1380,7 +1383,7 @@ func TestV2ProxyEnforcesProtocolHardeningAcrossManagementPluginAndModelList(t *t
 			svc.ProxyManagement(w, r, writeErr)
 		}
 	})
-	frontend := httptest.NewServer(mux)
+	frontend := httptest.NewServer(middleware.NoIndex(mux))
 	t.Cleanup(frontend.Close)
 
 	t.Run("strips_upgrade_forwarding_and_referer_outbound", func(t *testing.T) {
@@ -1528,6 +1531,9 @@ func TestV2ProxyEnforcesProtocolHardeningAcrossManagementPluginAndModelList(t *t
 			}
 			if owner := resp.Header.Get("X-CPAMP-Route-Owner"); owner != "manager" {
 				t.Fatalf("GET %s lost outer X-CPAMP-Route-Owner=%q", target, owner)
+			}
+			if got := resp.Header.Values(middleware.RobotsTagHeader); len(got) != 1 || got[0] != middleware.NoIndexRobotsTag {
+				t.Fatalf("GET %s X-Robots-Tag = %v, want [%q]", target, got, middleware.NoIndexRobotsTag)
 			}
 			if resp.Header.Get("Link") != "" || resp.Header.Get("X-Early-Hint") != "" {
 				t.Fatalf("GET %s leaked 103 headers: Link=%q X-Early-Hint=%q", target, resp.Header.Get("Link"), resp.Header.Get("X-Early-Hint"))
@@ -1831,7 +1837,7 @@ func TestV2AuthFileFieldsVerifiedWriteCaseInsensitiveAndGlobalWriteGuards(t *tes
 			{"duplicate_name", []byte(`{"name":"shared.json","name":"other.json","disabled":false}`), "", http.StatusBadRequest},
 			{"trailing_token", []byte(`{"name":"shared.json","disabled":false}{"extra":1}`), "", http.StatusBadRequest},
 			{"invalid_utf8", []byte("{\"name\":\"shared.json\",\"note\":\"\xff\"}"), "", http.StatusBadRequest},
-			{"oversized_legacy", append([]byte(`{"name":"shared.json","note":"`), append(bytes.Repeat([]byte("a"), int(maxAuthFileMutationRequestBytes)), []byte(`"}`)...)...), "", http.StatusRequestEntityTooLarge},
+			{"oversized_exact_10mib_plus_1", append([]byte(`{"name":"shared.json","note":"`), append(bytes.Repeat([]byte("a"), int(maxAuthFileFieldsRequestBytes)+1-len(`{"name":"shared.json","note":"`)-len(`"}`)), []byte(`"}`)...)...), "", http.StatusRequestEntityTooLarge},
 			{"gzip_encoding", []byte(`{"name":"shared.json","disabled":false}`), "gzip", http.StatusUnsupportedMediaType},
 		} {
 			req := httptest.NewRequest(http.MethodPatch, "/v0/management/auth-files/fields", bytes.NewReader(tc.body))

@@ -1584,7 +1584,7 @@ func readAuthFileFieldsMutation(r *http.Request) (authFileOwnershipMutation, err
 	if r.Body == nil {
 		return authFileOwnershipMutation{}, errors.New("auth file fields mutation body is required")
 	}
-	raw, err := readAndRestoreRequestBody(r, maxAuthFileMutationRequestBytes)
+	raw, err := readAndRestoreRequestBody(r, maxAuthFileFieldsRequestBytes)
 	if err != nil {
 		return authFileOwnershipMutation{}, err
 	}
@@ -2101,11 +2101,9 @@ func normalizeOwnershipProvider(value string) string {
 func readAndRestoreRequestBody(r *http.Request, limit int64) ([]byte, error) {
 	raw, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
 	if err != nil {
-		_ = r.Body.Close()
 		return nil, err
 	}
 	if int64(len(raw)) > limit {
-		_ = r.Body.Close()
 		return nil, errAuthFileMutationBodyTooLarge
 	}
 	if errClose := r.Body.Close(); errClose != nil {
