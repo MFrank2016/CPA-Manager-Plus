@@ -1000,7 +1000,7 @@ func TestPrepareAuthFileWriteMutationVerifiesCompleteSourceMembership(t *testing
 	prepared, err := New(nil).prepareAuthFileWriteMutation(context.Background(), store.Setup{
 		CPAUpstreamURL: server.URL,
 		ManagementKey:  "mgmt",
-	}, mutation)
+	}, req, mutation)
 	if err != nil {
 		t.Fatalf("prepare write mutation: %v", err)
 	}
@@ -1049,7 +1049,7 @@ func TestPrepareAuthFileWriteMutationRejectsChangedSourceContent(t *testing.T) {
 	_, err := New(nil).prepareAuthFileWriteMutation(context.Background(), store.Setup{
 		CPAUpstreamURL: server.URL,
 		ManagementKey:  "mgmt",
-	}, mutation)
+	}, nil, mutation)
 	if !errors.Is(err, cpaauthfiles.ErrIdentityMismatch) || !strings.Contains(err.Error(), "content changed") {
 		t.Fatalf("prepare write mutation error = %v, want content identity mismatch", err)
 	}
@@ -1242,7 +1242,7 @@ func TestPrepareAuthFileWriteMutationRejectsAddedSourceMember(t *testing.T) {
 	_, err = New(nil).prepareAuthFileWriteMutation(context.Background(), store.Setup{
 		CPAUpstreamURL: server.URL,
 		ManagementKey:  "mgmt",
-	}, mutation)
+	}, nil, mutation)
 	if !errors.Is(err, cpaauthfiles.ErrDeleteMutationScopeAmbiguous) {
 		t.Fatalf("prepare write mutation error = %v, want ErrDeleteMutationScopeAmbiguous", err)
 	}

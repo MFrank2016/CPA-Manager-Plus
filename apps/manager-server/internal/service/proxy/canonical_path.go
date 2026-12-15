@@ -242,18 +242,20 @@ func isTrailingSlashFencedManagementPath(p string) bool {
 	}
 }
 
-// sanitizeUpstreamProxyHeaders strips inbound hop-by-hop headers nominated by
-// Connection, along with Cookie and Cookie2, before the reverse proxy Director
-// sets upstream headers so httputil.ReverseProxy's post-Director hop-by-hop
-// removal cannot drop proxy-managed headers and caller cookies never leak
-// upstream. When useSavedManagementKey is true, caller-supplied
-// X-Management-Key is also removed so upstream authenticates strictly with the
-// proxy-managed Bearer credential.
+// sanitizeUpstreamProxyHeaders strips inbound hop-by-hop headers (including
+// headers nominated by Connection, Upgrade, Te, Trailer, Transfer-Encoding,
+// and Expect), cookies, and client-supplied forwarding headers before the
+// reverse proxy Director sets upstream headers so httputil.ReverseProxy's
+// post-Director hop-by-hop removal cannot drop proxy-managed headers and
+// caller cookies or forwarding metadata never leak upstream. Setting
+// X-Forwarded-For to nil also suppresses ReverseProxy's automatic
+// X-Forwarded-For synthesis. When useSavedManagementKey is true,
+// caller-supplied X-Management-Key is also removed so upstream authenticates
+// strictly with the proxy-managed Bearer credential.
 func sanitizeUpstreamProxyHeaders(header http.Header, useSavedManagementKey bool) {
 	if header == nil {
 		return
 	}
-	keepUpgrade := false
 	var connectionValues []string
 	for k, vals := range header {
 		if strings.EqualFold(k, "Connection") {
@@ -266,20 +268,33 @@ func sanitizeUpstreamProxyHeaders(header http.Header, useSavedManagementKey bool
 			if token == "" {
 				continue
 			}
-			if strings.EqualFold(token, "Upgrade") {
-				keepUpgrade = true
-				continue
-			}
 			deleteProxyHeaderCaseInsensitive(header, token)
 		}
 	}
-	deleteProxyHeaderCaseInsensitive(header, "Connection")
-	deleteProxyHeaderCaseInsensitive(header, "Proxy-Connection")
-	if keepUpgrade && strings.TrimSpace(header.Get("Upgrade")) != "" {
-		header.Set("Connection", "Upgrade")
+	for _, name := range []string{
+		"Upgrade",
+		"Connection",
+		"Proxy-Connection",
+		"Keep-Alive",
+		"Te",
+		"Trailer",
+		"Transfer-Encoding",
+		"Expect",
+		"Cookie",
+		"Cookie2",
+		"Forwarded",
+		"X-Real-IP",
+		"X-Url-Scheme",
+		"Front-End-Https",
+	} {
+		deleteProxyHeaderCaseInsensitive(header, name)
 	}
-	deleteProxyHeaderCaseInsensitive(header, "Cookie")
-	deleteProxyHeaderCaseInsensitive(header, "Cookie2")
+	for k := range header {
+		if strings.HasPrefix(strings.ToLower(k), "x-forwarded-") {
+			delete(header, k)
+		}
+	}
+	header["X-Forwarded-For"] = nil
 	if useSavedManagementKey {
 		deleteProxyHeaderCaseInsensitive(header, "X-Management-Key")
 	}

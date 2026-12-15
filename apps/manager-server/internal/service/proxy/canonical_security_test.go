@@ -4,18 +4,22 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/http/httputil"
+	"net/textproto"
 	"net/url"
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
-
+	"time"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/adapters/cpaidentityinventory"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/application/identitymutation"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
@@ -1209,23 +1213,1025 @@ func TestV2PluginManagementPathRejectsCaseVariantBuiltinHeadsAndBridgedTraversal
 	}
 }
 
-func TestV2RawUploadStemAppendsJSONAndSanitizerPreservesUpgrade(t *testing.T) {
+func TestV2RawUploadRequiresJSONSuffixAndSanitizerStripsUpgradeAndForwarding(t *testing.T) {
 	rawReq := httptest.NewRequest(http.MethodPost, "/v0/management/auth-files?name=shared", strings.NewReader(`{"type":"codex"}`))
 	rawReq.Header.Set("Content-Type", "application/json")
-	rawMut, err := inspectAuthFileOwnershipMutation(rawReq)
-	if err != nil {
-		t.Fatalf("inspect raw stem upload: %v", err)
+	if _, err := inspectAuthFileOwnershipMutation(rawReq); err == nil {
+		t.Fatal("expected raw upload without .json suffix to be rejected")
 	}
-	if len(rawMut.fileNames) != 1 || rawMut.fileNames[0] != "shared.json" {
-		t.Fatalf("raw stem upload fileNames = %#v, want [\"shared.json\"]", rawMut.fileNames)
+
+	oversized := bytes.Repeat([]byte("a"), int(maxAuthFileMutationRequestBytes)+1)
+	oversizedReq := httptest.NewRequest(http.MethodPost, "/v0/management/auth-files?name=shared.json", bytes.NewReader(oversized))
+	oversizedReq.Header.Set("Content-Type", "application/json")
+	if _, err := inspectAuthFileOwnershipMutation(oversizedReq); !errors.Is(err, errAuthFileMutationBodyTooLarge) {
+		t.Fatalf("oversized raw upload err = %v, want errAuthFileMutationBodyTooLarge", err)
 	}
 
 	hdr := make(http.Header)
 	hdr.Set("Connection", "Upgrade, Authorization")
 	hdr.Set("Upgrade", "websocket")
 	hdr.Set("Authorization", "Bearer caller")
+	hdr.Set("Keep-Alive", "timeout=5")
+	hdr.Set("Te", "trailers")
+	hdr.Set("Trailer", "X-Trailer")
+	hdr.Set("Transfer-Encoding", "chunked")
+	hdr.Set("Expect", "100-continue")
+	hdr.Set("Forwarded", "for=203.0.113.5;proto=https")
+	hdr.Set("X-Real-IP", "203.0.113.5")
+	hdr.Set("X-Url-Scheme", "https")
+	hdr.Set("Front-End-Https", "on")
+	hdr.Set("X-Forwarded-For", "203.0.113.5")
+	hdr.Set("X-Forwarded-Host", "edge.example")
+	hdr.Set("X-Forwarded-Proto", "https")
+	hdr.Set("X-Forwarded-Custom", "value")
 	sanitizeUpstreamProxyHeaders(hdr, true)
-	if hdr.Get("Connection") != "Upgrade" || hdr.Get("Upgrade") != "websocket" || hdr.Get("Authorization") != "" {
-		t.Fatalf("sanitized upgrade headers = %#v, want Connection=Upgrade & Upgrade=websocket", hdr)
+	for _, stripped := range []string{
+		"Connection", "Upgrade", "Authorization", "Keep-Alive", "Te", "Trailer",
+		"Transfer-Encoding", "Expect", "Forwarded", "X-Real-IP", "X-Url-Scheme",
+		"Front-End-Https", "X-Forwarded-For", "X-Forwarded-Host",
+		"X-Forwarded-Proto", "X-Forwarded-Custom",
+	} {
+		if got := hdr.Get(stripped); got != "" {
+			t.Fatalf("header %s survived sanitization: %q", stripped, got)
+		}
 	}
+	if vals, ok := hdr["X-Forwarded-For"]; !ok || vals != nil {
+		t.Fatalf("X-Forwarded-For sentinel = (ok=%v, vals=%#v), want (true, nil)", ok, vals)
+	}
+}
+
+func TestV2ProxyEnforcesProtocolHardeningAcrossManagementPluginAndModelList(t *testing.T) {
+	const savedMgmtKey = "synth-v2-proto-mgmt-key"
+	type observedOutbound struct {
+		upgrade       string
+		connection    string
+		te            string
+		trailer       string
+		expect        string
+		referer       string
+		forwarded     string
+		xRealIP       string
+		xUrlScheme    string
+		frontEndHTTPS string
+		xffPresent    bool
+		xFwdAny       bool
+	}
+	var lastOut atomic.Value
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, xffPresent := r.Header["X-Forwarded-For"]
+		xFwdAny := false
+		for k := range r.Header {
+			if strings.HasPrefix(strings.ToLower(k), "x-forwarded-") {
+				xFwdAny = true
+				break
+			}
+		}
+		lastOut.Store(observedOutbound{
+			upgrade:       r.Header.Get("Upgrade"),
+			connection:    r.Header.Get("Connection"),
+			te:            r.Header.Get("Te"),
+			trailer:       r.Header.Get("Trailer"),
+			expect:        r.Header.Get("Expect"),
+			referer:       r.Header.Get("Referer"),
+			forwarded:     r.Header.Get("Forwarded"),
+			xRealIP:       r.Header.Get("X-Real-IP"),
+			xUrlScheme:    r.Header.Get("X-Url-Scheme"),
+			frontEndHTTPS: r.Header.Get("Front-End-Https"),
+			xffPresent:    xffPresent,
+			xFwdAny:       xFwdAny,
+		})
+
+		mode := r.URL.Query().Get("mode")
+		switch {
+		case mode == "unsolicited-101" || strings.Contains(r.URL.Path, "unsolicited-101") || r.URL.Path == "/v0/management/auth-files":
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				http.Error(w, "no hijack", http.StatusInternalServerError)
+				return
+			}
+			conn, buf, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_, _ = buf.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+			_ = buf.Flush()
+		case mode == "early-hints" || strings.Contains(r.URL.Path, "early-hints"):
+			w.Header().Add("Link", "</early.js>; rel=preload")
+			w.Header().Set("X-Early-Hint", "must-not-leak")
+			w.WriteHeader(http.StatusEarlyHints)
+			w.Header().Del("Link")
+			w.Header().Del("X-Early-Hint")
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Add("Vary", "Origin, Accept-Encoding")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case mode == "trailers" || strings.Contains(r.URL.Path, "trailers"):
+			w.Header().Set("Trailer", "Set-Cookie, X-Plugin-Trailer")
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("<h1>plugin</h1>"))
+			w.Header().Set("Set-Cookie", "planted=1; Path=/")
+			w.Header().Set("X-Plugin-Trailer", "drop-me")
+			w.Header().Set(http.TrailerPrefix+"X-Unannounced-Trailer", "drop-me-too")
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	t.Cleanup(upstream.Close)
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "proto-hardening.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ctx := context.Background()
+	if err := st.SaveSetup(ctx, store.Setup{
+		CPAUpstreamURL: upstream.URL,
+		ManagementKey:  savedMgmtKey,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	svc := New(managerconfig.New(config.Config{}, st, nil), st)
+	writeErr := func(w http.ResponseWriter, status int, err error) {
+		http.Error(w, err.Error(), status)
+	}
+	methodNotAllowed := func(w http.ResponseWriter) {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-CPAMP-Route-Owner", "manager")
+		w.Header().Add("Vary", "Origin")
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/v0/resource/plugins/"):
+			svc.ProxyPluginResourceWithCallerAuth(w, r, writeErr)
+		case strings.HasPrefix(r.URL.Path, "/v0/management/codex-invite/caller/"):
+			svc.ProxyPluginManagementWithCallerAuth(w, r, writeErr)
+		case strings.HasPrefix(r.URL.Path, "/v0/management/codex-invite/"):
+			svc.ProxyPluginManagement(w, r, writeErr)
+		case r.URL.Path == "/v1/models":
+			svc.ProxyModelList(w, r, writeErr, methodNotAllowed)
+		default:
+			svc.ProxyManagement(w, r, writeErr)
+		}
+	})
+	frontend := httptest.NewServer(mux)
+	t.Cleanup(frontend.Close)
+
+	t.Run("strips_upgrade_forwarding_and_referer_outbound", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			path        string
+			auth        string
+			wantReferer string
+		}{
+			{"management", "/v0/management/config", "", "https://console.example/secret-prefix/settings"},
+			{"plugin_management", "/v0/management/codex-invite/status", "", ""},
+			{"plugin_management_caller_auth", "/v0/management/codex-invite/caller/status", "Bearer " + savedMgmtKey, ""},
+			{"plugin_resource", "/v0/resource/plugins/demo/index.html", "", ""},
+			{"model_list", "/v1/models", "", "https://console.example/secret-prefix/settings"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				req, err := http.NewRequest(http.MethodGet, frontend.URL+tc.path, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("Connection", "Upgrade")
+				req.Header.Set("Upgrade", "websocket")
+				req.Header.Set("Te", "trailers")
+				req.Header.Set("Trailer", "X-Req-Trailer")
+				req.Header.Set("Expect", "100-continue")
+				req.Header.Set("Referer", "https://console.example/secret-prefix/settings")
+				req.Header.Set("Forwarded", "for=203.0.113.10;proto=https")
+				req.Header.Set("X-Real-IP", "203.0.113.10")
+				req.Header.Set("X-Url-Scheme", "https")
+				req.Header.Set("Front-End-Https", "on")
+				req.Header.Set("X-Forwarded-For", "203.0.113.10")
+				req.Header.Set("X-Forwarded-Host", "evil.example")
+				req.Header.Set("X-Forwarded-Proto", "https")
+				if strings.HasPrefix(tc.path, "/v0/resource/plugins/") {
+					req.Header.Set("Sec-Fetch-Site", "cross-site")
+				}
+				if tc.auth != "" {
+					req.Header.Set("Authorization", tc.auth)
+				}
+				resp, err := frontend.Client().Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("status=%d, want 200", resp.StatusCode)
+				}
+				got := lastOut.Load().(observedOutbound)
+				if got.upgrade != "" || got.connection != "" || got.te != "" || got.trailer != "" || got.expect != "" {
+					t.Fatalf("hop/upgrade headers leaked upstream: %#v", got)
+				}
+				if got.forwarded != "" || got.xRealIP != "" || got.xUrlScheme != "" || got.frontEndHTTPS != "" || got.xffPresent || got.xFwdAny {
+					t.Fatalf("forwarding headers leaked upstream: %#v", got)
+				}
+				if got.referer != tc.wantReferer {
+					t.Fatalf("upstream Referer=%q, want %q", got.referer, tc.wantReferer)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects_unsolicited_101_and_rolls_back_revoked_ownership", func(t *testing.T) {
+		for _, target := range []string{
+			"/v0/resource/plugins/demo/unsolicited-101",
+			"/v0/management/unsolicited-101",
+			"/v0/management/codex-invite/unsolicited-101",
+			"/v1/models?mode=unsolicited-101",
+		} {
+			req, err := http.NewRequest(http.MethodGet, frontend.URL+target, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.HasPrefix(target, "/v0/resource/plugins/") {
+				req.Header.Set("Sec-Fetch-Site", "cross-site")
+			}
+			resp, err := frontend.Client().Do(req)
+			if err != nil {
+				t.Fatalf("GET %s: %v", target, err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusBadGateway {
+				t.Fatalf("GET %s status=%d, want 502", target, resp.StatusCode)
+			}
+		}
+
+		if err := st.UpsertCodexInspectionDisableOwnership(ctx, store.CodexInspectionDisableOwnership{
+			FileName: "rollback-101.json",
+			Provider: "codex",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		delReq, err := http.NewRequest(http.MethodDelete, frontend.URL+"/v0/management/auth-files?name=rollback-101.json", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		delResp, err := frontend.Client().Do(delReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = delResp.Body.Close()
+		if delResp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("DELETE on 101 status=%d, want 502", delResp.StatusCode)
+		}
+		owners, err := st.ListCodexInspectionDisableOwnership(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(owners) != 1 || owners[0].FileName != "rollback-101.json" {
+			t.Fatalf("expected ownership restored after 101 rejection, got %#v", owners)
+		}
+	})
+
+	t.Run("drops_103_early_hints_without_clearing_outer_headers_or_leaking_hints", func(t *testing.T) {
+		for _, target := range []string{
+			"/v0/resource/plugins/demo/early-hints",
+			"/v0/management/early-hints",
+			"/v1/models?mode=early-hints",
+		} {
+			var got1xx atomic.Int32
+			trace := &httptrace.ClientTrace{
+				Got1xxResponse: func(_ int, _ textproto.MIMEHeader) error {
+					got1xx.Add(1)
+					return nil
+				},
+			}
+			req, err := http.NewRequestWithContext(httptrace.WithClientTrace(context.Background(), trace),
+				http.MethodGet, frontend.URL+target, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.HasPrefix(target, "/v0/resource/plugins/") {
+				req.Header.Set("Sec-Fetch-Site", "cross-site")
+			}
+			resp, err := frontend.Client().Do(req)
+			if err != nil {
+				t.Fatalf("GET %s: %v", target, err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || string(body) != `{"ok":true}` {
+				t.Fatalf("GET %s status=%d body=%q, want 200 ok", target, resp.StatusCode, string(body))
+			}
+			if got1xx.Load() != 0 {
+				t.Fatalf("GET %s emitted %d 1xx responses, want 0", target, got1xx.Load())
+			}
+			if owner := resp.Header.Get("X-CPAMP-Route-Owner"); owner != "manager" {
+				t.Fatalf("GET %s lost outer X-CPAMP-Route-Owner=%q", target, owner)
+			}
+			if resp.Header.Get("Link") != "" || resp.Header.Get("X-Early-Hint") != "" {
+				t.Fatalf("GET %s leaked 103 headers: Link=%q X-Early-Hint=%q", target, resp.Header.Get("Link"), resp.Header.Get("X-Early-Hint"))
+			}
+			varyAll := strings.Join(resp.Header.Values("Vary"), ", ")
+			if strings.Count(strings.ToLower(varyAll), "origin") != 1 || !strings.Contains(strings.ToLower(varyAll), "accept-encoding") {
+				t.Fatalf("GET %s Vary=%q, want single Origin and Accept-Encoding", target, varyAll)
+			}
+		}
+
+		// Verify noInformationalResponseWriter never allows Hijack via interface or ResponseController.
+		rw := newNoInformationalResponseWriter(httptest.NewRecorder())
+		if _, ok := any(rw).(http.Hijacker); ok {
+			t.Fatal("noInformationalResponseWriter must not implement http.Hijacker")
+		}
+		if _, _, err := http.NewResponseController(rw).Hijack(); !errors.Is(err, http.ErrNotSupported) {
+			t.Fatalf("ResponseController.Hijack() err = %v, want http.ErrNotSupported", err)
+		}
+	})
+
+	t.Run("clears_announced_and_unannounced_response_trailers", func(t *testing.T) {
+		for _, target := range []string{
+			"/v0/resource/plugins/demo/trailers",
+			"/v0/management/trailers",
+			"/v1/models?mode=trailers",
+		} {
+			req, err := http.NewRequest(http.MethodGet, frontend.URL+target, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.HasPrefix(target, "/v0/resource/plugins/") {
+				req.Header.Set("Sec-Fetch-Site", "cross-site")
+			}
+			resp, err := frontend.Client().Do(req)
+			if err != nil {
+				t.Fatalf("GET %s: %v", target, err)
+			}
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("GET %s status=%d, want 200", target, resp.StatusCode)
+			}
+			if len(resp.Trailer) != 0 {
+				t.Fatalf("GET %s leaked trailers: %#v", target, resp.Trailer)
+			}
+			if tr := resp.Header.Get("Trailer"); tr != "" {
+				t.Fatalf("GET %s leaked Trailer header: %q", target, tr)
+			}
+			if cookies := resp.Header.Values("Set-Cookie"); len(cookies) != 0 {
+				t.Fatalf("GET %s leaked Set-Cookie: %v", target, cookies)
+			}
+		}
+	})
+}
+
+func TestV2CallerAuthPluginManagementThrottlesEmptyAndInvalidFailures(t *testing.T) {
+	const savedMgmtKey = "synth-v2-caller-auth-saved-key"
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		auth := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if auth == "" {
+			auth = r.Header.Get("X-Management-Key")
+		}
+		if auth != savedMgmtKey {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(upstream.Close)
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "caller-auth-guard.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.SaveSetup(context.Background(), store.Setup{
+		CPAUpstreamURL: upstream.URL,
+		ManagementKey:  savedMgmtKey,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	svc := New(managerconfig.New(config.Config{}, st, nil), st)
+	writeErr := func(w http.ResponseWriter, status int, err error) {
+		http.Error(w, err.Error(), status)
+	}
+
+	// Empty / Connection-stripped credentials hit upstream at most 3 times (401)
+	// and then fail locally with 429 + Connection: close without hitting CPA again.
+	for idx, tc := range []struct {
+		name       string
+		wantStatus int
+		setup      func(*http.Request)
+	}{
+		{"no_headers", http.StatusUnauthorized, func(_ *http.Request) {}},
+		{"blank_bearer", http.StatusUnauthorized, func(r *http.Request) { r.Header.Set("Authorization", "Bearer   ") }},
+		{"connection_strips_auth", http.StatusUnauthorized, func(r *http.Request) {
+			r.Header.Set("Authorization", "Bearer "+savedMgmtKey)
+			r.Header.Set("Connection", "Authorization")
+		}},
+		{"fourth_empty_throttled", http.StatusTooManyRequests, func(_ *http.Request) {}},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/v0/management/codex-invite/invite", strings.NewReader(`{"refresh":true}`))
+		tc.setup(req)
+		rec := httptest.NewRecorder()
+		svc.ProxyPluginManagementWithCallerAuth(rec, req, writeErr)
+		if rec.Code != tc.wantStatus {
+			t.Fatalf("attempt %d (%s) status=%d body=%q, want %d", idx+1, tc.name, rec.Code, rec.Body.String(), tc.wantStatus)
+		}
+		if tc.wantStatus == http.StatusTooManyRequests && rec.Header().Get("Connection") != "close" {
+			t.Fatalf("%s Connection=%q, want close on rejected unread body", tc.name, rec.Header().Get("Connection"))
+		}
+	}
+	if upstreamHits.Load() != 3 {
+		t.Fatalf("empty caller credentials reached upstream %d times, want 3", upstreamHits.Load())
+	}
+
+	// A matching saved key still succeeds while throttled and resets the failure counter.
+	validReq := httptest.NewRequest(http.MethodGet, "/v0/management/codex-invite/status", nil)
+	validReq.Header.Set("X-Management-Key", savedMgmtKey)
+	validRec := httptest.NewRecorder()
+	svc.ProxyPluginManagementWithCallerAuth(validRec, validReq, writeErr)
+	if validRec.Code != http.StatusOK {
+		t.Fatalf("matching caller key status=%d body=%q, want 200", validRec.Code, validRec.Body.String())
+	}
+
+	// Concurrent invalid caller-auth bursts serialize and cap upstream failures at 3.
+	upstreamHits.Store(0)
+	var wg sync.WaitGroup
+	codes := make([]int, 8)
+	for i := range codes {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodGet, "/v0/management/codex-invite/status", nil)
+			req.Header.Set("Authorization", "Bearer wrong-token")
+			rec := httptest.NewRecorder()
+			svc.ProxyPluginManagementWithCallerAuth(rec, req, writeErr)
+			codes[idx] = rec.Code
+		}(i)
+	}
+	wg.Wait()
+	if got := upstreamHits.Load(); got != 3 {
+		t.Fatalf("upstream received %d invalid attempts, want exactly 3", got)
+	}
+	var got401, got429 int
+	for _, code := range codes {
+		switch code {
+		case http.StatusUnauthorized:
+			got401++
+		case http.StatusTooManyRequests:
+			got429++
+		default:
+			t.Fatalf("unexpected status=%d in codes=%v", code, codes)
+		}
+	}
+	if got401 != 3 || got429 != 5 {
+		t.Fatalf("status distribution 401=%d 429=%d, want 3 and 5", got401, got429)
+	}
+
+	// Any saved-key proxy request succeeding with 2xx resets the failure counter.
+	adminRec := httptest.NewRecorder()
+	svc.ProxyManagement(adminRec, httptest.NewRequest(http.MethodGet, "/v0/management/config", nil), writeErr)
+	if adminRec.Code != http.StatusOK {
+		t.Fatalf("saved-key request status=%d, want 200", adminRec.Code)
+	}
+	afterResetReq := httptest.NewRequest(http.MethodGet, "/v0/management/codex-invite/status", nil)
+	afterResetReq.Header.Set("Authorization", "Bearer wrong-again")
+	afterResetRec := httptest.NewRecorder()
+	svc.ProxyPluginManagementWithCallerAuth(afterResetRec, afterResetReq, writeErr)
+	if afterResetRec.Code != http.StatusUnauthorized {
+		t.Fatalf("post-reset invalid status=%d, want 401", afterResetRec.Code)
+	}
+
+	// Saturate throttle again, then verify ProxyPluginResource 200 OK and +31m do NOT reset it, while +3h16m does.
+	var nowMu sync.Mutex
+	currentNow := time.Now()
+	svc.callerAuthGuard.now = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return currentNow
+	}
+	for range 2 {
+		req := httptest.NewRequest(http.MethodGet, "/v0/management/codex-invite/status", nil)
+		req.Header.Set("Authorization", "Bearer wrong-again")
+		rec := httptest.NewRecorder()
+		svc.ProxyPluginManagementWithCallerAuth(rec, req, writeErr)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 while saturating guard, got %d", rec.Code)
+		}
+	}
+	resReq := httptest.NewRequest(http.MethodGet, "http://public.example/v0/resource/plugins/codex-invite/app.js", nil)
+	resReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	resRec := httptest.NewRecorder()
+	svc.ProxyPluginResource(resRec, resReq, writeErr)
+	if resRec.Code != http.StatusOK {
+		t.Fatalf("plugin resource status=%d body=%q, want 200", resRec.Code, resRec.Body.String())
+	}
+	nowMu.Lock()
+	currentNow = currentNow.Add(31 * time.Minute)
+	nowMu.Unlock()
+	stillBlockedRec := httptest.NewRecorder()
+	stillBlockedReq := httptest.NewRequest(http.MethodGet, "/v0/management/codex-invite/status", nil)
+	stillBlockedReq.Header.Set("Authorization", "Bearer wrong-again")
+	svc.ProxyPluginManagementWithCallerAuth(stillBlockedRec, stillBlockedReq, writeErr)
+	if stillBlockedRec.Code != http.StatusTooManyRequests {
+		t.Fatalf("status after plugin resource 200 + 31m = %d, want 429", stillBlockedRec.Code)
+	}
+	nowMu.Lock()
+	currentNow = currentNow.Add(3 * time.Hour)
+	nowMu.Unlock()
+	expiredRec := httptest.NewRecorder()
+	expiredReq := httptest.NewRequest(http.MethodGet, "/v0/management/codex-invite/status", nil)
+	expiredReq.Header.Set("Authorization", "Bearer wrong-again")
+	svc.ProxyPluginManagementWithCallerAuth(expiredRec, expiredReq, writeErr)
+	if expiredRec.Code != http.StatusUnauthorized {
+		t.Fatalf("status after 3h16m expiry = %d, want 401", expiredRec.Code)
+	}
+}
+
+func TestV2UnsupportedContentEncodingRejectsBlankAndMalformedValues(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		hdr  http.Header
+		want bool
+	}{
+		{"absent", http.Header{}, false},
+		{"identity", http.Header{"Content-Encoding": {"identity"}}, false},
+		{"identity_multi", http.Header{"Content-Encoding": {"IDENTITY, identity"}}, false},
+		{"empty_slice", http.Header{"Content-Encoding": {}}, true},
+		{"empty_string", http.Header{"Content-Encoding": {""}}, true},
+		{"whitespace_only", http.Header{"Content-Encoding": {"   "}}, true},
+		{"comma_only", http.Header{"Content-Encoding": {","}}, true},
+		{"trailing_comma", http.Header{"Content-Encoding": {"identity,"}}, true},
+		{"gzip", http.Header{"Content-Encoding": {"gzip"}}, true},
+		{"identity_and_gzip", http.Header{"Content-Encoding": {"identity, gzip"}}, true},
+	} {
+		if got := hasUnsupportedContentEncoding(tc.hdr); got != tc.want {
+			t.Fatalf("%s: hasUnsupportedContentEncoding(%v) = %v, want %v", tc.name, tc.hdr, got, tc.want)
+		}
+	}
+}
+
+func TestV2AuthFileFieldsVerifiedWriteCaseInsensitiveAndGlobalWriteGuards(t *testing.T) {
+	writeErr := func(w http.ResponseWriter, status int, err error) {
+		http.Error(w, err.Error(), status)
+	}
+	methodNotAllowed := func(w http.ResponseWriter) {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+
+	t.Run("patch_fields_enforces_strict_json_size_limit_and_disabled_ownership_revocation", func(t *testing.T) {
+		var patchStatus atomic.Int32
+		patchStatus.Store(http.StatusOK)
+		var lastPatchBody atomic.Value
+		var patchHits atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/v0/management/auth-files":
+				_ = json.NewEncoder(w).Encode([]map[string]any{{
+					"id":         "runtime-1",
+					"name":       "shared.json",
+					"auth_index": "auth-1",
+					"provider":   "codex",
+					"account_id": "acct-1",
+					"account":    "owner@example.com",
+				}})
+			case r.Method == http.MethodPatch && r.URL.Path == "/v0/management/auth-files/fields":
+				patchHits.Add(1)
+				raw, _ := io.ReadAll(r.Body)
+				lastPatchBody.Store(string(raw))
+				w.WriteHeader(int(patchStatus.Load()))
+				_, _ = w.Write([]byte(`{"status":"ok"}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(upstream.Close)
+
+		st, err := store.Open(filepath.Join(t.TempDir(), "fields-hardening.sqlite"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		ctx := context.Background()
+		if err := st.SaveSetup(ctx, store.Setup{CPAUpstreamURL: upstream.URL, ManagementKey: "mgmt"}); err != nil {
+			t.Fatal(err)
+		}
+		svc := New(managerconfig.New(config.Config{}, st, nil), st)
+
+		// Strict JSON rejections (400), oversized legacy body (413), and gzip Content-Encoding (415).
+		for _, tc := range []struct {
+			name        string
+			body        []byte
+			encoding    string
+			wantStatus  int
+		}{
+			{"case_variant_name", []byte(`{"name":"shared.json","Name":"other.json","disabled":false}`), "", http.StatusBadRequest},
+			{"duplicate_name", []byte(`{"name":"shared.json","name":"other.json","disabled":false}`), "", http.StatusBadRequest},
+			{"trailing_token", []byte(`{"name":"shared.json","disabled":false}{"extra":1}`), "", http.StatusBadRequest},
+			{"invalid_utf8", []byte("{\"name\":\"shared.json\",\"note\":\"\xff\"}"), "", http.StatusBadRequest},
+			{"oversized_legacy", append([]byte(`{"name":"shared.json","note":"`), append(bytes.Repeat([]byte("a"), int(maxAuthFileMutationRequestBytes)), []byte(`"}`)...)...), "", http.StatusRequestEntityTooLarge},
+			{"gzip_encoding", []byte(`{"name":"shared.json","disabled":false}`), "gzip", http.StatusUnsupportedMediaType},
+		} {
+			req := httptest.NewRequest(http.MethodPatch, "/v0/management/auth-files/fields", bytes.NewReader(tc.body))
+			if tc.encoding != "" {
+				req.Header.Set("Content-Encoding", tc.encoding)
+			}
+			rec := httptest.NewRecorder()
+			svc.ProxyManagement(rec, req, writeErr)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("%s status=%d body=%q, want %d", tc.name, rec.Code, rec.Body.String(), tc.wantStatus)
+			}
+			if tc.encoding != "" {
+				_, rel, status, acqErr := svc.AcquireRequestAuthFileMutation(httptest.NewRequest(http.MethodPatch, "/v0/management/auth-files/fields", bytes.NewReader(tc.body)))
+				rel()
+				if status != 0 || acqErr != nil {
+					t.Fatalf("unencoded AcquireRequestAuthFileMutation failed: status=%d err=%v", status, acqErr)
+				}
+				encReq := httptest.NewRequest(http.MethodPatch, "/v0/management/auth-files/fields", bytes.NewReader(tc.body))
+				encReq.Header.Set("Content-Encoding", tc.encoding)
+				_, rel2, status2, acqErr2 := svc.AcquireRequestAuthFileMutation(encReq)
+				rel2()
+				if status2 != http.StatusUnsupportedMediaType || acqErr2 == nil {
+					t.Fatalf("encoded AcquireRequestAuthFileMutation status=%d err=%v, want 415", status2, acqErr2)
+				}
+			}
+		}
+		if patchHits.Load() != 0 {
+			t.Fatalf("invalid fields requests reached upstream %d times", patchHits.Load())
+		}
+
+		seedOwnership := func() {
+			if err := st.UpsertCodexInspectionDisableOwnership(ctx, store.CodexInspectionDisableOwnership{
+				FileName:        "shared.json",
+				Provider:        "codex",
+				AuthIndex:       "auth-1",
+				AccountID:       "acct-1",
+				AccountSnapshot: "owner@example.com",
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Legacy fields mutation NOT touching disabled preserves ownership and rewrites selector.
+		seedOwnership()
+		rec := httptest.NewRecorder()
+		svc.ProxyManagement(rec, httptest.NewRequest(http.MethodPatch, "/v0/management/auth-files/fields",
+			strings.NewReader(`{"name":"shared.json","priority":10}`)), writeErr)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("legacy non-disabled fields status=%d body=%q", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(lastPatchBody.Load().(string), `"name":"runtime-1"`) {
+			t.Fatalf("expected rewritten selector runtime-1, got %s", lastPatchBody.Load().(string))
+		}
+		owners, _ := st.ListCodexInspectionDisableOwnership(ctx)
+		if len(owners) != 1 {
+			t.Fatalf("non-disabled legacy fields patch unexpectedly revoked ownership: %#v", owners)
+		}
+
+		// Legacy fields mutation touching disabled revokes ownership on 2xx and rolls back on 500.
+		patchStatus.Store(http.StatusInternalServerError)
+		rec500 := httptest.NewRecorder()
+		svc.ProxyManagement(rec500, httptest.NewRequest(http.MethodPatch, "/v0/management/auth-files/fields",
+			strings.NewReader(`{"name":"shared.json","disabled":false}`)), writeErr)
+		if rec500.Code != http.StatusInternalServerError {
+			t.Fatalf("legacy disabled 500 status=%d", rec500.Code)
+		}
+		owners, _ = st.ListCodexInspectionDisableOwnership(ctx)
+		if len(owners) != 1 {
+			t.Fatalf("expected ownership restored after 500, got %#v", owners)
+		}
+
+		patchStatus.Store(http.StatusOK)
+		recLegacy := httptest.NewRecorder()
+		svc.ProxyManagement(recLegacy, httptest.NewRequest(http.MethodPatch, "/v0/management/auth-files/fields",
+			strings.NewReader(`{"name":"shared.json","DISABLED.nested":false}`)), writeErr)
+		if recLegacy.Code != http.StatusOK {
+			t.Fatalf("legacy disabled fields status=%d body=%q", recLegacy.Code, recLegacy.Body.String())
+		}
+		owners, _ = st.ListCodexInspectionDisableOwnership(ctx)
+		if len(owners) != 0 {
+			t.Fatalf("expected legacy disabled fields patch to revoke ownership, remaining=%#v", owners)
+		}
+
+		// Verified fields mutation touching disabled also revokes ownership on 2xx.
+		seedOwnership()
+		identityJSON, _ := json.Marshal([]map[string]any{{
+			"name":      "shared.json",
+			"runtimeId": "runtime-1",
+			"authIndex": "auth-1",
+			"provider":  "codex",
+			"accountId": "acct-1",
+		}})
+		verReq := httptest.NewRequest(http.MethodPatch, "/v0/management/auth-files/fields",
+			strings.NewReader(`{"name":"shared.json","disabled":false}`))
+		verReq.Header.Set(authFileMutationIdentityHeader, url.QueryEscape(string(identityJSON)))
+		verRec := httptest.NewRecorder()
+		svc.ProxyManagement(verRec, verReq, writeErr)
+		if verRec.Code != http.StatusOK {
+			t.Fatalf("verified disabled fields status=%d body=%q", verRec.Code, verRec.Body.String())
+		}
+		owners, _ = st.ListCodexInspectionDisableOwnership(ctx)
+		if len(owners) != 0 {
+			t.Fatalf("expected verified disabled fields patch to revoke ownership, remaining=%#v", owners)
+		}
+	})
+
+	t.Run("verified_write_revokes_ownership_when_disabled_changes_and_preserves_when_unchanged", func(t *testing.T) {
+		sourceContent := []byte(`{"type":"codex","disabled":true,"note":"v1"}`)
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/v0/management/auth-files":
+				_ = json.NewEncoder(w).Encode([]map[string]any{{
+					"id":         "runtime-1",
+					"name":       "shared.json",
+					"auth_index": "auth-1",
+					"provider":   "codex",
+					"account_id": "account-1",
+				}})
+			case r.Method == http.MethodGet && r.URL.Path == "/v0/management/auth-files/download":
+				_, _ = w.Write(sourceContent)
+			case r.Method == http.MethodPost && r.URL.Path == "/v0/management/auth-files":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"status":"ok"}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(upstream.Close)
+
+		st, err := store.Open(filepath.Join(t.TempDir(), "verified-write-disabled.sqlite"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		ctx := context.Background()
+		if err := st.SaveSetup(ctx, store.Setup{CPAUpstreamURL: upstream.URL, ManagementKey: "mgmt"}); err != nil {
+			t.Fatal(err)
+		}
+		svc := New(managerconfig.New(config.Config{}, st, nil), st)
+
+		seed := func() {
+			if err := st.UpsertCodexInspectionDisableOwnership(ctx, store.CodexInspectionDisableOwnership{
+				FileName: "shared.json", Provider: "codex", AuthIndex: "auth-1", AccountID: "account-1",
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Preserving disabled ("1" equivalent to true) keeps ownership intact.
+		seed()
+		sameRec := httptest.NewRecorder()
+		svc.ProxyManagement(sameRec, testVerifiedAuthFileWriteRequest(t, "shared.json", sourceContent, []byte(`{"type":"codex","disabled":"1","note":"v2"}`)), writeErr)
+		if sameRec.Code != http.StatusOK {
+			t.Fatalf("verified write unchanged disabled status=%d body=%q", sameRec.Code, sameRec.Body.String())
+		}
+		owners, _ := st.ListCodexInspectionDisableOwnership(ctx)
+		if len(owners) != 1 {
+			t.Fatalf("expected ownership preserved when disabled unchanged, got %#v", owners)
+		}
+
+		// Flipping disabled (multipart & raw JSON) revokes ownership.
+		for _, nextBody := range [][]byte{
+			[]byte(`{"type":"codex","disabled":false,"note":"v2"}`),
+			[]byte(`{"type":"codex","disabled":"0","note":"v2"}`),
+			[]byte(`{"type":"codex","note":"v2"}`),
+			[]byte(`{"type":"codex","disabled":false,"Disabled":false,"note":"v2"}`),
+		} {
+			seed()
+			rec := httptest.NewRecorder()
+			svc.ProxyManagement(rec, testVerifiedAuthFileWriteRequest(t, "shared.json", sourceContent, nextBody), writeErr)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("verified write %s status=%d body=%q", string(nextBody), rec.Code, rec.Body.String())
+			}
+			owners, _ = st.ListCodexInspectionDisableOwnership(ctx)
+			if len(owners) != 0 {
+				t.Fatalf("verified write %s failed to revoke ownership: %#v", string(nextBody), owners)
+			}
+		}
+
+		// Duplicate multipart parts sharing the exact same filename must fail verified-write single-file validation with 400.
+		var dupBuf bytes.Buffer
+		dupWriter := multipart.NewWriter(&dupBuf)
+		for _, partPayload := range [][]byte{
+			[]byte(`{"type":"codex","disabled":true,"note":"v2"}`),
+			[]byte(`{"type":"codex","disabled":false,"note":"smuggled"}`),
+		} {
+			part, err := dupWriter.CreateFormFile("file", "shared.json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := part.Write(partPayload); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := dupWriter.Close(); err != nil {
+			t.Fatal(err)
+		}
+		dupIdentityJSON, _ := json.Marshal([]map[string]any{{
+			"name": "shared.json", "runtimeId": "runtime-1", "authIndex": "auth-1", "provider": "codex", "accountId": "account-1",
+		}})
+		dupReq := httptest.NewRequest(http.MethodPost, "/v0/management/auth-files", bytes.NewReader(dupBuf.Bytes()))
+		dupReq.Header.Set("Content-Type", dupWriter.FormDataContentType())
+		dupReq.Header.Set(authFileWriteIdentitiesHeader, url.QueryEscape(string(dupIdentityJSON)))
+		dupReq.Header.Set(authFileWriteContentSHA256Header, testAuthFileContentSHA256(sourceContent))
+		dupRec := httptest.NewRecorder()
+		svc.ProxyManagement(dupRec, dupReq, writeErr)
+		if dupRec.Code != http.StatusBadRequest {
+			t.Fatalf("duplicate same-filename multipart verified write status=%d body=%q, want 400", dupRec.Code, dupRec.Body.String())
+		}
+
+		// Raw JSON verified write flipping disabled also revokes ownership.
+		seed()
+		identityJSON, _ := json.Marshal([]map[string]any{{
+			"name": "shared.json", "runtimeId": "runtime-1", "authIndex": "auth-1", "provider": "codex", "accountId": "account-1",
+		}})
+		rawReq := httptest.NewRequest(http.MethodPost, "/v0/management/auth-files?name=shared.json",
+			strings.NewReader(`{"type":"codex","disabled":false}`))
+		rawReq.Header.Set("Content-Type", "application/json")
+		rawReq.Header.Set(authFileWriteIdentitiesHeader, url.QueryEscape(string(identityJSON)))
+		rawReq.Header.Set(authFileWriteContentSHA256Header, testAuthFileContentSHA256(sourceContent))
+		rawRec := httptest.NewRecorder()
+		svc.ProxyManagement(rawRec, rawReq, writeErr)
+		if rawRec.Code != http.StatusOK {
+			t.Fatalf("raw verified write status=%d body=%q", rawRec.Code, rawRec.Body.String())
+		}
+		owners, _ = st.ListCodexInspectionDisableOwnership(ctx)
+		if len(owners) != 0 {
+			t.Fatalf("raw verified write failed to revoke ownership: %#v", owners)
+		}
+
+		// Array-form disabled fingerprints detect element-level changes and match equivalent string/bool encodings.
+		arraySource := []byte(`[{"auth_index":"a","disabled":true},{"auth_index":"b"}]`)
+		if !authFileDisabledFingerprintsMatch(arraySource, []byte(`[{"auth_index":"a","disabled":"1"},{"auth_index":"b","disabled":"0"}]`)) {
+			t.Fatal("expected equivalent array disabled fingerprints to match")
+		}
+		if authFileDisabledFingerprintsMatch(arraySource, []byte(`[{"auth_index":"a","disabled":true},{"auth_index":"b","disabled":"true"}]`)) {
+			t.Fatal("expected changed array disabled fingerprint to fail match")
+		}
+		if authFileDisabledFingerprintsMatch(arraySource, []byte(`{"auth_index":"a","disabled":true}`)) {
+			t.Fatal("expected array vs object shape change to fail match")
+		}
+		if !authFileDisabledFingerprintsMatch(arraySource, []byte(`[{"auth_index":"b","disabled":null},{"auth_index":"a","disabled":true}]`)) {
+			t.Fatal("expected reordered array with null disabled (=false) to match by auth_index")
+		}
+		if !authFileDisabledFingerprintsMatch([]byte(`{"type":"codex","Disabled":true}`), []byte(`{"type":"codex","disabled":"t"}`)) {
+			t.Fatal("expected case-insensitive Disabled and strconv.ParseBool 't' to match CPA credential patch semantics")
+		}
+	})
+
+	t.Run("case_insensitive_filename_revokes_ownership_for_apfs_and_windows", func(t *testing.T) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		}))
+		t.Cleanup(upstream.Close)
+
+		st, err := store.Open(filepath.Join(t.TempDir(), "case-insensitive-proxy.sqlite"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		ctx := context.Background()
+		if err := st.SaveSetup(ctx, store.Setup{CPAUpstreamURL: upstream.URL, ManagementKey: "mgmt"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.UpsertCodexInspectionDisableOwnership(ctx, store.CodexInspectionDisableOwnership{
+			FileName: "shared.json", Provider: "codex", AuthIndex: "auth-1", AccountID: "acct-1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		svc := New(managerconfig.New(config.Config{}, st, nil), st)
+
+		req := httptest.NewRequest(http.MethodPost, "/v0/management/auth-files?name=SHARED.JSON", strings.NewReader(`{"type":"codex","disabled":false}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		svc.ProxyManagement(rec, req, writeErr)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("case-variant raw POST status=%d body=%q", rec.Code, rec.Body.String())
+		}
+		owners, _ := st.ListCodexInspectionDisableOwnership(ctx)
+		if len(owners) != 0 {
+			t.Fatalf("expected SHARED.JSON upload to revoke shared.json ownership, got %#v", owners)
+		}
+
+		// Partial-failure responses match physical file names case-insensitively.
+		if err := st.UpsertCodexInspectionDisableOwnership(ctx, store.CodexInspectionDisableOwnership{
+			FileName: "keep.json", Provider: "codex", AuthIndex: "auth-2", AccountID: "acct-2",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		partialResp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"failed":[{"name":"KEEP.JSON"}]}`)),
+		}
+		survived, err := successfulAuthFileOwnershipMutation(partialResp, authFileOwnershipMutation{
+			fileNames: []string{"keep.json"},
+		})
+		if err != nil {
+			t.Fatalf("successfulAuthFileOwnershipMutation: %v", err)
+		}
+		if len(survived.fileNames) != 0 {
+			t.Fatalf("expected KEEP.JSON failure to exclude keep.json, got %#v", survived.fileNames)
+		}
+	})
+
+	t.Run("global_auth_file_write_routes_acquire_lock_and_reject_409_on_pending_delete", func(t *testing.T) {
+		var upstreamHits atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			upstreamHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		}))
+		t.Cleanup(upstream.Close)
+
+		svc, _, st := newCredentialDeleteProxyFixture(t, upstream.URL, "src-1")
+		repo := st.Identities.(ports.CredentialDeleteRepository)
+		if _, err := repo.PrepareCredentialDelete(context.Background(), ports.PrepareCredentialDeleteParams{
+			RuntimeIdentity:           "runtime-1",
+			ObservedRuntimeGeneration: 1,
+			PhysicalName:              "shared.json",
+			SourceAuthIDs:             []string{"src-1"},
+			OwnerInstance:             "process-pending",
+			NowMS:                     2000,
+		}); err != nil {
+			t.Fatalf("prepare pending delete: %v", err)
+		}
+
+		routes := []struct {
+			path   string
+			invoke func(http.ResponseWriter, *http.Request)
+		}{
+			{"/v0/management/auth-files/refresh", func(w http.ResponseWriter, r *http.Request) { svc.ProxyManagement(w, r, writeErr) }},
+			{"/v0/management/vertex/import", func(w http.ResponseWriter, r *http.Request) { svc.ProxyManagement(w, r, writeErr) }},
+			{"/v0/management/oauth-callback", func(w http.ResponseWriter, r *http.Request) { svc.ProxyManagement(w, r, writeErr) }},
+			{"/v8/management/oauth/siwc/bind", func(w http.ResponseWriter, r *http.Request) { svc.ProxyV8OAuth(w, r, writeErr, methodNotAllowed) }},
+			{"/v8/management/oauth/callback", func(w http.ResponseWriter, r *http.Request) { svc.ProxyV8OAuth(w, r, writeErr, methodNotAllowed) }},
+		}
+		for _, tc := range routes {
+			t.Run(tc.path, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(`{"code":"abc"}`))
+				mut, err := inspectAuthFileOwnershipMutation(req)
+				if err != nil {
+					t.Fatalf("inspect %s: %v", tc.path, err)
+				}
+				if keys, all := authFileMutationLockTargets(mut); !all || len(keys) != 0 {
+					t.Fatalf("%s lock targets = %v all=%v, want global lock", tc.path, keys, all)
+				}
+
+				rec := httptest.NewRecorder()
+				tc.invoke(rec, httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(`{"code":"abc"}`)))
+				if rec.Code != http.StatusConflict {
+					t.Fatalf("POST %s status=%d body=%q, want 409", tc.path, rec.Code, rec.Body.String())
+				}
+
+				// Non-identity Content-Encoding fails closed with 415.
+				encReq := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(`{"code":"abc"}`))
+				encReq.Header.Set("Content-Encoding", "gzip")
+				encRec := httptest.NewRecorder()
+				tc.invoke(encRec, encReq)
+				if encRec.Code != http.StatusUnsupportedMediaType {
+					t.Fatalf("POST %s gzip status=%d body=%q, want 415", tc.path, encRec.Code, encRec.Body.String())
+				}
+
+				// Oversized body fails closed with 413.
+				bigReq := httptest.NewRequest(http.MethodPost, tc.path, bytes.NewReader(bytes.Repeat([]byte("x"), int(maxAuthFileMutationRequestBytes)+1)))
+				bigRec := httptest.NewRecorder()
+				tc.invoke(bigRec, bigReq)
+				if bigRec.Code != http.StatusRequestEntityTooLarge {
+					t.Fatalf("POST %s oversized status=%d body=%q, want 413", tc.path, bigRec.Code, bigRec.Body.String())
+				}
+			})
+		}
+		if upstreamHits.Load() != 0 {
+			t.Fatalf("guarded global auth-file write routes reached upstream %d times", upstreamHits.Load())
+		}
+
+		// Verify global lock serialization: while a file lock is held, POST /v0/management/auth-files/refresh waits.
+		releaseFileLock, lockErr := svc.authFileMutations.Acquire(context.Background(), "shared.json")
+		if lockErr != nil {
+			t.Fatalf("acquire file lock: %v", lockErr)
+		}
+		acquiredGlobal := make(chan struct{})
+		go func() {
+			_, rel, status, acqErr := svc.AcquireRequestAuthFileMutation(httptest.NewRequest(http.MethodPost, "/v0/management/auth-files/refresh", strings.NewReader(`{}`)))
+			rel()
+			_ = status
+			_ = acqErr
+			close(acquiredGlobal)
+		}()
+		select {
+		case <-acquiredGlobal:
+			t.Fatal("POST /v0/management/auth-files/refresh ran concurrently with active auth-file mutation lock")
+		case <-time.After(80 * time.Millisecond):
+		}
+		releaseFileLock()
+		select {
+		case <-acquiredGlobal:
+		case <-time.After(2 * time.Second):
+			t.Fatal("POST /v0/management/auth-files/refresh did not resume after file lock release")
+		}
+	})
 }

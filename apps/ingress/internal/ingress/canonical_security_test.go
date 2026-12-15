@@ -1,14 +1,20 @@
 package ingress
 
 import (
+	"bufio"
 	"context"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
+	"net/textproto"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestIngressCanonicalSecurityRejectsMultiEncodedAndMatrixSmuggling(t *testing.T) {
@@ -231,4 +237,273 @@ func TestIngressCanonicalSecurityRejectsMultiEncodedAndMatrixSmuggling(t *testin
 	if got := rotatedClassifier.ClassifyRequest(httptest.NewRequest(http.MethodGet, "/console;other/api/v2/operation", nil)); got != RouteDeny {
 		t.Fatalf("ClassifyRequest(/console;other/api/v2/operation) against retired /console = %v, want RouteDeny", got)
 	}
+}
+
+func TestIngressManagerLegEnforcesProtocolHardeningWhileGatewayAllowsWebSocket(t *testing.T) {
+	var observedUpgrade atomic.Value
+	var observedConnection atomic.Value
+	var observedTe atomic.Value
+	var observedTrailer atomic.Value
+	var observedExpect atomic.Value
+
+	manager := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		observedUpgrade.Store(r.Header.Get("Upgrade"))
+		observedConnection.Store(r.Header.Get("Connection"))
+		observedTe.Store(r.Header.Get("Te"))
+		observedTrailer.Store(r.Header.Get("Trailer"))
+		observedExpect.Store(r.Header.Get("Expect"))
+
+		switch r.URL.Path {
+		case "/cpamp-admin/unsolicited-101", "/v0/resource/plugins/demo/unsolicited-101":
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				http.Error(w, "no hijack", http.StatusInternalServerError)
+				return
+			}
+			conn, buf, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_, _ = buf.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+			_ = buf.Flush()
+		case "/cpamp-admin/early-hints":
+			w.Header().Add("Link", "</early.js>; rel=preload")
+			w.Header().Set("X-Early-Hint", "must-not-leak")
+			w.WriteHeader(http.StatusEarlyHints)
+			w.Header().Del("Link")
+			w.Header().Del("X-Early-Hint")
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Add("Vary", "Accept-Encoding")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/v0/resource/plugins/demo/trailers":
+			w.Header().Set("Trailer", "Set-Cookie, X-Plugin-Trailer")
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("<h1>demo</h1>"))
+			w.Header().Set("Set-Cookie", "planted=1; Path=/")
+			w.Header().Set("X-Plugin-Trailer", "drop-me")
+			w.Header().Set(http.TrailerPrefix+"X-Unannounced", "drop-me-too")
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-CPAMP-Route-Owner", "gateway-spoofed")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		}
+	}))
+	t.Cleanup(manager.Close)
+
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.EqualFold(r.Header.Get("Connection"), "upgrade") && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				http.Error(w, "no hijack", http.StatusInternalServerError)
+				return
+			}
+			conn, buf, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_, _ = buf.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+			_ = buf.Flush()
+			line, err := buf.ReadString('\n')
+			if err == nil {
+				_, _ = buf.WriteString("echo:" + line)
+				_ = buf.Flush()
+			}
+			return
+		}
+		w.Header().Set("X-CPAMP-Route-Owner", "manager-spoofed")
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(gateway.Close)
+
+	managerURL, _ := url.Parse(manager.URL)
+	gatewayURL, _ := url.Parse(gateway.URL)
+	fresh := &FreshRoutes{}
+	handler := NewFreshHandler(fresh, managerURL, gatewayURL, log.New(io.Discard, "", 0), nil)
+	handler.EnableFreshGatewayAdmission(func(context.Context) bool { return true })
+	applyControlState(t, fresh, FreshRouteState{
+		InstallationID:     "inst-proto-1",
+		Generation:         "gen-proto-1",
+		OperationID:        "op-proto-1",
+		Revision:           1,
+		Target:             "/cpamp-admin",
+		InferenceTarget:    "/cpamp-api",
+		SharedEntry:        false,
+		Committed:          true,
+		InferenceCommitted: true,
+	}, http.StatusOK)
+
+	ingressSrv := httptest.NewServer(handler)
+	t.Cleanup(ingressSrv.Close)
+
+	t.Run("manager_strips_upgrade_and_hop_headers_outbound", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, ingressSrv.URL+"/cpamp-admin/api/v2/operation", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Connection", "Upgrade")
+		req.Header.Set("Upgrade", "websocket")
+		req.Header.Set("Te", "trailers")
+		req.Header.Set("Trailer", "X-Client-Trailer")
+		req.Header.Set("Expect", "100-continue")
+		resp, err := ingressSrv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status=%d, want 200", resp.StatusCode)
+		}
+		if got := observedUpgrade.Load().(string); got != "" {
+			t.Fatalf("manager upstream received Upgrade=%q", got)
+		}
+		if got := observedConnection.Load().(string); got != "" {
+			t.Fatalf("manager upstream received Connection=%q", got)
+		}
+		if got := observedTe.Load().(string); got != "" {
+			t.Fatalf("manager upstream received Te=%q", got)
+		}
+		if got := observedTrailer.Load().(string); got != "" {
+			t.Fatalf("manager upstream received Trailer=%q", got)
+		}
+		if got := observedExpect.Load().(string); got != "" {
+			t.Fatalf("manager upstream received Expect=%q", got)
+		}
+	})
+
+	t.Run("manager_rejects_unsolicited_101_with_502", func(t *testing.T) {
+		for _, target := range []string{"/cpamp-admin/unsolicited-101", "/v0/resource/plugins/demo/unsolicited-101"} {
+			resp, err := ingressSrv.Client().Get(ingressSrv.URL + target)
+			if err != nil {
+				t.Fatalf("GET %s: %v", target, err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusBadGateway {
+				t.Fatalf("GET %s status=%d, want 502", target, resp.StatusCode)
+			}
+		}
+	})
+
+	t.Run("manager_drops_103_early_hints_preserving_route_owner_header", func(t *testing.T) {
+		var got1xx atomic.Int32
+		trace := &httptrace.ClientTrace{
+			Got1xxResponse: func(code int, _ textproto.MIMEHeader) error {
+				got1xx.Add(1)
+				return nil
+			},
+		}
+		req, err := http.NewRequestWithContext(httptrace.WithClientTrace(context.Background(), trace),
+			http.MethodGet, ingressSrv.URL+"/cpamp-admin/early-hints", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := ingressSrv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || string(body) != `{"ok":true}` {
+			t.Fatalf("status=%d body=%q, want 200 ok", resp.StatusCode, string(body))
+		}
+		if got1xx.Load() != 0 {
+			t.Fatalf("received %d 1xx responses, want 0", got1xx.Load())
+		}
+		if owner := resp.Header.Get("X-CPAMP-Route-Owner"); owner != "manager" {
+			t.Fatalf("X-CPAMP-Route-Owner=%q, want manager", owner)
+		}
+		if link := resp.Header.Get("Link"); link != "" {
+			t.Fatalf("103 Link header leaked: %q", link)
+		}
+		if hint := resp.Header.Get("X-Early-Hint"); hint != "" {
+			t.Fatalf("103 X-Early-Hint header leaked: %q", hint)
+		}
+	})
+
+	t.Run("manager_clears_announced_and_unannounced_response_trailers", func(t *testing.T) {
+		resp, err := ingressSrv.Client().Get(ingressSrv.URL + "/v0/resource/plugins/demo/trailers")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status=%d, want 200", resp.StatusCode)
+		}
+		if len(resp.Trailer) != 0 {
+			t.Fatalf("manager response trailers survived: %#v", resp.Trailer)
+		}
+		if tr := resp.Header.Get("Trailer"); tr != "" {
+			t.Fatalf("manager Trailer header survived: %q", tr)
+		}
+		if cookies := resp.Header.Values("Set-Cookie"); len(cookies) != 0 {
+			t.Fatalf("trailer Set-Cookie survived in headers: %v", cookies)
+		}
+	})
+
+	t.Run("manager_strips_upstream_route_owner_spoofing", func(t *testing.T) {
+		resp, err := ingressSrv.Client().Get(ingressSrv.URL + "/cpamp-admin/healthz")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if got := resp.Header.Values("X-CPAMP-Route-Owner"); len(got) != 1 || got[0] != "manager" {
+			t.Fatalf("X-CPAMP-Route-Owner = %v, want [manager]", got)
+		}
+	})
+
+	t.Run("gateway_strips_upstream_route_owner_spoofing", func(t *testing.T) {
+		resp, err := ingressSrv.Client().Get(ingressSrv.URL + "/cpamp-api/v1/models")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status=%d, want 200", resp.StatusCode)
+		}
+		if got := resp.Header.Values("X-CPAMP-Route-Owner"); len(got) != 1 || got[0] != "gateway" {
+			t.Fatalf("X-CPAMP-Route-Owner = %v, want [gateway]", got)
+		}
+	})
+
+	t.Run("gateway_websocket_101_upgrade_still_succeeds", func(t *testing.T) {
+		ingressAddr := strings.TrimPrefix(ingressSrv.URL, "http://")
+		conn, err := net.DialTimeout("tcp", ingressAddr, 3*time.Second)
+		if err != nil {
+			t.Fatalf("dial ingress: %v", err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		_, err = io.WriteString(conn, "GET /cpamp-api/v1/responses HTTP/1.1\r\nHost: public.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+		if err != nil {
+			t.Fatalf("write upgrade request: %v", err)
+		}
+		reader := bufio.NewReader(conn)
+		statusLine, err := reader.ReadString('\n')
+		if err != nil || !strings.Contains(statusLine, "101 Switching Protocols") {
+			t.Fatalf("gateway upgrade status=%q err=%v, want 101 Switching Protocols", statusLine, err)
+		}
+		for {
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				t.Fatalf("read upgrade headers: %v", err)
+			}
+			if line == "\r\n" {
+				break
+			}
+		}
+		if _, err := io.WriteString(conn, "ping\n"); err != nil {
+			t.Fatalf("write upgraded frame: %v", err)
+		}
+		reply, err := reader.ReadString('\n')
+		if err != nil || reply != "echo:ping\n" {
+			t.Fatalf("upgraded echo reply=%q err=%v, want echo:ping", reply, err)
+		}
+	})
 }

@@ -2,6 +2,7 @@ package ingress
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log"
 	"mime"
@@ -99,7 +100,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if h.handleLegacyEntry(w, r) {
 			return
 		}
-		h.manager.ServeHTTP(w, r)
+		h.manager.ServeHTTP(newNoInformationalResponseWriter(w), r)
 	case RouteDeny:
 		// Retired/ambiguous Control ownership is denied at the transport edge;
 		// do not forward Manager/Admin-looking credentials to either upstream.
@@ -528,7 +529,7 @@ func newReverseProxy(target *url.URL, logger *log.Logger, stripCookies bool) *ht
 	transport.IdleConnTimeout = 90 * time.Second
 	transport.ExpectContinueTimeout = time.Second
 
-	return &httputil.ReverseProxy{
+	proxy := &httputil.ReverseProxy{
 		Rewrite: func(request *httputil.ProxyRequest) {
 			outerPlainHTTP := request.In.TLS == nil && outerForwardingConsistentWithPlainHTTP(request.In.Header, request.In.Host)
 			clearForwardingHeaders(request.Out.Header)
@@ -538,6 +539,13 @@ func newReverseProxy(target *url.URL, logger *log.Logger, stripCookies bool) *ht
 				// cookies intact on the Ingress -> Manager leg.
 				request.Out.Header.Del("Cookie")
 				request.Out.Header.Del("Cookie2")
+			} else {
+				// Manager routes never upgrade protocols or carry hop-by-hop
+				// trailer/expect directives.
+				for _, name := range []string{"Upgrade", "Connection", "Te", "Trailer", "Expect"} {
+					deleteHeaderCaseInsensitive(request.Out.Header, name)
+				}
+				request.Out.Trailer = nil
 			}
 			request.SetURL(target)
 			request.Out.Host = request.In.Host
@@ -562,6 +570,39 @@ func newReverseProxy(target *url.URL, logger *log.Logger, stripCookies bool) *ht
 			http.Error(w, "upstream unavailable", http.StatusBadGateway)
 		},
 	}
+	if !stripCookies {
+		proxy.ModifyResponse = func(res *http.Response) error {
+			if res == nil || res.StatusCode < http.StatusOK {
+				return errors.New("upstream returned unexpected informational status")
+			}
+			for headerName := range res.Header {
+				if strings.EqualFold(headerName, "X-CPAMP-Route-Owner") {
+					delete(res.Header, headerName)
+				}
+			}
+			res.Header.Del("Trailer")
+			res.Trailer = nil
+			if res.Body != nil {
+				res.Body = &trailerClearingBody{
+					ReadCloser: res.Body,
+					res:        res,
+				}
+			}
+			return nil
+		}
+	} else {
+		proxy.ModifyResponse = func(res *http.Response) error {
+			if res != nil {
+				for headerName := range res.Header {
+					if strings.EqualFold(headerName, "X-CPAMP-Route-Owner") {
+						delete(res.Header, headerName)
+					}
+				}
+			}
+			return nil
+		}
+	}
+	return proxy
 }
 
 func clearForwardingHeaders(header http.Header) {
@@ -592,4 +633,135 @@ func (p *bufferPool) Put(buffer []byte) {
 		return
 	}
 	p.pool.Put(buffer[:proxyBufferSize])
+}
+
+func deleteHeaderCaseInsensitive(header http.Header, name string) {
+	if header == nil {
+		return
+	}
+	header.Del(name)
+	for k := range header {
+		if strings.EqualFold(k, name) {
+			delete(header, k)
+		}
+	}
+}
+
+type trailerClearingBody struct {
+	io.ReadCloser
+	res *http.Response
+}
+
+func (b *trailerClearingBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && b.res != nil {
+		b.res.Trailer = nil
+	}
+	return n, err
+}
+
+func (b *trailerClearingBody) Close() error {
+	err := b.ReadCloser.Close()
+	if b.res != nil {
+		b.res.Trailer = nil
+	}
+	return err
+}
+
+type noInformationalResponseWriter struct {
+	dst       http.ResponseWriter
+	staged    http.Header
+	committed bool
+}
+
+func newNoInformationalResponseWriter(dst http.ResponseWriter) *noInformationalResponseWriter {
+	return &noInformationalResponseWriter{
+		dst:    dst,
+		staged: make(http.Header),
+	}
+}
+
+func (w *noInformationalResponseWriter) Header() http.Header {
+	if w.committed {
+		return w.dst.Header()
+	}
+	return w.staged
+}
+
+func (w *noInformationalResponseWriter) WriteHeader(code int) {
+	if w.committed {
+		return
+	}
+	if code >= 100 && code < 200 {
+		clear(w.staged)
+		return
+	}
+	mergeStagedResponseHeaders(w.dst.Header(), w.staged)
+	w.committed = true
+	w.dst.WriteHeader(code)
+}
+
+func (w *noInformationalResponseWriter) Write(p []byte) (int, error) {
+	if !w.committed {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.dst.Write(p)
+}
+
+func (w *noInformationalResponseWriter) Flush() {
+	if !w.committed {
+		w.WriteHeader(http.StatusOK)
+	}
+	_ = http.NewResponseController(w.dst).Flush()
+}
+
+func (w *noInformationalResponseWriter) SetReadDeadline(deadline time.Time) error {
+	return http.NewResponseController(w.dst).SetReadDeadline(deadline)
+}
+
+func (w *noInformationalResponseWriter) SetWriteDeadline(deadline time.Time) error {
+	return http.NewResponseController(w.dst).SetWriteDeadline(deadline)
+}
+
+func (w *noInformationalResponseWriter) EnableFullDuplex() error {
+	return http.NewResponseController(w.dst).EnableFullDuplex()
+}
+
+func mergeStagedResponseHeaders(dst, staged http.Header) {
+	if dst == nil || len(staged) == 0 {
+		return
+	}
+	seenVary := make(map[string]struct{})
+	for _, raw := range dst.Values("Vary") {
+		for _, part := range strings.Split(raw, ",") {
+			token := strings.ToLower(strings.TrimSpace(part))
+			if token != "" {
+				seenVary[token] = struct{}{}
+			}
+		}
+	}
+	for k, vals := range staged {
+		if strings.EqualFold(k, "Vary") {
+			for _, raw := range vals {
+				var kept []string
+				for _, part := range strings.Split(raw, ",") {
+					trimmed := strings.TrimSpace(part)
+					if trimmed == "" {
+						continue
+					}
+					lower := strings.ToLower(trimmed)
+					if _, exists := seenVary[lower]; exists {
+						continue
+					}
+					seenVary[lower] = struct{}{}
+					kept = append(kept, trimmed)
+				}
+				if len(kept) > 0 {
+					dst.Add("Vary", strings.Join(kept, ", "))
+				}
+			}
+			continue
+		}
+		dst[k] = append([]string(nil), vals...)
+	}
 }
