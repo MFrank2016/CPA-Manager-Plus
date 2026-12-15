@@ -2,10 +2,14 @@ package middleware
 
 import (
 	"bufio"
+	"errors"
 	"net"
 	"net/http"
+	"reflect"
 	"sync"
 )
+
+const maxResponseWriterUnwrapDepth = 64
 
 const (
 	RobotsTagHeader  = "X-Robots-Tag"
@@ -30,15 +34,13 @@ func NoIndex(next http.Handler) http.Handler {
 			next.ServeHTTP(nil, r)
 			return
 		}
-		if _, alreadyWrapped := w.(*noIndexResponseWriter); alreadyWrapped {
+		if hasNoIndexWriter(w) {
 			next.ServeHTTP(w, r)
 			return
 		}
 		nw := &noIndexResponseWriter{ResponseWriter: w}
 		next.ServeHTTP(nw, r)
-		if nw.markCommittedIfUnwritten() {
-			SetNoIndexHeader(w)
-		}
+		nw.commitIfUnwritten()
 	})
 }
 
@@ -49,18 +51,18 @@ type noIndexResponseWriter struct {
 }
 
 func (w *noIndexResponseWriter) WriteHeader(statusCode int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if statusCode >= 100 && statusCode < http.StatusOK && statusCode != http.StatusSwitchingProtocols {
-		w.ResponseWriter.WriteHeader(statusCode)
+		if !w.committed {
+			w.ResponseWriter.WriteHeader(statusCode)
+		}
 		return
 	}
-	w.mu.Lock()
 	if w.committed {
-		w.mu.Unlock()
 		return
 	}
 	w.committed = true
-	w.mu.Unlock()
-
 	if statusCode != http.StatusSwitchingProtocols {
 		SetNoIndexHeader(w.ResponseWriter)
 	}
@@ -70,12 +72,12 @@ func (w *noIndexResponseWriter) WriteHeader(statusCode int) {
 func (w *noIndexResponseWriter) Write(body []byte) (int, error) {
 	w.mu.Lock()
 	if !w.committed {
+		defer w.mu.Unlock()
 		w.committed = true
-		w.mu.Unlock()
 		SetNoIndexHeader(w.ResponseWriter)
-	} else {
-		w.mu.Unlock()
+		return w.ResponseWriter.Write(body)
 	}
+	w.mu.Unlock()
 	return w.ResponseWriter.Write(body)
 }
 
@@ -88,38 +90,99 @@ func (w *noIndexResponseWriter) Flush() {
 }
 
 func (w *noIndexResponseWriter) FlushError() error {
-	if !supportsNoIndexFlush(w.ResponseWriter) {
+	w.mu.Lock()
+	if w.committed || !supportsNoIndexFlush(w.ResponseWriter) {
+		w.mu.Unlock()
 		return http.NewResponseController(w.ResponseWriter).Flush()
 	}
-	w.mu.Lock()
-	if !w.committed {
-		w.committed = true
-		w.mu.Unlock()
-		SetNoIndexHeader(w.ResponseWriter)
-	} else {
-		w.mu.Unlock()
+	defer w.mu.Unlock()
+	header := w.ResponseWriter.Header()
+	prev, hadPrev := cloneRobotsTagHeader(header)
+	SetNoIndexHeader(w.ResponseWriter)
+	err := http.NewResponseController(w.ResponseWriter).Flush()
+	if errors.Is(err, http.ErrNotSupported) {
+		restoreRobotsTagHeader(header, prev, hadPrev)
+		return err
 	}
-	return http.NewResponseController(w.ResponseWriter).Flush()
+	w.committed = true
+	return err
 }
 
 func (w *noIndexResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	conn, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
 	if err == nil {
-		w.mu.Lock()
 		w.committed = true
-		w.mu.Unlock()
 	}
 	return conn, rw, err
 }
 
-func (w *noIndexResponseWriter) markCommittedIfUnwritten() bool {
+func (w *noIndexResponseWriter) commitIfUnwritten() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.committed {
-		return false
+		return
 	}
 	w.committed = true
-	return true
+	SetNoIndexHeader(w.ResponseWriter)
+}
+
+func cloneRobotsTagHeader(header http.Header) ([]string, bool) {
+	if header == nil {
+		return nil, false
+	}
+	vals, ok := header[RobotsTagHeader]
+	if !ok {
+		return nil, false
+	}
+	return append([]string(nil), vals...), true
+}
+
+func restoreRobotsTagHeader(header http.Header, prev []string, hadPrev bool) {
+	if header == nil {
+		return
+	}
+	if hadPrev {
+		header[RobotsTagHeader] = prev
+		return
+	}
+	header.Del(RobotsTagHeader)
+}
+
+func sameResponseWriter(a, b http.ResponseWriter) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	if va.Type() != vb.Type() || !va.Comparable() || !vb.Comparable() {
+		return false
+	}
+	return a == b
+}
+
+func hasNoIndexWriter(w http.ResponseWriter) bool {
+	type unwrapper interface {
+		Unwrap() http.ResponseWriter
+	}
+	for range maxResponseWriterUnwrapDepth {
+		if w == nil {
+			return false
+		}
+		if _, ok := w.(*noIndexResponseWriter); ok {
+			return true
+		}
+		u, ok := w.(unwrapper)
+		if !ok {
+			return false
+		}
+		next := u.Unwrap()
+		if next == nil || sameResponseWriter(next, w) {
+			return false
+		}
+		w = next
+	}
+	return false
 }
 
 func supportsNoIndexFlush(w http.ResponseWriter) bool {
@@ -129,22 +192,28 @@ func supportsNoIndexFlush(w http.ResponseWriter) bool {
 	type unwrapper interface {
 		Unwrap() http.ResponseWriter
 	}
-	for w != nil {
-		if _, ok := w.(flushErrorer); ok {
-			return true
-		}
-		if _, ok := w.(http.Flusher); ok {
-			return true
-		}
-		u, ok := w.(unwrapper)
+	if w == nil {
+		return false
+	}
+	cur := w
+	for range maxResponseWriterUnwrapDepth {
+		u, ok := cur.(unwrapper)
 		if !ok {
-			return false
+			if _, ok := cur.(flushErrorer); ok {
+				return true
+			}
+			_, ok := cur.(http.Flusher)
+			return ok
 		}
 		next := u.Unwrap()
-		if next == nil || next == w {
-			return false
+		if next == nil || sameResponseWriter(next, cur) {
+			if _, ok := cur.(flushErrorer); ok {
+				return true
+			}
+			_, ok := cur.(http.Flusher)
+			return ok
 		}
-		w = next
+		cur = next
 	}
 	return false
 }
