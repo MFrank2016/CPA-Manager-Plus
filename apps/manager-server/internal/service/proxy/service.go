@@ -484,7 +484,11 @@ func (s *Service) proxyWithResponseHook(w http.ResponseWriter, r *http.Request, 
 	if rewritePluginOrigin {
 		var bodyErr error
 		if isPluginResource || (r.URL != nil && IsCPAPluginResourcePath(r.URL.Path)) {
-			bodyErr = enforcePluginResourceBodyLimit(r)
+			if r != nil && hasUnsupportedPluginContentEncoding(r.Header) {
+				bodyErr = errUnsupportedPluginContentEncoding
+			} else {
+				bodyErr = enforcePluginResourceBodyLimit(r)
+			}
 		} else if !useSavedManagementKey {
 			if r != nil && hasUnsupportedPluginContentEncoding(r.Header) {
 				bodyErr = errUnsupportedPluginContentEncoding
@@ -1813,6 +1817,18 @@ func deletePluginRequestHeaders(header http.Header, names ...string) {
 func hasUnsupportedPluginContentEncoding(header http.Header) bool {
 	if header == nil {
 		return false
+	}
+	for k, values := range header {
+		if !strings.EqualFold(k, "Connection") {
+			continue
+		}
+		for _, raw := range values {
+			for _, part := range strings.Split(raw, ",") {
+				if strings.EqualFold(strings.TrimSpace(part), "Content-Encoding") {
+					return true
+				}
+			}
+		}
 	}
 	for k, values := range header {
 		if !strings.EqualFold(k, "Content-Encoding") {

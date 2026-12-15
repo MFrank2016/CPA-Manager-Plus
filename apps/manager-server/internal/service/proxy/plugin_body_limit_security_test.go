@@ -74,7 +74,7 @@ func newPluginBodyLimitTestServer(t *testing.T) (*Service, *httptest.Server, *at
 	mux.HandleFunc("/v0/management/", func(w http.ResponseWriter, r *http.Request) {
 		svc.ProxyPluginManagementWithCallerAuth(w, r, response.Error)
 	})
-	handler := middleware.RequestLogger(requestbody.Middleware(0, mux))
+	handler := middleware.NoIndex(middleware.Recovery(middleware.RequestLogger(requestbody.Middleware(0, mux))))
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	return svc, server, &upstreamHits, &lastBody, &lastInviteOrigin
@@ -390,7 +390,7 @@ func TestPluginManagementCallerAuthCapsNonJSONWhileAdminStreamsNonJSONAndHTTP2Re
 		svc.ProxyPluginManagementWithCallerAuth(w, r, response.Error)
 	})
 	var h2Conns atomic.Int32
-	h2Server := httptest.NewUnstartedServer(middleware.RequestLogger(requestbody.Middleware(0, adminMux)))
+	h2Server := httptest.NewUnstartedServer(middleware.NoIndex(middleware.Recovery(middleware.RequestLogger(requestbody.Middleware(0, adminMux)))))
 	h2Server.EnableHTTP2 = true
 	h2Server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
 		if state == http.StateNew {
@@ -495,7 +495,7 @@ func newPluginAdminAndCallerAuthTestServer(t *testing.T) (*Service, *httptest.Se
 		}
 		svc.ProxyPluginManagementWithCallerAuth(w, r, response.Error)
 	})
-	server := httptest.NewServer(middleware.RequestLogger(requestbody.Middleware(0, mux)))
+	server := httptest.NewServer(middleware.NoIndex(middleware.Recovery(middleware.RequestLogger(requestbody.Middleware(0, mux)))))
 	t.Cleanup(server.Close)
 	return svc, server, upstream.URL, &upstreamHits, &lastReq
 }
@@ -1247,6 +1247,33 @@ func TestPluginManagementRejectsUnsupportedContentEncodingAndAllowsIdentity(t *t
 			}
 		}
 	}
+	// Plugin resource requests reject non-identity or Connection-nominated Content-Encoding with 415 and zero reads (after Fetch Metadata admission).
+	for _, tc := range []struct {
+		name       string
+		connection string
+		encoding   string
+	}{
+		{"gzip", "", "gzip"},
+		{"connection_nominated_alone", "keep-alive, Content-Encoding", ""},
+		{"connection_nominated_with_identity", "Content-Encoding", "identity"},
+	} {
+		resSpy := &pluginLimitFailOnReadBody{}
+		resRejReq := httptest.NewRequest(http.MethodPost, "/v0/resource/plugins/demo/upload", resSpy)
+		resRejReq.ContentLength = 8 << 20
+		resRejReq.Header.Set("Sec-Fetch-Site", "cross-site")
+		if tc.connection != "" {
+			resRejReq.Header.Set("Connection", tc.connection)
+		}
+		if tc.encoding != "" {
+			resRejReq.Header.Set("Content-Encoding", tc.encoding)
+		}
+		resRejRec := httptest.NewRecorder()
+		svc.ProxyPluginResourceWithCallerAuth(resRejRec, resRejReq, response.Error)
+		if resRejRec.Code != http.StatusUnsupportedMediaType || resSpy.reads.Load() != 0 {
+			t.Fatalf("resource %s fast-reject = (status=%d, reads=%d), want (415, 0)", tc.name, resRejRec.Code, resSpy.reads.Load())
+		}
+	}
+
 
 	if got := upstreamHits.Load(); got != 0 {
 		t.Fatalf("upstreamHits after unsupported Content-Encoding rejections = %d, want 0", got)
@@ -1287,6 +1314,14 @@ func TestPluginManagementRejectsUnsupportedContentEncodingAndAllowsIdentity(t *t
 				t.Fatalf("forwarded JSON = %#v, want %s=%q", decoded, managementOriginJSONField, upstreamURL)
 			}
 		}
+	}
+	resIDReq := httptest.NewRequest(http.MethodPost, "/v0/resource/plugins/demo/upload", bytes.NewReader([]byte("ok")))
+	resIDReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	resIDReq.Header.Set("Content-Encoding", "identity")
+	resIDRec := httptest.NewRecorder()
+	svc.ProxyPluginResourceWithCallerAuth(resIDRec, resIDReq, response.Error)
+	if resIDRec.Code != http.StatusOK {
+		t.Fatalf("resource identity status = %d, want 200", resIDRec.Code)
 	}
 }
 
@@ -1474,7 +1509,7 @@ func TestPluginManagementStripsRequestTrailersAcrossBufferedAndStreamingPaths(t 
 		}
 		svc.ProxyPluginManagementWithCallerAuth(w, r, response.Error)
 	})
-	handler := middleware.RequestLogger(requestbody.Middleware(0, mux))
+	handler := middleware.NoIndex(middleware.Recovery(middleware.RequestLogger(requestbody.Middleware(0, mux))))
 
 	h1Server := httptest.NewServer(handler)
 	t.Cleanup(h1Server.Close)
@@ -1778,7 +1813,7 @@ func TestPluginManagementNonBOMTwoBytePrefixEntersStreamingPassthroughWithoutBlo
 	mux.HandleFunc("/v0/management/", func(w http.ResponseWriter, r *http.Request) {
 		svc.ProxyPluginManagement(w, r, response.Error)
 	})
-	server := httptest.NewServer(middleware.RequestLogger(requestbody.Middleware(0, mux)))
+	server := httptest.NewServer(middleware.NoIndex(middleware.Recovery(middleware.RequestLogger(requestbody.Middleware(0, mux)))))
 	t.Cleanup(server.Close)
 
 	pr, pw := io.Pipe()
