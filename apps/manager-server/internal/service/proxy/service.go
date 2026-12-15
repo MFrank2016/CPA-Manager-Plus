@@ -486,9 +486,13 @@ func (s *Service) proxyWithResponseHook(w http.ResponseWriter, r *http.Request, 
 		if isPluginResource || (r.URL != nil && IsCPAPluginResourcePath(r.URL.Path)) {
 			bodyErr = enforcePluginResourceBodyLimit(r)
 		} else if !useSavedManagementKey {
-			bodyErr = enforcePluginResourceBodyLimit(r)
-			if bodyErr == nil {
-				bodyErr = rewritePluginManagementOriginBody(r, target)
+			if r != nil && hasUnsupportedPluginContentEncoding(r.Header) {
+				bodyErr = errUnsupportedPluginContentEncoding
+			} else {
+				bodyErr = enforcePluginResourceBodyLimit(r)
+				if bodyErr == nil {
+					bodyErr = rewritePluginManagementOriginBody(r, target)
+				}
 			}
 		} else {
 			bodyErr = rewritePluginManagementOriginBody(r, target)
@@ -498,6 +502,8 @@ func (s *Service) proxyWithResponseHook(w http.ResponseWriter, r *http.Request, 
 			status := http.StatusBadRequest
 			if errors.Is(bodyErr, errPluginManagementBodyTooLarge) {
 				status = http.StatusRequestEntityTooLarge
+			} else if errors.Is(bodyErr, errUnsupportedPluginContentEncoding) {
+				status = http.StatusUnsupportedMediaType
 			}
 			writeError(w, status, bodyErr)
 			return
@@ -1788,12 +1794,57 @@ func normalizeFileNames(values []string) []string {
 	return result
 }
 
+var errUnsupportedPluginContentEncoding = errors.New("unsupported content encoding in plugin management request")
+
+func deletePluginRequestHeaders(header http.Header, names ...string) {
+	if header == nil {
+		return
+	}
+	for k := range header {
+		for _, name := range names {
+			if strings.EqualFold(k, name) {
+				delete(header, k)
+				break
+			}
+		}
+	}
+}
+
+func hasUnsupportedPluginContentEncoding(header http.Header) bool {
+	if header == nil {
+		return false
+	}
+	for k, values := range header {
+		if !strings.EqualFold(k, "Content-Encoding") {
+			continue
+		}
+		if len(values) == 0 {
+			return true
+		}
+		for _, value := range values {
+			if strings.TrimSpace(value) == "" {
+				return true
+			}
+			for _, token := range strings.Split(value, ",") {
+				if !strings.EqualFold(strings.TrimSpace(token), "identity") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func restoreRequestBody(r *http.Request, body []byte) {
+	if r == nil {
+		return
+	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	r.ContentLength = int64(len(body))
 	r.TransferEncoding = nil
+	r.Trailer = nil
 	if r.Header != nil {
-		r.Header.Del("Transfer-Encoding")
+		deletePluginRequestHeaders(r.Header, "Transfer-Encoding", "Trailer")
 		r.Header.Set("Content-Length", fmt.Sprintf("%d", len(body)))
 	}
 	r.GetBody = func() (io.ReadCloser, error) {
@@ -1813,6 +1864,10 @@ func closeUnreadProxyBody(w http.ResponseWriter, r *http.Request) {
 
 func enforcePluginResourceBodyLimit(r *http.Request) error {
 	if r == nil || r.Body == nil || r.Body == http.NoBody || (r.ContentLength == 0 && len(r.TransferEncoding) == 0) {
+		if r != nil {
+			r.Trailer = nil
+			deletePluginRequestHeaders(r.Header, "Trailer")
+		}
 		return nil
 	}
 	if r.ContentLength > maxPluginManagementOriginBodyBytes {
@@ -1930,9 +1985,15 @@ func trimPluginJSONWhitespaceAndBOM(raw []byte) []byte {
 }
 
 func rewritePluginManagementOriginBody(r *http.Request, target *url.URL) error {
-	if r == nil || r.Body == nil || r.Body == http.NoBody || target == nil ||
-		(r.URL != nil && IsCPAPluginResourcePath(r.URL.Path)) ||
-		(r.ContentLength == 0 && len(r.TransferEncoding) == 0) {
+	if r == nil || target == nil || (r.URL != nil && IsCPAPluginResourcePath(r.URL.Path)) {
+		return nil
+	}
+	if hasUnsupportedPluginContentEncoding(r.Header) {
+		return errUnsupportedPluginContentEncoding
+	}
+	if r.Body == nil || r.Body == http.NoBody || (r.ContentLength == 0 && len(r.TransferEncoding) == 0) {
+		r.Trailer = nil
+		deletePluginRequestHeaders(r.Header, "Trailer")
 		return nil
 	}
 
@@ -1959,10 +2020,16 @@ func rewritePluginManagementOriginBody(r *http.Request, target *url.URL) error {
 					continue
 				}
 				if !bomChecked && b == 0xef {
-					if len(peeked)-scanIdx < 3 {
+					if rem := len(peeked) - scanIdx; rem == 2 && peeked[scanIdx+1] != 0xbb {
+						bomChecked = true
+						firstByte = b
+						foundNonWS = true
+						break
+					} else if rem < 3 {
 						if !eof {
 							break
 						}
+						bomChecked = true
 						firstByte = b
 						foundNonWS = true
 						break
@@ -2023,6 +2090,15 @@ func rewritePluginManagementOriginBody(r *http.Request, target *url.URL) error {
 		}
 
 		if firstByte != '{' {
+			if eof {
+				if errClose := r.Body.Close(); errClose != nil {
+					return errClose
+				}
+				restoreRequestBody(r, peeked)
+				return nil
+			}
+			r.Trailer = nil
+			deletePluginRequestHeaders(r.Header, "Trailer")
 			origBody := r.Body
 			r.Body = struct {
 				io.Reader
