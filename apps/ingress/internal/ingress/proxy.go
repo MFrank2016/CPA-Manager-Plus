@@ -14,7 +14,18 @@ import (
 	"time"
 )
 
-const proxyBufferSize = 32 << 10
+const (
+	proxyBufferSize  = 32 << 10
+	robotsTagHeader  = "X-Robots-Tag"
+	noIndexRobotsTag = "noindex, nofollow, noarchive, nosnippet"
+)
+
+func setNoIndexHeader(w http.ResponseWriter) {
+	if w == nil {
+		return
+	}
+	w.Header().Set(robotsTagHeader, noIndexRobotsTag)
+}
 
 // PreFreshPosture describes Manager's durable routing posture before Ingress
 // holds a committed Fresh routing projection.
@@ -92,6 +103,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case RouteDeny:
 		// Retired/ambiguous Control ownership is denied at the transport edge;
 		// do not forward Manager/Admin-looking credentials to either upstream.
+		setNoIndexHeader(w)
 		http.NotFound(w, r)
 	default:
 		w.Header().Set("X-CPAMP-Route-Owner", "gateway")
@@ -107,6 +119,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if h.fresh.MatchesInferenceCandidate(r) {
 				stripped, ok := StripInferenceRequest(r, state.InferenceTarget)
 				if !ok {
+					setNoIndexHeader(w)
 					http.NotFound(w, r)
 					return
 				}
@@ -115,6 +128,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				if !state.Committed || !state.InferenceCommitted || h.gatewayAdmission == nil || !h.gatewayAdmission(r.Context()) {
+					setNoIndexHeader(w)
 					http.Error(w, "gateway pending configuration", http.StatusServiceUnavailable)
 					return
 				}
@@ -128,16 +142,19 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					redirectToBootstrapUI(w, r)
 					return
 				}
+				setNoIndexHeader(w)
 				http.Error(w, "gateway pending configuration", http.StatusServiceUnavailable)
 				return
 			}
 			if state.InferenceCommitted || state.InferenceTarget != "" {
+				setNoIndexHeader(w)
 				http.NotFound(w, r)
 				return
 			}
 			// Committed control route without an inference prefix (External mode or
 			// pre-upgrade v2 awaiting one-time inference prefix completion): keep
 			// Gateway strictly closed without forwarding.
+			setNoIndexHeader(w)
 			http.Error(w, "gateway pending configuration", http.StatusServiceUnavailable)
 			return
 		}
@@ -155,6 +172,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
+			setNoIndexHeader(w)
 			http.Error(w, "gateway pending configuration", http.StatusServiceUnavailable)
 			return
 		}
@@ -173,6 +191,7 @@ func (h *Handler) resolvePreFreshPosture(ctx context.Context) PreFreshPosture {
 }
 
 func redirectToBootstrapUI(w http.ResponseWriter, r *http.Request) {
+	setNoIndexHeader(w)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Location", FixedBootstrapUIPath)
@@ -219,9 +238,11 @@ func (h *Handler) handleLegacyEntry(w http.ResponseWriter, r *http.Request) bool
 				redirectToBootstrapUI(w, r)
 				return true
 			}
+			setNoIndexHeader(w)
 			http.Error(w, "gateway pending configuration", http.StatusServiceUnavailable)
 			return true
 		}
+		setNoIndexHeader(w)
 		http.NotFound(w, r)
 		return true
 	}
@@ -235,9 +256,11 @@ func (h *Handler) handleLegacyEntry(w http.ResponseWriter, r *http.Request) bool
 			redirectToBootstrapUI(w, r)
 			return true
 		}
+		setNoIndexHeader(w)
 		http.Error(w, "gateway pending configuration", http.StatusServiceUnavailable)
 		return true
 	}
+	setNoIndexHeader(w)
 	http.NotFound(w, r)
 	return true
 }
@@ -519,12 +542,19 @@ func newReverseProxy(target *url.URL, logger *log.Logger, stripCookies bool) *ht
 				request.Out.Header.Set("X-Url-Scheme", "https")
 			}
 		},
+		ModifyResponse: func(resp *http.Response) error {
+			if resp != nil && resp.StatusCode != http.StatusSwitchingProtocols {
+				resp.Header.Set(robotsTagHeader, noIndexRobotsTag)
+			}
+			return nil
+		},
 		Transport:     transport,
 		FlushInterval: -1,
 		BufferPool:    &bufferPool{},
 		ErrorLog:      logger,
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
 			logger.Printf("upstream request failed: %v", err)
+			setNoIndexHeader(w)
 			http.Error(w, "upstream unavailable", http.StatusBadGateway)
 		},
 	}

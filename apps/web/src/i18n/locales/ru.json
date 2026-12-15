@@ -111,7 +111,7 @@
     "routeUnavailable": "Сервис или проверка Ingress недоступны (503). Активация не подтверждена; восстановите сервис и повторите.",
     "routeRejected": "Авторизация Bootstrap истекла. Выполните cpamp initialize на хосте для нового Handoff.",
     "routeMismatch": "Идентификатор маршрута или запись не прошли проверку. Проверьте исходную установку.",
-    "consoleTitle": "Консоль CPAMP",
+    "consoleTitle": "CPAMP",
     "keyLabel": "Ключ администратора",
     "login": "Войти",
     "loggingIn": "Проверка…",

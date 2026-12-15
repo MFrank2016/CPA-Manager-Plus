@@ -1045,6 +1045,7 @@ func (a *freshApplication) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Connection", "close")
 		w.Header().Set("Cache-Control", "no-store")
+		middleware.SetNoIndexHeader(w)
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
@@ -1089,7 +1090,7 @@ func (a *freshApplication) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// The plugin capability is a claim about the saved connection, so it is
 	// announced only when that connection proves it; a route existing is not a
 	// capability.
-	withSupportPluginHeader(http.HandlerFunc(a.serve), a.supportPluginCapable).ServeHTTP(w, r)
+	middleware.NoIndex(withSupportPluginHeader(http.HandlerFunc(a.serve), a.supportPluginCapable)).ServeHTTP(w, r)
 }
 
 func (a *freshApplication) serve(w http.ResponseWriter, r *http.Request) {

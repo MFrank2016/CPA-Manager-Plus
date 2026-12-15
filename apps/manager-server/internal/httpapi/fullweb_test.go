@@ -10,14 +10,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
 
-	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/routing"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/routing"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 )
 
 func TestBrandResourcesUsePinnedBlobsWithoutAuthorityOrAuthentication(t *testing.T) {
@@ -55,6 +57,9 @@ func TestBrandResourcesUsePinnedBlobsWithoutAuthorityOrAuthentication(t *testing
 				if w.Code != 200 || w.Header().Get("Content-Type") != asset.MIME || w.Header().Get("Cache-Control") != asset.CacheControl || w.Header().Get("Location") != "" {
 					t.Fatal(w.Code, w.Header())
 				}
+				if got, want := w.Header().Values(middleware.RobotsTagHeader), []string{middleware.NoIndexRobotsTag}; !reflect.DeepEqual(got, want) {
+					t.Fatalf("brand %s %s X-Robots-Tag = %v, want %v", method, target, got, want)
+				}
 				if method == "HEAD" && w.Body.Len() != 0 {
 					t.Fatal("HEAD has body")
 				}
@@ -74,6 +79,9 @@ func TestBrandMissingDisabledAndNegativeRequests(t *testing.T) {
 			brandHandler(assets).ServeHTTP(w, r)
 			if w.Code != 404 || w.Header().Get("Location") != "" || strings.Contains(w.Body.String(), "<html") {
 				t.Fatal(w.Code, w.Body.String())
+			}
+			if got, want := w.Header().Values(middleware.RobotsTagHeader), []string{middleware.NoIndexRobotsTag}; !reflect.DeepEqual(got, want) {
+				t.Fatalf("missing brand %s X-Robots-Tag = %v, want %v", p, got, want)
 			}
 		}
 	}

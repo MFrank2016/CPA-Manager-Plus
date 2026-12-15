@@ -5,11 +5,13 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"testing/fstest"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 )
 
 func TestBootstrapSameBuildBoundedStaticGraph(t *testing.T) {
@@ -46,6 +48,9 @@ func TestBootstrapSameBuildBoundedStaticGraph(t *testing.T) {
 			h.ServeHTTP(w, r)
 			if w.Code != tc.status || w.Header().Get("Location") != "" {
 				t.Fatalf("%d %s", w.Code, w.Body.String())
+			}
+			if got, want := w.Header().Values(middleware.RobotsTagHeader), []string{middleware.NoIndexRobotsTag}; !reflect.DeepEqual(got, want) {
+				t.Fatalf("%s %s X-Robots-Tag = %v, want %v", tc.method, tc.path, got, want)
 			}
 			if tc.path == "/ui" && tc.status == 200 && tc.method == "GET" {
 				body := w.Body.String()
