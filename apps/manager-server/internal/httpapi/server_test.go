@@ -10,7 +10,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +22,7 @@ import (
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/requestbody"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
@@ -1349,4 +1353,58 @@ func TestManagerConfigAndCPAUpdateHandlerHardening(t *testing.T) {
 		}
 		assertPromptTCPCloseWithoutSecondResponse(t, patchConn, patchStarted, http.StatusBadRequest, "exactly one of enabled, collector, or retention is required")
 	})
+}
+
+func TestServerResponsesCarrySingleNoIndexRobotsTag(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Add(middleware.RobotsTagHeader, "index, follow")
+		w.Header().Add(middleware.RobotsTagHeader, middleware.NoIndexRobotsTag)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(upstream.Close)
+
+	handler := newTestHandler(t, upstream.URL, true)
+	want := []string{middleware.NoIndexRobotsTag}
+
+	for _, tc := range []struct {
+		name       string
+		method     string
+		path       string
+		authHeader string
+		wantStatus int
+	}{
+		{name: "health", method: http.MethodGet, path: "/health", wantStatus: http.StatusOK},
+		{name: "management panel", method: http.MethodGet, path: "/management.html", wantStatus: http.StatusOK},
+		{name: "brand favicon", method: http.MethodGet, path: "/favicon.ico", wantStatus: http.StatusOK},
+		{name: "brand apple touch icon", method: http.MethodGet, path: "/apple-touch-icon.png", wantStatus: http.StatusOK},
+		{name: "not found", method: http.MethodGet, path: "/nonexistent-path", wantStatus: http.StatusNotFound},
+		{name: "proxied management deduplicates upstream X-Robots-Tag", method: http.MethodGet, path: "/v0/management/config", authHeader: "Bearer " + testutil.AdminKey, wantStatus: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			if tc.authHeader != "" {
+				req.Header.Set("Authorization", tc.authHeader)
+			}
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, req)
+			if rr.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d (body=%s)", rr.Code, tc.wantStatus, rr.Body.String())
+			}
+			if got := rr.Header().Values(middleware.RobotsTagHeader); !reflect.DeepEqual(got, want) {
+				t.Fatalf("X-Robots-Tag = %v, want %v", got, want)
+			}
+		})
+	}
+
+	upstreamURL, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrappedProxy := middleware.NoIndex(httputil.NewSingleHostReverseProxy(upstreamURL))
+	rec := httptest.NewRecorder()
+	wrappedProxy.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if got := rec.Header().Values(middleware.RobotsTagHeader); !reflect.DeepEqual(got, want) {
+		t.Fatalf("wrapped ReverseProxy X-Robots-Tag = %v, want %v", got, want)
+	}
 }

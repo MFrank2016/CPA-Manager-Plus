@@ -111,7 +111,7 @@
     "routeUnavailable": "服务或 Ingress 验证暂不可用（503）。不会宣称激活成功；请恢复服务后重试。",
     "routeRejected": "Bootstrap 授权失效。请在宿主机重新运行 cpamp initialize 获取 Handoff。",
     "routeMismatch": "路由身份或提交状态未通过核验，请检查原安装实例后重试。",
-    "consoleTitle": "CPAMP 控制台",
+    "consoleTitle": "CPAMP",
     "keyLabel": "管理员密钥",
     "login": "登录",
     "loggingIn": "正在验证…",
