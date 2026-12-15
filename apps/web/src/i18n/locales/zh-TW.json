@@ -111,7 +111,7 @@
     "routeUnavailable": "服務或 Ingress 驗證暫不可用（503）。不會宣稱啟用成功；請恢復服務後重試。",
     "routeRejected": "Bootstrap 授權失效。請在主機重新執行 cpamp initialize 取得 Handoff。",
     "routeMismatch": "路由身分或提交狀態未通過核驗，請檢查原安裝實例後重試。",
-    "consoleTitle": "CPAMP 控制台",
+    "consoleTitle": "CPAMP",
     "keyLabel": "管理員金鑰",
     "login": "登入",
     "loggingIn": "正在驗證…",

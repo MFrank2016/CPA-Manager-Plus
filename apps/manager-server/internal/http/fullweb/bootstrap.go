@@ -12,6 +12,7 @@ import (
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/routing"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 )
 
 // BootstrapHandler serves the same Full Web artifact with a bounded loading
@@ -40,6 +41,7 @@ var moduleReference = regexp.MustCompile(`(?:\bfrom\s*|\bimport\s*)["']([^"']+)[
 var cssReference = regexp.MustCompile(`url\(["']?([^"')]+)["']?\)`)
 
 func (h BootstrapHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	middleware.SetNoIndexHeader(w)
 	w.Header().Set("Cache-Control", "no-store")
 	if !routing.CanonicalBootstrapRequest(r) || (r.Method != http.MethodGet && r.Method != http.MethodHead) || h.Dist == nil {
 		http.NotFound(w, r)
@@ -138,6 +140,7 @@ type InitialHandler struct {
 
 func (h InitialHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !routing.ValidControlBasePath(h.Target) || (routing.RoutingSnapshot{State: routing.SnapshotDesiredOnly, DesiredControlBasePath: h.Target}).Validate() != nil {
+		middleware.SetNoIndexHeader(w)
 		http.NotFound(w, r)
 		return
 	}

@@ -111,7 +111,7 @@
     "routeUnavailable": "Service or Ingress verification unavailable (503). Activation is unconfirmed; restore the service and retry.",
     "routeRejected": "Bootstrap authorization expired. Run cpamp initialize on the host for a new Handoff.",
     "routeMismatch": "Routing identity or commit verification failed. Check the original installation and retry.",
-    "consoleTitle": "CPAMP Console",
+    "consoleTitle": "CPAMP",
     "keyLabel": "Admin Key",
     "login": "Log in",
     "loggingIn": "Verifying…",
