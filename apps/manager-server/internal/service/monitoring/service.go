@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/codexquota"
+	usageeventrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageevent"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/pricing"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/usagehourly"
 	monitoringrollup "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/usagemonitoring"
@@ -215,31 +216,52 @@ type Response struct {
 }
 
 type AnalyticsCoverage struct {
-	Scope                           string                   `json:"scope"`
-	Mode                            string                   `json:"mode"`
-	RawComplete                     bool                     `json:"raw_complete"`
-	CoreAggregateUsed               bool                     `json:"core_aggregate_used"`
-	RawEventCount                   int64                    `json:"raw_event_count,omitempty"`
-	RawDeletedEventCount            int64                    `json:"raw_deleted_event_count"`
-	MinDeletedTimestampMS           int64                    `json:"min_deleted_timestamp_ms"`
-	MaxDeletedTimestampMS           int64                    `json:"max_deleted_timestamp_ms"`
-	ComparisonRawEventCount         int64                    `json:"comparison_raw_event_count,omitempty"`
-	ComparisonRawDeletedEventCount  int64                    `json:"comparison_raw_deleted_event_count,omitempty"`
-	ComparisonMinDeletedTimestampMS int64                    `json:"comparison_min_deleted_timestamp_ms,omitempty"`
-	ComparisonMaxDeletedTimestampMS int64                    `json:"comparison_max_deleted_timestamp_ms,omitempty"`
-	AuxiliaryRanges                 []AnalyticsCoverageRange `json:"auxiliary_ranges,omitempty"`
-	FidelityLimitations             []string                 `json:"fidelity_limitations"`
-	PricingUnavailable              bool                     `json:"pricing_unavailable,omitempty"`
-	PricingDegradedReason           string                   `json:"pricing_degraded_reason,omitempty"`
-	PricingDegradedDetail           string                   `json:"pricing_degraded_detail,omitempty"`
-	PricingAffectedFromMS           int64                    `json:"pricing_affected_from_ms,omitempty"`
-	PricingAffectedToMS             int64                    `json:"pricing_affected_to_ms,omitempty"`
-	PricingAffectedModels           []string                 `json:"pricing_affected_models,omitempty"`
-	ComparisonPricingUnavailable    bool                     `json:"comparison_pricing_unavailable,omitempty"`
-	ComparisonDegradedReason        string                   `json:"comparison_degraded_reason,omitempty"`
-	ComparisonDegradedDetail        string                   `json:"comparison_degraded_detail,omitempty"`
-	ComparisonAffectedFromMS        int64                    `json:"comparison_affected_from_ms,omitempty"`
-	ComparisonAffectedToMS          int64                    `json:"comparison_affected_to_ms,omitempty"`
+	Scope                           string `json:"scope"`
+	Mode                            string `json:"mode"`
+	RawComplete                     bool   `json:"raw_complete"`
+	CoreAggregateUsed               bool   `json:"core_aggregate_used"`
+	RawEventCount                   int64  `json:"raw_event_count,omitempty"`
+	RawDeletedEventCount            int64  `json:"raw_deleted_event_count"`
+	MinDeletedTimestampMS           int64  `json:"min_deleted_timestamp_ms"`
+	MaxDeletedTimestampMS           int64  `json:"max_deleted_timestamp_ms"`
+	ComparisonRawEventCount         int64  `json:"comparison_raw_event_count,omitempty"`
+	ComparisonRawDeletedEventCount  int64  `json:"comparison_raw_deleted_event_count,omitempty"`
+	ComparisonMinDeletedTimestampMS int64  `json:"comparison_min_deleted_timestamp_ms,omitempty"`
+	ComparisonMaxDeletedTimestampMS int64  `json:"comparison_max_deleted_timestamp_ms,omitempty"`
+	// ComparisonIncomplete reports whether any day of the comparison window
+	// carries a permanent Upgrade mark, and ComparisonIncompleteDays names each
+	// of them: the previous window is a lower bound too, so it cannot be shown
+	// as a measurement beside an incomplete current range.
+	ComparisonIncomplete     bool                             `json:"comparison_incomplete"`
+	ComparisonIncompleteDays []AnalyticsCoverageIncompleteDay `json:"comparison_incomplete_days,omitempty"`
+	AuxiliaryRanges          []AnalyticsCoverageRange         `json:"auxiliary_ranges,omitempty"`
+	// Incomplete reports whether any day in the requested range carries a
+	// permanent Upgrade mark, and IncompleteDays names each of those days with
+	// its reason. A marked day is a lower bound, not a measurement; an
+	// unmarked range leaves both fields at their zero value. Every auxiliary
+	// range carries its own marks in AuxiliaryRanges.
+	Incomplete                   bool                             `json:"incomplete"`
+	IncompleteDays               []AnalyticsCoverageIncompleteDay `json:"incomplete_days,omitempty"`
+	FidelityLimitations          []string                         `json:"fidelity_limitations"`
+	PricingUnavailable           bool                             `json:"pricing_unavailable,omitempty"`
+	PricingDegradedReason        string                           `json:"pricing_degraded_reason,omitempty"`
+	PricingDegradedDetail        string                           `json:"pricing_degraded_detail,omitempty"`
+	PricingAffectedFromMS        int64                            `json:"pricing_affected_from_ms,omitempty"`
+	PricingAffectedToMS          int64                            `json:"pricing_affected_to_ms,omitempty"`
+	PricingAffectedModels        []string                         `json:"pricing_affected_models,omitempty"`
+	ComparisonPricingUnavailable bool                             `json:"comparison_pricing_unavailable,omitempty"`
+	ComparisonDegradedReason     string                           `json:"comparison_degraded_reason,omitempty"`
+	ComparisonDegradedDetail     string                           `json:"comparison_degraded_detail,omitempty"`
+	ComparisonAffectedFromMS     int64                            `json:"comparison_affected_from_ms,omitempty"`
+	ComparisonAffectedToMS       int64                            `json:"comparison_affected_to_ms,omitempty"`
+}
+
+// AnalyticsCoverageIncompleteDay is one UTC day whose covered numbers are a
+// permanent lower bound: the v2 Upgrade marked it because the 1.x source can
+// never be read again for it.
+type AnalyticsCoverageIncompleteDay struct {
+	Day    string `json:"day"`
+	Reason string `json:"reason"`
 }
 
 type AnalyticsCoverageRange struct {
@@ -250,6 +272,11 @@ type AnalyticsCoverageRange struct {
 	RawDeletedEventCount  int64  `json:"raw_deleted_event_count"`
 	MinDeletedTimestampMS int64  `json:"min_deleted_timestamp_ms,omitempty"`
 	MaxDeletedTimestampMS int64  `json:"max_deleted_timestamp_ms,omitempty"`
+	// Incomplete and IncompleteDays carry the permanent Upgrade marks of this
+	// range, so a drilldown or a rolling window cannot present a marked day as
+	// complete just because it is not the requested range.
+	Incomplete     bool                             `json:"incomplete"`
+	IncompleteDays []AnalyticsCoverageIncompleteDay `json:"incomplete_days,omitempty"`
 }
 
 type HeaderSnapshotsRequest struct {
@@ -309,7 +336,15 @@ type AccountHistoryItem struct {
 	LastSeenMS     *int64                 `json:"last_seen_ms"`
 	LatestRequest  *AccountLatestRequest  `json:"latest_request,omitempty"`
 	RecentRequests []AccountLatestRequest `json:"recent_requests,omitempty"`
+	RecentBuckets  []AccountRecentBucket  `json:"recent_buckets,omitempty"`
 	SyncStatus     string                 `json:"sync_status"`
+}
+
+type AccountRecentBucket struct {
+	Time          string `json:"time"`
+	BucketStartMS int64  `json:"bucket_start_ms"`
+	Success       int64  `json:"success"`
+	Failed        int64  `json:"failed"`
 }
 
 // AccountLatestRequest is the most recent persisted request for an auth file.
@@ -1010,10 +1045,12 @@ func (s *Service) analytics(ctx context.Context, req Request) (Response, error) 
 			Coverage: coverage,
 		})
 	}
-	coverageWarningRequired := rawCoverage.RawDeletedEventCount > 0 ||
-		(comparisonRawCoverage != nil && comparisonRawCoverage.RawDeletedEventCount > 0)
+	// A marked day needs the coverage object even when nothing was deleted in
+	// range: the numbers are a lower bound, and that has to reach the operator.
+	coverageWarningRequired := rawCoverage.RawDeletedEventCount > 0 || rawCoverage.Incomplete ||
+		(comparisonRawCoverage != nil && (comparisonRawCoverage.RawDeletedEventCount > 0 || comparisonRawCoverage.Incomplete))
 	for _, auxiliary := range auxiliaryRawCoverage {
-		if auxiliary.Coverage.RawDeletedEventCount > 0 {
+		if auxiliary.Coverage.RawDeletedEventCount > 0 || auxiliary.Coverage.Incomplete {
 			coverageWarningRequired = true
 			break
 		}
@@ -1709,22 +1746,33 @@ func buildAnalyticsCoverage(
 	auxiliaryCoverage []analyticsAuxiliaryCoverage,
 	sources analyticsCoverageSources,
 ) *AnalyticsCoverage {
-	rawComplete := coverage.RawDeletedEventCount == 0 &&
-		(comparisonCoverage == nil || comparisonCoverage.RawDeletedEventCount == 0)
+	pricingDegraded := sources.PrimaryPricingUnavailable || sources.ComparisonPricingUnavailable
 	mode := "aggregate_only"
 	if coverage.RawEventCount > 0 || (comparisonCoverage != nil && comparisonCoverage.RawEventCount > 0) {
 		mode = "mixed"
 	}
-	for _, auxiliary := range auxiliaryCoverage {
-		if auxiliary.Coverage.RawDeletedEventCount > 0 {
-			rawComplete = false
+	rawComplete := false
+	if pricingDegraded {
+		rawComplete = coverage.RawDeletedEventCount == 0 && !coverage.Incomplete &&
+			(comparisonCoverage == nil || (comparisonCoverage.RawDeletedEventCount == 0 && !comparisonCoverage.Incomplete))
+		for _, auxiliary := range auxiliaryCoverage {
+			if auxiliary.Coverage.RawDeletedEventCount > 0 || auxiliary.Coverage.Incomplete {
+				rawComplete = false
+			}
+			if auxiliary.Coverage.RawEventCount > 0 {
+				mode = "mixed"
+			}
 		}
-		if auxiliary.Coverage.RawEventCount > 0 {
-			mode = "mixed"
+	} else {
+		for _, auxiliary := range auxiliaryCoverage {
+			if auxiliary.Coverage.RawEventCount > 0 {
+				mode = "mixed"
+				break
+			}
 		}
 	}
 	coreAggregateUsed := sources.Summary || sources.ModelStats || sources.Comparison || sources.Rolling || sources.Timeline
-	if rawComplete && !coreAggregateUsed {
+	if pricingDegraded && rawComplete && !coreAggregateUsed {
 		mode = "raw"
 	}
 	limitations := make([]string, 0, 8)
@@ -1736,6 +1784,7 @@ func buildAnalyticsCoverage(
 		}
 		limitations = append(limitations, value)
 	}
+
 	if coverage.RawDeletedEventCount > 0 {
 		coreRequested := req.Include.Summary || req.Include.ModelShare || req.Include.ModelStats
 		coreDerived := true
@@ -1816,7 +1865,11 @@ func buildAnalyticsCoverage(
 		RawDeletedEventCount:  coverage.RawDeletedEventCount,
 		MinDeletedTimestampMS: coverage.MinDeletedTimestampMS,
 		MaxDeletedTimestampMS: coverage.MaxDeletedTimestampMS,
+		Incomplete:            coverage.Incomplete,
 		FidelityLimitations:   limitations,
+	}
+	if len(coverage.IncompleteDays) > 0 {
+		result.IncompleteDays = incompleteDayViews(coverage.IncompleteDays)
 	}
 	if sources.PrimaryPricingUnavailable {
 		result.PricingUnavailable = true
@@ -1850,11 +1903,17 @@ func buildAnalyticsCoverage(
 		result.ComparisonRawDeletedEventCount = comparisonCoverage.RawDeletedEventCount
 		result.ComparisonMinDeletedTimestampMS = comparisonCoverage.MinDeletedTimestampMS
 		result.ComparisonMaxDeletedTimestampMS = comparisonCoverage.MaxDeletedTimestampMS
+		// The previous window is shown beside the current one, so its marks
+		// have to travel with it: a marked day there is a lower bound too.
+		result.ComparisonIncomplete = comparisonCoverage.Incomplete
+		if len(comparisonCoverage.IncompleteDays) > 0 {
+			result.ComparisonIncompleteDays = incompleteDayViews(comparisonCoverage.IncompleteDays)
+		}
 	}
 	if len(auxiliaryCoverage) > 0 {
 		result.AuxiliaryRanges = make([]AnalyticsCoverageRange, 0, len(auxiliaryCoverage))
 		for _, auxiliary := range auxiliaryCoverage {
-			result.AuxiliaryRanges = append(result.AuxiliaryRanges, AnalyticsCoverageRange{
+			analyticsRange := AnalyticsCoverageRange{
 				Scope:                 auxiliary.Scope,
 				FromMS:                auxiliary.Coverage.FromTimestampMS,
 				ToMS:                  auxiliary.Coverage.ToTimestampMS,
@@ -1862,10 +1921,25 @@ func buildAnalyticsCoverage(
 				RawDeletedEventCount:  auxiliary.Coverage.RawDeletedEventCount,
 				MinDeletedTimestampMS: auxiliary.Coverage.MinDeletedTimestampMS,
 				MaxDeletedTimestampMS: auxiliary.Coverage.MaxDeletedTimestampMS,
-			})
+				Incomplete:            auxiliary.Coverage.Incomplete,
+			}
+			if len(auxiliary.Coverage.IncompleteDays) > 0 {
+				analyticsRange.IncompleteDays = incompleteDayViews(auxiliary.Coverage.IncompleteDays)
+			}
+			result.AuxiliaryRanges = append(result.AuxiliaryRanges, analyticsRange)
 		}
 	}
 	return result
+}
+
+// incompleteDayViews copies the store's marked days into the response shape, so
+// no range can be rendered complete without its marks.
+func incompleteDayViews(days []store.UsageArchiveCoverageIncompleteDay) []AnalyticsCoverageIncompleteDay {
+	views := make([]AnalyticsCoverageIncompleteDay, 0, len(days))
+	for _, day := range days {
+		views = append(views, AnalyticsCoverageIncompleteDay{Day: day.Day, Reason: day.Reason})
+	}
+	return views
 }
 
 func summaryComparisonRange(req Request) (int64, int64, bool) {
@@ -1952,6 +2026,9 @@ func (s *Service) accountHistory(ctx context.Context, req AccountHistoryRequest)
 	stableKeys := make([]string, 0, len(req.Accounts))
 	legacyAliases := make(map[string]string)
 	legacyConflicts := make(map[string]struct{})
+	apiKeyAliases := make(map[string]string)
+	apiKeyConflicts := make(map[string]struct{})
+	apiKeyTargets := make([]usageeventrepo.APIKeyAccountTarget, 0, len(req.Accounts))
 	targetKeys := make([]string, len(req.Accounts))
 	validTargets := make([]bool, len(req.Accounts))
 	latestRequestTargets := make([]store.LatestAccountRequestQuery, 0, len(req.Accounts))
@@ -1962,24 +2039,26 @@ func (s *Service) accountHistory(ctx context.Context, req AccountHistoryRequest)
 		if valid {
 			keys = append(keys, key)
 			stableKeys = append(stableKeys, key)
-			legacyKey, allowed, err := s.store.UsageEvents.ResolveCodexLegacyAccountKey(ctx, accountHistoryIdentityFields(account))
+			identityFields := accountHistoryIdentityFields(account)
+			legacyKey, allowed, err := s.store.UsageEvents.ResolveCodexLegacyAccountKey(ctx, identityFields)
 			if err != nil {
 				return AccountHistoryResponse{}, err
 			}
 			if allowed && legacyKey != "" && legacyKey != key {
 				keys = append(keys, legacyKey)
-				if _, conflicted := legacyConflicts[legacyKey]; conflicted {
-					continue
-				}
-				if owner, exists := legacyAliases[legacyKey]; exists && owner != key {
-					// A blank-ID legacy bucket cannot be assigned to two stable
-					// accounts in one request. Keep both targets fail-closed.
-					delete(legacyAliases, legacyKey)
-					legacyConflicts[legacyKey] = struct{}{}
-				} else {
-					legacyAliases[legacyKey] = key
+				if _, conflicted := legacyConflicts[legacyKey]; !conflicted {
+					if owner, exists := legacyAliases[legacyKey]; exists && owner != key {
+						delete(legacyAliases, legacyKey)
+						legacyConflicts[legacyKey] = struct{}{}
+					} else {
+						legacyAliases[legacyKey] = key
+					}
 				}
 			}
+			apiKeyTargets = append(apiKeyTargets, usageeventrepo.APIKeyAccountTarget{
+				RequestIndex: index,
+				Fields:       identityFields,
+			})
 		}
 		if latestAccountRequestTargetValid(account) {
 			latestRequestTargets = append(latestRequestTargets, store.LatestAccountRequestQuery{
@@ -1991,6 +2070,31 @@ func (s *Service) accountHistory(ctx context.Context, req AccountHistoryRequest)
 				AuthProjectIDSnapshot: account.AuthProjectIDSnapshot,
 				AccountSnapshot:       account.AccountSnapshot,
 			})
+		}
+	}
+	if len(apiKeyTargets) > 0 {
+		resolvedAPIKeyMap, err := s.store.UsageEvents.ResolveAPIKeyAccountKeysBatch(ctx, apiKeyTargets)
+		if err != nil {
+			return AccountHistoryResponse{}, err
+		}
+		for _, target := range apiKeyTargets {
+			key := targetKeys[target.RequestIndex]
+			for _, resolvedKey := range resolvedAPIKeyMap[target.RequestIndex] {
+				if resolvedKey == "" || resolvedKey == key {
+					continue
+				}
+				keys = append(keys, resolvedKey)
+				stableKeys = append(stableKeys, resolvedKey)
+				if _, conflicted := apiKeyConflicts[resolvedKey]; conflicted {
+					continue
+				}
+				if owner, exists := apiKeyAliases[resolvedKey]; exists && owner != key {
+					delete(apiKeyAliases, resolvedKey)
+					apiKeyConflicts[resolvedKey] = struct{}{}
+				} else {
+					apiKeyAliases[resolvedKey] = key
+				}
+			}
 		}
 	}
 	keys = uniqueAccountHistoryKeys(keys)
@@ -2020,6 +2124,7 @@ func (s *Service) accountHistory(ctx context.Context, req AccountHistoryRequest)
 		return AccountHistoryResponse{}, err
 	}
 	mergeAliasedAccountHistoryTotals(totals, legacyAliases)
+	mergeAliasedAccountHistoryTotals(totals, apiKeyAliases)
 	if len(legacyAliases) > 0 {
 		fencedLatestID, fenceErr := s.store.LatestUsageEventID(ctx)
 		if fenceErr != nil {
@@ -2035,6 +2140,7 @@ func (s *Service) accountHistory(ctx context.Context, req AccountHistoryRequest)
 			if err != nil {
 				return AccountHistoryResponse{}, err
 			}
+			mergeAliasedAccountHistoryTotals(totals, apiKeyAliases)
 		}
 	}
 	recentRequests, err := s.store.RecentAccountRequests(
@@ -2056,6 +2162,30 @@ func (s *Service) accountHistory(ctx context.Context, req AccountHistoryRequest)
 			*mapped,
 		)
 	}
+	const (
+		recentBucketCount  = 20
+		recentBucketSpanMS = 10 * 60 * 1000
+	)
+	currentBucketID := generatedAtMS / recentBucketSpanMS
+	firstBucketID := currentBucketID - (recentBucketCount - 1)
+	bucketFromMS := firstBucketID * recentBucketSpanMS
+	bucketToMS := (currentBucketID + 1) * recentBucketSpanMS
+	recentBucketRows, err := s.store.RecentAccountRequestBuckets(
+		ctx,
+		latestRequestTargets,
+		bucketFromMS,
+		bucketToMS,
+		recentBucketSpanMS,
+	)
+	if err != nil {
+		return AccountHistoryResponse{}, err
+	}
+	recentBucketsByTargetIndex := buildAccountRecentBucketsByTarget(
+		recentBucketRows,
+		firstBucketID,
+		recentBucketCount,
+		recentBucketSpanMS,
+	)
 	pending := latestID > checkpoint.LastEventID
 	items := make([]AccountHistoryItem, 0, len(req.Accounts))
 	for index := range req.Accounts {
@@ -2078,6 +2208,7 @@ func (s *Service) accountHistory(ctx context.Context, req AccountHistoryRequest)
 			continue
 		}
 		total := totals[key]
+		targetRecentBuckets := recentBucketsByTargetIndex[index]
 		if total == nil {
 			items = append(items, AccountHistoryItem{
 				RowKey:         req.Accounts[index].RowKey,
@@ -2085,9 +2216,13 @@ func (s *Service) accountHistory(ctx context.Context, req AccountHistoryRequest)
 				Matched:        false,
 				LatestRequest:  latestRequest,
 				RecentRequests: targetRecentRequests,
+				RecentBuckets:  targetRecentBuckets,
 				SyncStatus:     accountHistorySyncStatus(false, pending),
 			})
 			continue
+		}
+		if len(targetRecentBuckets) == 0 {
+			targetRecentBuckets = buildEmptyAccountRecentBuckets(firstBucketID, recentBucketCount, recentBucketSpanMS)
 		}
 		var successRate *float64
 		if total.requests > 0 {
@@ -2108,6 +2243,7 @@ func (s *Service) accountHistory(ctx context.Context, req AccountHistoryRequest)
 			LastSeenMS:     nullableMSPointer(total.lastSeenMS),
 			LatestRequest:  latestRequest,
 			RecentRequests: targetRecentRequests,
+			RecentBuckets:  targetRecentBuckets,
 			SyncStatus:     accountHistorySyncStatus(true, pending),
 		})
 	}
@@ -4599,6 +4735,61 @@ func buildHeaderSnapshots(items []store.HeaderSnapshot) []HeaderSnapshot {
 	return result
 }
 
+func buildEmptyAccountRecentBuckets(
+	firstBucketID int64,
+	bucketCount int,
+	bucketSpanMS int64,
+) []AccountRecentBucket {
+	if bucketCount <= 0 || bucketSpanMS <= 0 {
+		return nil
+	}
+	buckets := make([]AccountRecentBucket, bucketCount)
+	for idx := 0; idx < bucketCount; idx++ {
+		startMS := (firstBucketID + int64(idx)) * bucketSpanMS
+		endMS := startMS + bucketSpanMS
+		start := time.UnixMilli(startMS).In(time.Local)
+		end := time.UnixMilli(endMS).In(time.Local)
+		buckets[idx] = AccountRecentBucket{
+			Time:          start.Format("15:04") + "-" + end.Format("15:04"),
+			BucketStartMS: startMS,
+		}
+	}
+	return buckets
+}
+
+func buildAccountRecentBucketsByTarget(
+	rows []store.AccountRecentBucketRow,
+	firstBucketID int64,
+	bucketCount int,
+	bucketSpanMS int64,
+) map[int][]AccountRecentBucket {
+	if len(rows) == 0 || bucketCount <= 0 || bucketSpanMS <= 0 {
+		return nil
+	}
+	byTarget := make(map[int][]AccountRecentBucket)
+	ensureBuckets := func(targetIndex int) []AccountRecentBucket {
+		if existing, ok := byTarget[targetIndex]; ok {
+			return existing
+		}
+		buckets := buildEmptyAccountRecentBuckets(firstBucketID, bucketCount, bucketSpanMS)
+		byTarget[targetIndex] = buckets
+		return buckets
+	}
+	for _, row := range rows {
+		offset := int(row.BucketID - firstBucketID)
+		if offset < 0 || offset >= bucketCount {
+			continue
+		}
+		if row.SuccessCalls <= 0 && row.FailureCalls <= 0 {
+			continue
+		}
+		buckets := ensureBuckets(row.RequestIndex)
+		buckets[offset].Success += row.SuccessCalls
+		buckets[offset].Failed += row.FailureCalls
+	}
+	return byTarget
+}
+
 type accountHistoryTotal struct {
 	requests      int64
 	successCalls  int64
@@ -4680,7 +4871,11 @@ func uniqueAccountHistoryKeys(keys []string) []string {
 }
 
 func latestAccountRequestTargetValid(target AccountHistoryTarget) bool {
-	return accountHistoryAuthFileSnapshot(target) != ""
+	if accountHistoryAuthFileSnapshot(target) != "" {
+		return true
+	}
+	return strings.TrimSpace(target.AuthIndex) != "" &&
+		strings.TrimSpace(target.AuthProviderSnapshot) != ""
 }
 
 func accountHistoryAuthFileSnapshot(target AccountHistoryTarget) string {
@@ -5116,6 +5311,7 @@ func costForStat(stat store.ModelStat, prices map[string]store.ModelPrice) float
 		ContextThresholdTokens:  stat.ContextThresholdTokens,
 		InputTokens:             stat.InputTokens,
 		OutputTokens:            stat.OutputTokens,
+		ReasoningTokens:         stat.ReasoningTokens,
 		CachedTokens:            stat.CachedTokens,
 		CacheReadTokens:         stat.CacheReadTokens,
 		CacheCreationTokens:     stat.CacheCreationTokens,
@@ -5133,6 +5329,7 @@ func costForTimelinePoint(point store.TimelinePoint, prices map[string]store.Mod
 		ContextThresholdTokens:  point.ContextThresholdTokens,
 		InputTokens:             point.InputTokens,
 		OutputTokens:            point.OutputTokens,
+		ReasoningTokens:         point.ReasoningTokens,
 		CachedTokens:            point.CachedTokens,
 		CacheReadTokens:         point.CacheReadTokens,
 		CacheCreationTokens:     point.CacheCreationTokens,
@@ -5252,6 +5449,7 @@ func costForCredentialTimelinePoint(point store.CredentialTimelinePoint, prices 
 		ContextThresholdTokens:  point.ContextThresholdTokens,
 		InputTokens:             point.InputTokens,
 		OutputTokens:            point.OutputTokens,
+		ReasoningTokens:         point.ReasoningTokens,
 		CachedTokens:            point.CachedTokens,
 		CacheReadTokens:         point.CacheReadTokens,
 		CacheCreationTokens:     point.CacheCreationTokens,
@@ -5269,6 +5467,7 @@ func costForAPIKeyTimelinePoint(point store.APIKeyTimelinePoint, prices map[stri
 		ContextThresholdTokens:  point.ContextThresholdTokens,
 		InputTokens:             point.InputTokens,
 		OutputTokens:            point.OutputTokens,
+		ReasoningTokens:         point.ReasoningTokens,
 		CachedTokens:            point.CachedTokens,
 		CacheReadTokens:         point.CacheReadTokens,
 		CacheCreationTokens:     point.CacheCreationTokens,

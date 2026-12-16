@@ -35,6 +35,8 @@ var ErrDeleteMutationScopeAmbiguous = errors.New("CPA auth file delete mutation 
 
 var ErrResponseTooLarge = errors.New("CPA response too large")
 
+var ErrMalformedAuthFilesResponse = errors.New("malformed CPA auth-files response")
+
 const cpaPluginVirtualMutationConflict = "plugin virtual auth cannot be modified directly; edit or delete the source auth file"
 
 type actionHTTPError struct {
@@ -51,6 +53,42 @@ func (e *actionHTTPError) Error() string {
 	return fmt.Sprintf("%s %s: HTTP %d %s", e.method, e.path, e.statusCode, strings.TrimSpace(e.body))
 }
 
+func (e *actionHTTPError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	switch e.statusCode {
+	case http.StatusUnauthorized:
+		return cpa.ErrManagementRejected
+	case http.StatusForbidden:
+		return cpa.ErrManagementClientForbidden
+	default:
+		return nil
+	}
+}
+
+func wrapReadStatusError(method, path string, statusCode int, body string) error {
+	return &actionHTTPError{
+		method:     method,
+		path:       path,
+		statusCode: statusCode,
+		body:       strings.TrimSpace(body),
+	}
+}
+
+func (c *Client) runManagementCall(
+	ctx context.Context,
+	baseURL string,
+	managementKey string,
+	fn func(callCtx context.Context, resolvedBaseURL, resolvedKey string) error,
+) error {
+	if gate := cpa.ExternalSavedCredentialGateFromContext(ctx); gate != nil {
+		return gate(ctx, func(requestCtx context.Context, target cpa.ExternalSavedCredentialTarget) error {
+			return fn(requestCtx, target.BaseURL, target.ManagementKey)
+		})
+	}
+	return fn(ctx, baseURL, managementKey)
+}
 type Client struct {
 	httpClient       *http.Client
 	timeout          time.Duration
@@ -71,6 +109,7 @@ type File struct {
 	AccountIDInvalid       bool
 	AccountSnapshotInvalid bool
 	Disabled               bool
+	RuntimeOnly            bool
 	Raw                    map[string]any
 }
 
@@ -143,63 +182,104 @@ func authFileDownloadEndpoint(baseURL string, fileName string) string {
 	return baseURL + authFilesDownloadPath + "?" + query.Encode()
 }
 
+// PhysicalFileExists checks CPA's on-disk auth source. It never reads or
+// returns the download body, which can contain credential material.
+func (c *Client) PhysicalFileExists(ctx context.Context, baseURL, managementKey, fileName string) (bool, error) {
+	if fileName == "" || strings.TrimSpace(fileName) != fileName {
+		return false, errors.New("invalid physical auth file name")
+	}
+	var exists bool
+	err := c.runManagementCall(ctx, baseURL, managementKey, func(callCtx context.Context, resolvedBaseURL, resolvedKey string) error {
+		reqCtx, cancel := context.WithTimeout(callCtx, c.timeout)
+		defer cancel()
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet,
+			authFileDownloadEndpoint(cpa.NormalizeBaseURL(resolvedBaseURL), fileName), nil)
+		if err != nil {
+			return errors.New("physical auth file probe unavailable")
+		}
+		req.Header.Set("Authorization", "Bearer "+resolvedKey)
+		res, err := c.httpClient.Do(req)
+		if err != nil {
+			return errors.New("physical auth file probe unavailable")
+		}
+		cpa.ObserveExternalResponseStatus(callCtx, res.StatusCode)
+		defer res.Body.Close()
+		switch res.StatusCode {
+		case http.StatusOK:
+			exists = true
+			return nil
+		case http.StatusNotFound:
+			exists = false
+			return nil
+		case http.StatusUnauthorized:
+			return cpa.ErrManagementRejected
+		case http.StatusForbidden:
+			return cpa.ErrManagementClientForbidden
+		default:
+			return errors.New("physical auth file probe inconclusive")
+		}
+	})
+	return exists, err
+}
+
 func (c *Client) Download(ctx context.Context, baseURL string, managementKey string, fileName string) ([]byte, error) {
 	fileName = strings.TrimSpace(fileName)
 	if fileName == "" {
 		return nil, fmt.Errorf("%w: download selector is empty", ErrAuthFileNotFound)
 	}
-	base := cpa.NormalizeBaseURL(baseURL)
-	reqCtx, cancel := context.WithTimeout(ctx, c.timeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(
-		reqCtx,
-		http.MethodGet,
-		authFileDownloadEndpoint(base, fileName),
-		nil,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("GET %s: %w", authFilesDownloadPath, err)
-	}
-	req.Header.Set("Authorization", "Bearer "+managementKey)
-	res, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("GET %s: %w", authFilesDownloadPath, err)
-	}
-	defer res.Body.Close()
-	if res.StatusCode < http.StatusOK || res.StatusCode >= http.StatusMultipleChoices {
-		body, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
-		if res.StatusCode == http.StatusNotFound {
-			return nil, fmt.Errorf(
-				"%w: GET %s: HTTP %d %s",
-				ErrAuthFileNotFound,
+	var downloaded []byte
+	err := c.runManagementCall(ctx, baseURL, managementKey, func(callCtx context.Context, resolvedBaseURL, resolvedKey string) error {
+		base := cpa.NormalizeBaseURL(resolvedBaseURL)
+		reqCtx, cancel := context.WithTimeout(callCtx, c.timeout)
+		defer cancel()
+		req, err := http.NewRequestWithContext(
+			reqCtx,
+			http.MethodGet,
+			authFileDownloadEndpoint(base, fileName),
+			nil,
+		)
+		if err != nil {
+			return fmt.Errorf("GET %s: %w", authFilesDownloadPath, err)
+		}
+		req.Header.Set("Authorization", "Bearer "+resolvedKey)
+		res, err := c.httpClient.Do(req)
+		if err != nil {
+			return fmt.Errorf("GET %s: %w", authFilesDownloadPath, err)
+		}
+		cpa.ObserveExternalResponseStatus(callCtx, res.StatusCode)
+		defer res.Body.Close()
+		if res.StatusCode < http.StatusOK || res.StatusCode >= http.StatusMultipleChoices {
+			body, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+			if res.StatusCode == http.StatusNotFound {
+				return fmt.Errorf(
+					"%w: GET %s: HTTP %d %s",
+					ErrAuthFileNotFound,
+					authFilesDownloadPath,
+					res.StatusCode,
+					strings.TrimSpace(string(body)),
+				)
+			}
+			return wrapReadStatusError(http.MethodGet, authFilesDownloadPath, res.StatusCode, string(body))
+		}
+		limit := c.maxResponseBytes
+		if limit <= 0 {
+			limit = defaultMaxAuthFilesResponseSize
+		}
+		body, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
+		if err != nil {
+			return fmt.Errorf("GET %s: %w", authFilesDownloadPath, err)
+		}
+		if int64(len(body)) > limit {
+			return fmt.Errorf(
+				"GET %s: %w",
 				authFilesDownloadPath,
-				res.StatusCode,
-				strings.TrimSpace(string(body)),
+				responseTooLargeError("auth-file download", limit),
 			)
 		}
-		return nil, fmt.Errorf(
-			"GET %s: HTTP %d %s",
-			authFilesDownloadPath,
-			res.StatusCode,
-			strings.TrimSpace(string(body)),
-		)
-	}
-	limit := c.maxResponseBytes
-	if limit <= 0 {
-		limit = defaultMaxAuthFilesResponseSize
-	}
-	body, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
-	if err != nil {
-		return nil, fmt.Errorf("GET %s: %w", authFilesDownloadPath, err)
-	}
-	if int64(len(body)) > limit {
-		return nil, fmt.Errorf(
-			"GET %s: %w",
-			authFilesDownloadPath,
-			responseTooLargeError("auth-file download", limit),
-		)
-	}
-	return body, nil
+		downloaded = body
+		return nil
+	})
+	return downloaded, err
 }
 
 func (c *Client) Fetch(ctx context.Context, baseURL string, managementKey string) ([]File, error) {
@@ -211,6 +291,47 @@ func (c *Client) Fetch(ctx context.Context, baseURL string, managementKey string
 		return nil, err
 	}
 	return files, nil
+}
+
+// FetchStrictInventory fetches supported credentials from CPA using a strict envelope contract.
+// It requires the root to be a JSON object containing a "files" array, where every element is a non-empty JSON object.
+// Returns ErrMalformedAuthFilesResponse if the response does not satisfy this authoritative contract.
+func (c *Client) FetchStrictInventory(ctx context.Context, baseURL string, managementKey string) ([]File, error) {
+	var out []File
+	err := c.runManagementCall(ctx, baseURL, managementKey, func(callCtx context.Context, resolvedBaseURL, resolvedKey string) error {
+		base := cpa.NormalizeBaseURL(resolvedBaseURL)
+		reqCtx, cancel := context.WithTimeout(callCtx, c.timeout)
+		defer cancel()
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, base+authFilesPath, nil)
+		if err != nil {
+			return fmt.Errorf("GET %s: %w", authFilesPath, err)
+		}
+		req.Header.Set("Authorization", "Bearer "+resolvedKey)
+		res, err := c.httpClient.Do(req)
+		if err != nil {
+			return fmt.Errorf("GET %s: %w", authFilesPath, err)
+		}
+		cpa.ObserveExternalResponseStatus(callCtx, res.StatusCode)
+		defer res.Body.Close()
+		if res.StatusCode < 200 || res.StatusCode >= 300 {
+			body, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+			return wrapReadStatusError(http.MethodGet, authFilesPath, res.StatusCode, string(body))
+		}
+		body, limit := c.limitedAuthFilesResponse(res.Body)
+		files, err := scanStrictFiles(body)
+		if err != nil {
+			if body.N == 0 {
+				return fmt.Errorf("GET %s: %w", authFilesPath, responseTooLargeError("auth-files response", limit))
+			}
+			return fmt.Errorf("GET %s: %w", authFilesPath, err)
+		}
+		if body.N == 0 {
+			return fmt.Errorf("GET %s: %w", authFilesPath, responseTooLargeError("auth-files response", limit))
+		}
+		out = files
+		return nil
+	})
+	return out, err
 }
 
 func (c *Client) Visit(ctx context.Context, baseURL string, managementKey string, visit func(File) (bool, error)) error {
@@ -225,37 +346,40 @@ func (c *Client) visit(
 	authIndex string,
 	visit func(File) (bool, error),
 ) error {
-	base := cpa.NormalizeBaseURL(baseURL)
-	reqCtx, cancel := context.WithTimeout(ctx, c.timeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, authFilesEndpoint(base, fileName, authIndex), nil)
-	if err != nil {
-		return fmt.Errorf("GET %s: %w", authFilesPath, err)
-	}
-	req.Header.Set("Authorization", "Bearer "+managementKey)
-	res, err := c.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("GET %s: %w", authFilesPath, err)
-	}
-	defer res.Body.Close()
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
-		return fmt.Errorf("GET %s: HTTP %d %s", authFilesPath, res.StatusCode, strings.TrimSpace(string(body)))
-	}
 	if visit == nil {
 		return errors.New("CPA auth file visitor is required")
 	}
-	body, limit := c.limitedAuthFilesResponse(res.Body)
-	if err := scanFiles(body, visit); err != nil {
+	return c.runManagementCall(ctx, baseURL, managementKey, func(callCtx context.Context, resolvedBaseURL, resolvedKey string) error {
+		base := cpa.NormalizeBaseURL(resolvedBaseURL)
+		reqCtx, cancel := context.WithTimeout(callCtx, c.timeout)
+		defer cancel()
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, authFilesEndpoint(base, fileName, authIndex), nil)
+		if err != nil {
+			return fmt.Errorf("GET %s: %w", authFilesPath, err)
+		}
+		req.Header.Set("Authorization", "Bearer "+resolvedKey)
+		res, err := c.httpClient.Do(req)
+		if err != nil {
+			return fmt.Errorf("GET %s: %w", authFilesPath, err)
+		}
+		cpa.ObserveExternalResponseStatus(callCtx, res.StatusCode)
+		defer res.Body.Close()
+		if res.StatusCode < 200 || res.StatusCode >= 300 {
+			body, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+			return wrapReadStatusError(http.MethodGet, authFilesPath, res.StatusCode, string(body))
+		}
+		body, limit := c.limitedAuthFilesResponse(res.Body)
+		if err := scanFiles(body, visit); err != nil {
+			if body.N == 0 {
+				return fmt.Errorf("GET %s: %w", authFilesPath, responseTooLargeError("auth-files response", limit))
+			}
+			return fmt.Errorf("GET %s: %w", authFilesPath, err)
+		}
 		if body.N == 0 {
 			return fmt.Errorf("GET %s: %w", authFilesPath, responseTooLargeError("auth-files response", limit))
 		}
-		return fmt.Errorf("GET %s: %w", authFilesPath, err)
-	}
-	if body.N == 0 {
-		return fmt.Errorf("GET %s: %w", authFilesPath, responseTooLargeError("auth-files response", limit))
-	}
-	return nil
+		return nil
+	})
 }
 
 func (c *Client) Find(ctx context.Context, baseURL string, managementKey string, fileName string, authIndex string) (File, bool, error) {
@@ -918,6 +1042,96 @@ func scanFiles(body io.Reader, visit func(File) (bool, error)) error {
 	}
 }
 
+func scanStrictFiles(body io.Reader) ([]File, error) {
+	decoder := json.NewDecoder(body)
+	decoder.UseNumber()
+
+	token, err := decoder.Token()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrMalformedAuthFilesResponse, err)
+	}
+	delimiter, ok := token.(json.Delim)
+	if !ok || delimiter != '{' {
+		return nil, fmt.Errorf("%w: expected JSON object root, got %T", ErrMalformedAuthFilesResponse, token)
+	}
+
+	hasFiles := false
+	files := make([]File, 0)
+
+	for decoder.More() {
+		keyToken, err := decoder.Token()
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrMalformedAuthFilesResponse, err)
+		}
+		key, ok := keyToken.(string)
+		if !ok {
+			return nil, fmt.Errorf("%w: expected object key", ErrMalformedAuthFilesResponse)
+		}
+
+		if key == "files" {
+			if hasFiles {
+				return nil, fmt.Errorf("%w: duplicate 'files' field", ErrMalformedAuthFilesResponse)
+			}
+			hasFiles = true
+
+			valToken, err := decoder.Token()
+			if err != nil {
+				return nil, fmt.Errorf("%w: %v", ErrMalformedAuthFilesResponse, err)
+			}
+			arrayDelim, ok := valToken.(json.Delim)
+			if !ok || arrayDelim != '[' {
+				return nil, fmt.Errorf("%w: 'files' field must be a JSON array", ErrMalformedAuthFilesResponse)
+			}
+
+			for decoder.More() {
+				var raw any
+				if err := decoder.Decode(&raw); err != nil {
+					return nil, fmt.Errorf("%w: decode array element: %v", ErrMalformedAuthFilesResponse, err)
+				}
+				rawMap, ok := raw.(map[string]any)
+				if !ok {
+					return nil, fmt.Errorf("%w: array element must be a JSON object, got %T", ErrMalformedAuthFilesResponse, raw)
+				}
+				if len(rawMap) == 0 {
+					return nil, fmt.Errorf("%w: array element must not be empty object", ErrMalformedAuthFilesResponse)
+				}
+				files = append(files, FromMap(rawMap))
+			}
+
+			endArrayToken, err := decoder.Token()
+			if err != nil {
+				return nil, fmt.Errorf("%w: %v", ErrMalformedAuthFilesResponse, err)
+			}
+			if endDelim, ok := endArrayToken.(json.Delim); !ok || endDelim != ']' {
+				return nil, fmt.Errorf("%w: expected array end ']'", ErrMalformedAuthFilesResponse)
+			}
+		} else {
+			var discard any
+			if err := decoder.Decode(&discard); err != nil {
+				return nil, fmt.Errorf("%w: decode field %q: %v", ErrMalformedAuthFilesResponse, key, err)
+			}
+		}
+	}
+
+	endObjectToken, err := decoder.Token()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrMalformedAuthFilesResponse, err)
+	}
+	if endDelim, ok := endObjectToken.(json.Delim); !ok || endDelim != '}' {
+		return nil, fmt.Errorf("%w: expected object end '}'", ErrMalformedAuthFilesResponse)
+	}
+
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("%w: unexpected trailing data", ErrMalformedAuthFilesResponse)
+	}
+
+	if !hasFiles {
+		return nil, fmt.Errorf("%w: missing 'files' field", ErrMalformedAuthFilesResponse)
+	}
+
+	return files, nil
+}
+
 func decodeValueAfterToken(decoder *json.Decoder, token json.Token) (any, error) {
 	delimiter, ok := token.(json.Delim)
 	if !ok {
@@ -1211,41 +1425,44 @@ func (c *Client) patchDisabledTarget(
 	} else if selector != runtimeID {
 		return fmt.Errorf("PATCH %s preflight: %w: mutation target has no stable runtime id", authFilesStatusPath, ErrStatusMutationScopeAmbiguous)
 	}
-	payload := map[string]any{"name": selector, "disabled": disabled}
+	bodyMap := map[string]any{"name": selector, "disabled": disabled}
 	if resolvedAuthIndex := strings.TrimSpace(target.File.AuthIndex); resolvedAuthIndex != "" {
-		payload["auth_index"] = resolvedAuthIndex
+		bodyMap["auth_index"] = resolvedAuthIndex
 	}
-	data, err := json.Marshal(payload)
+	data, err := json.Marshal(bodyMap)
 	if err != nil {
-		return fmt.Errorf("marshal payload: %w", err)
+		return fmt.Errorf("marshal request: %w", err)
 	}
-	base := cpa.NormalizeBaseURL(baseURL)
-	reqCtx, cancel := context.WithTimeout(ctx, c.timeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPatch, base+authFilesStatusPath, bytes.NewReader(data))
-	if err != nil {
-		return fmt.Errorf("PATCH %s: %w", authFilesStatusPath, err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+managementKey)
-	res, err := c.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("PATCH %s: %w", authFilesStatusPath, err)
-	}
-	defer res.Body.Close()
-	if res.StatusCode >= 200 && res.StatusCode < 300 {
-		if err := ValidateActionResponse(res.Body); err != nil {
+	return c.runManagementCall(ctx, baseURL, managementKey, func(callCtx context.Context, resolvedBaseURL, resolvedKey string) error {
+		base := cpa.NormalizeBaseURL(resolvedBaseURL)
+		reqCtx, cancel := context.WithTimeout(callCtx, c.timeout)
+		defer cancel()
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodPatch, base+authFilesStatusPath, bytes.NewReader(data))
+		if err != nil {
 			return fmt.Errorf("PATCH %s: %w", authFilesStatusPath, err)
 		}
-		return nil
-	}
-	body, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
-	return &actionHTTPError{
-		method:     http.MethodPatch,
-		path:       authFilesStatusPath,
-		statusCode: res.StatusCode,
-		body:       strings.TrimSpace(string(body)),
-	}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+resolvedKey)
+		res, err := c.httpClient.Do(req)
+		if err != nil {
+			return fmt.Errorf("PATCH %s: %w", authFilesStatusPath, err)
+		}
+		cpa.ObserveExternalResponseStatus(callCtx, res.StatusCode)
+		defer res.Body.Close()
+		if res.StatusCode >= 200 && res.StatusCode < 300 {
+			if err := ValidateActionResponse(res.Body); err != nil {
+				return fmt.Errorf("PATCH %s: %w", authFilesStatusPath, err)
+			}
+			return nil
+		}
+		body, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+		return &actionHTTPError{
+			method:     http.MethodPatch,
+			path:       authFilesStatusPath,
+			statusCode: res.StatusCode,
+			body:       strings.TrimSpace(string(body)),
+		}
+	})
 }
 
 func (c *Client) DeleteVerifiedSingleCredential(
@@ -1308,33 +1525,36 @@ func (c *Client) Delete(ctx context.Context, baseURL string, managementKey strin
 }
 
 func (c *Client) delete(ctx context.Context, baseURL string, managementKey string, fileName string) error {
-	base := cpa.NormalizeBaseURL(baseURL)
-	reqCtx, cancel := context.WithTimeout(ctx, c.timeout)
-	defer cancel()
-	endpoint := base + authFilesPath + "?name=" + url.QueryEscape(fileName)
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodDelete, endpoint, nil)
-	if err != nil {
-		return fmt.Errorf("DELETE %s: %w", authFilesPath, err)
-	}
-	req.Header.Set("Authorization", "Bearer "+managementKey)
-	res, err := c.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("DELETE %s: %w", authFilesPath, err)
-	}
-	defer res.Body.Close()
-	if res.StatusCode >= 200 && res.StatusCode < 300 {
-		if err := ValidateActionResponse(res.Body); err != nil {
+	return c.runManagementCall(ctx, baseURL, managementKey, func(callCtx context.Context, resolvedBaseURL, resolvedKey string) error {
+		base := cpa.NormalizeBaseURL(resolvedBaseURL)
+		reqCtx, cancel := context.WithTimeout(callCtx, c.timeout)
+		defer cancel()
+		endpoint := base + authFilesPath + "?name=" + url.QueryEscape(fileName)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodDelete, endpoint, nil)
+		if err != nil {
 			return fmt.Errorf("DELETE %s: %w", authFilesPath, err)
 		}
-		return nil
-	}
-	body, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
-	return &actionHTTPError{
-		method:     http.MethodDelete,
-		path:       authFilesPath,
-		statusCode: res.StatusCode,
-		body:       strings.TrimSpace(string(body)),
-	}
+		req.Header.Set("Authorization", "Bearer "+resolvedKey)
+		res, err := c.httpClient.Do(req)
+		if err != nil {
+			return fmt.Errorf("DELETE %s: %w", authFilesPath, err)
+		}
+		cpa.ObserveExternalResponseStatus(callCtx, res.StatusCode)
+		defer res.Body.Close()
+		if res.StatusCode >= 200 && res.StatusCode < 300 {
+			if err := ValidateActionResponse(res.Body); err != nil {
+				return fmt.Errorf("DELETE %s: %w", authFilesPath, err)
+			}
+			return nil
+		}
+		body, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+		return &actionHTTPError{
+			method:     http.MethodDelete,
+			path:       authFilesPath,
+			statusCode: res.StatusCode,
+			body:       strings.TrimSpace(string(body)),
+		}
+	})
 }
 
 func isPluginVirtualMutationConflict(err error) bool {
@@ -1353,6 +1573,37 @@ func isPluginVirtualMutationConflict(err error) bool {
 
 func IsPluginVirtualMutationConflict(err error) bool {
 	return isPluginVirtualMutationConflict(err)
+}
+
+// ActionErrorProvesNoMutation reports whether a failed CPA management action is
+// proven not to have changed CPA state, so callers may safely retry it.
+//
+// It is true only for a request CPAMP rejected before sending it (an ambiguous
+// or unstable mutation target) and for a definite CPA rejection: a 4xx response
+// carrying an error body. Transport failures after the request was issued, 5xx
+// and gateway responses, and 2xx responses that do not confirm success leave
+// the remote outcome unknown and report false.
+func ActionErrorProvesNoMutation(err error) bool {
+	if err == nil {
+		return false
+	}
+	var httpErr *actionHTTPError
+	if errors.As(err, &httpErr) {
+		return actionRejectionProvesNoMutation(httpErr)
+	}
+	return errors.Is(err, ErrStatusMutationScopeAmbiguous)
+}
+
+func actionRejectionProvesNoMutation(err *actionHTTPError) bool {
+	if err == nil || err.statusCode < 400 || err.statusCode >= 500 {
+		return false
+	}
+	// A 408 means CPA stopped waiting for this request; it does not prove the
+	// request was never applied before the connection stalled.
+	if err.statusCode == http.StatusRequestTimeout {
+		return false
+	}
+	return strings.TrimSpace(err.body) != ""
 }
 
 func filesFromJSON(value any) []File {
@@ -1394,6 +1645,7 @@ func FromMap(file map[string]any) File {
 		AccountIDInvalid:       accountIDInvalid,
 		AccountSnapshotInvalid: accountSnapshotInvalid,
 		Disabled:               disabledField(file),
+		RuntimeOnly:            runtimeOnlyField(file),
 		Raw:                    file,
 	}
 }
@@ -1580,6 +1832,25 @@ func disabledField(file map[string]any) bool {
 	}
 	status := strings.ToLower(stringField(file, "status", "state"))
 	return status == "disabled" || status == "inactive"
+}
+
+func runtimeOnlyField(file map[string]any) bool {
+	for _, key := range []string{"runtime_only", "runtimeOnly"} {
+		if raw, ok := file[key]; ok && raw != nil {
+			switch value := raw.(type) {
+			case bool:
+				return value
+			case json.Number:
+				parsed, _ := strconv.ParseFloat(value.String(), 64)
+				return parsed != 0
+			case float64:
+				return value != 0
+			case string:
+				return strings.EqualFold(strings.TrimSpace(value), "true") || strings.TrimSpace(value) == "1"
+			}
+		}
+	}
+	return false
 }
 
 func stringField(file map[string]any, keys ...string) string {

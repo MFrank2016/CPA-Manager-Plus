@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/app"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	usagesvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/usage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/testutil"
@@ -384,7 +385,15 @@ func TestWriteHourlyIdentityRepairErrorSanitizesAndMapsStatuses(t *testing.T) {
 		err        error
 		wantStatus int
 		wantCode   string
+		wantHold   bool
 	}{
+		{
+			name:       "trial hold active",
+			err:        usagesvc.ErrHourlyIdentityRepairTrialHoldActive,
+			wantStatus: http.StatusServiceUnavailable,
+			wantCode:   middleware.TrialHoldErrorCode,
+			wantHold:   true,
+		},
 		{
 			name:       "invalid request",
 			err:        fmt.Errorf("%w: secret internal detail", usagesvc.ErrHourlyIdentityRepairInvalidRequest),
@@ -427,6 +436,11 @@ func TestWriteHourlyIdentityRepairErrorSanitizesAndMapsStatuses(t *testing.T) {
 			writeHourlyIdentityRepairError(rec, tc.err)
 			if rec.Code != tc.wantStatus {
 				t.Fatalf("status = %d, want %d; body=%s", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			if tc.wantHold {
+				if rec.Header().Get("Cache-Control") != "no-store" || rec.Header().Get("Retry-After") != "5" {
+					t.Fatalf("trial hold headers = Cache-Control:%q Retry-After:%q", rec.Header().Get("Cache-Control"), rec.Header().Get("Retry-After"))
+				}
 			}
 			body := rec.Body.String()
 			if !strings.Contains(body, `"code":"`+tc.wantCode+`"`) {

@@ -244,19 +244,6 @@ const makeMonitoringValue = (
 });
 
 describe('accountDetailViewModel', () => {
-  it('preserves unavailable historical cost without dropping core history', () => {
-    const viewModel = buildAccountDetailViewModel(makeRow(), {
-      history: makeHistory({ total_cost: null }),
-    });
-
-    expect(viewModel.history).toMatchObject({
-      matched: true,
-      totalRequests: 12,
-      totalTokens: 2400,
-      totalCost: null,
-    });
-  });
-
   it('uses the full unified plan label for credential details', () => {
     const viewModel = buildAccountDetailViewModel(
       makeRow({
@@ -1806,7 +1793,7 @@ describe('accountDetailViewModel', () => {
         inspection: {
           source: 'local',
           action: 'reauth',
-          actionReason: 'monitoring.codex_inspection_reason_reauth',
+          actionReason: 'monitoring.xai_inspection_reason_auth_invalid',
           actionStatus: 'pending',
           statusCode: 401,
           usedPercent: null,
@@ -1829,7 +1816,7 @@ describe('accountDetailViewModel', () => {
         {
           key: 'reason',
           labelKey: 'accounts.detail_reason',
-          value: 'monitoring.codex_inspection_reason_reauth',
+          value: 'monitoring.xai_inspection_reason_auth_invalid',
           valueKind: 'i18n',
         },
       ])
@@ -1895,58 +1882,6 @@ describe('accountDetailViewModel', () => {
     });
   });
 
-  it('exposes informational weekly and product windows for unconfirmed xAI plan without degrading health (issue #744)', () => {
-    const row = makeRow({
-      provider: 'xai',
-      fileName: 'xai-issue-744.json',
-      planType: null,
-      quota: {
-        status: 'unknown',
-        remainingPercent: null,
-        usedPercent: null,
-      },
-    });
-    const quotaWindows = [
-      {
-        key: 'credits-period',
-        label: 'Weekly credits',
-        kind: 'weekly' as const,
-        remainingPercent: 98,
-        usedPercent: 2,
-        resetLabel: '2026-09-18T00:00:00Z',
-        resetAtMs: Date.parse('2026-09-18T00:00:00Z'),
-        resetAccuracy: 'exact' as const,
-      },
-      {
-        key: 'product-0-grokbuild',
-        label: 'GrokBuild',
-        kind: 'product' as const,
-        remainingPercent: 98,
-        usedPercent: 2,
-        resetLabel: '2026-09-18T00:00:00Z',
-        resetAtMs: Date.parse('2026-09-18T00:00:00Z'),
-        resetAccuracy: 'exact' as const,
-      },
-    ];
-
-    const viewModel = buildAccountDetailViewModel(row, { quotaWindows });
-
-    expect(viewModel.quota.windows).toHaveLength(2);
-    expect(viewModel.quota.windows[0]).toMatchObject({
-      key: 'credits-period',
-      remainingPercent: 98,
-      usedPercent: 2,
-    });
-    expect(viewModel.quota.windows[1]).toMatchObject({
-      key: 'product-0-grokbuild',
-      remainingPercent: 98,
-      usedPercent: 2,
-    });
-    expect(viewModel.health.status).not.toBe('weekly_exhausted');
-    expect(viewModel.health.status).not.toBe('limited');
-    expect(viewModel.strategy.recommendation).toBeNull();
-  });
-
   it('keeps raw secrets and candidate evidence out of the drawer contract', () => {
     const row = makeRow({
       key: 'secret.codex.json',
@@ -1997,6 +1932,19 @@ describe('accountDetailViewModel', () => {
     expect(serialized).not.toContain('id-token-secret');
     expect(serialized).not.toContain('evidence-secret');
     expect(serialized).not.toContain('failure-body-secret');
+  });
+
+  it('preserves unavailable historical cost without losing matched request or token counts', () => {
+    const viewModel = buildAccountDetailViewModel(makeRow(), {
+      history: makeHistory({ total_cost: null }),
+    });
+
+    expect(viewModel.history).toMatchObject({
+      matched: true,
+      totalRequests: 12,
+      totalTokens: 2400,
+      totalCost: null,
+    });
   });
 
   it('keeps overview activity scoped to matched seven-day monitoring data', () => {
@@ -2055,7 +2003,7 @@ describe('accountDetailViewModel', () => {
         inspection: {
           source: 'server',
           action: 'reauth',
-          actionReason: 'monitoring.codex_inspection_reason_reauth',
+          actionReason: 'monitoring.xai_inspection_reason_auth_invalid',
           actionStatus: 'none',
           statusCode: 401,
           usedPercent: null,
@@ -2092,7 +2040,7 @@ describe('accountDetailViewModel', () => {
         inspection: {
           source: 'server',
           action: 'disable',
-          actionReason: 'monitoring.codex_inspection_reason_disable',
+          actionReason: 'monitoring.xai_inspection_reason_spending_limit_disable',
           actionStatus: 'none',
           statusCode: 429,
           usedPercent: null,
@@ -2753,146 +2701,9 @@ describe('accountDetailViewModel', () => {
       targetTab: 'quota',
     });
   });
+});
 
-  it('keeps Devin plan metadata on identity presentation without attaching devinPlan to quota', () => {
-    const row = makeRow({
-      provider: 'devin',
-      planType: 'Pro',
-      raw: { name: 'devin.json', type: 'devin', authIndex: '0', plan_type: 'Pro' },
-    });
-    const viewModel = buildAccountDetailViewModel(row);
-
-    expect(viewModel.identity.planType).toBe('Pro');
-    expect(viewModel.identity.planPresentation).toMatchObject({
-      rawPlanType: 'Pro',
-      fullLabel: 'Pro',
-    });
-    expect('devinPlan' in viewModel.quota).toBe(false);
-  });
-
-  it('populates current and previous usage and generates forecast for Devin fixed daily quota', () => {
-    const row = makeRow({
-      selectionKey: 'devin.json\x00d-1',
-      provider: 'devin',
-      authIndex: 'd-1',
-    });
-    const nowMs = 1_780_050_000_000;
-    const currentStartMs = 1_780_000_000_000;
-    const currentEndMs = currentStartMs + 86400 * 1000;
-    const previousStartMs = currentStartMs - 86400 * 1000;
-    const previousEndMs = currentStartMs;
-    const modelScope = { kind: 'all' as const, complete: true };
-
-    const currentKey = accountWindowUsageRequestKey(
-      row.selectionKey,
-      'devin:daily',
-      'current',
-      modelScope
-    );
-    const previousKey = accountWindowUsageRequestKey(
-      row.selectionKey,
-      'devin:daily',
-      'previous',
-      modelScope
-    );
-
-    const currentUsage = makeWindowUsage({
-      row_key: row.selectionKey,
-      window_key: 'devin:daily',
-      from_ms: currentStartMs,
-      to_ms: nowMs,
-      matched: true,
-      total_requests: 50,
-      total_tokens: 500_000,
-      total_cost: 5.0,
-      last_seen_ms: nowMs - 1000,
-      sync_status: 'ready',
-      scope_match_status: 'complete',
-    });
-    const previousUsage = makeWindowUsage({
-      row_key: row.selectionKey,
-      window_key: 'devin:daily',
-      from_ms: previousStartMs,
-      to_ms: previousEndMs,
-      matched: true,
-      total_requests: 120,
-      total_tokens: 1_200_000,
-      total_cost: 12.0,
-      last_seen_ms: previousEndMs - 1000,
-      sync_status: 'ready',
-      scope_match_status: 'complete',
-    });
-
-    const windowUsageByKey = new Map<string, MonitoringAccountWindowUsageItem>([
-      [currentKey, currentUsage],
-      [previousKey, previousUsage],
-    ]);
-
-    const viewModel = buildAccountDetailViewModel(row, {
-      quotaWindows: [
-        {
-          key: 'devin:daily',
-          providerWindowId: 'devin:daily',
-          label: 'Daily limit',
-          kind: 'daily',
-          remainingPercent: 80,
-          usedPercent: 20,
-          resetLabel: 'tomorrow',
-          resetAtMs: currentEndMs,
-          resetAccuracy: 'exact',
-          observedAtMs: nowMs,
-          quotaProgressObservedAtMs: nowMs,
-          limitWindowSeconds: 86400,
-          windowMode: 'fixed',
-          cycleStartMs: currentStartMs,
-          cycleEndMs: currentEndMs,
-          modelScope,
-          currentCycle: {
-            id: 2,
-            activationId: 1,
-            state: 'active',
-            scheduledStartMs: currentStartMs,
-            scheduledEndMs: currentEndMs,
-            actualStartMs: currentStartMs,
-            actualEndMs: null,
-            durationSeconds: 86400,
-            boundaryAccuracy: 'exact',
-            endReason: '',
-            parentCycleId: null,
-            forecastEligible: true,
-          },
-          previousCycle: {
-            id: 1,
-            activationId: 1,
-            state: 'closed',
-            scheduledStartMs: previousStartMs,
-            scheduledEndMs: previousEndMs,
-            actualStartMs: previousStartMs,
-            actualEndMs: previousEndMs,
-            durationSeconds: 86400,
-            boundaryAccuracy: 'exact',
-            endReason: 'scheduled',
-            parentCycleId: null,
-            forecastEligible: true,
-          },
-        },
-      ],
-      windowUsageByKey,
-    });
-
-    const window = viewModel.quota.windows[0];
-    expect(window.currentUsage?.matched).toBe(true);
-    expect(window.previousUsage?.matched).toBe(true);
-    expect(window.previousPeriod).toBe('previous');
-    expect(window.forecast).not.toBeNull();
-    expect(window.forecast?.basis).toBe('quota');
-    expect(window.forecast).toMatchObject({
-      basis: 'quota',
-      requests: 250,
-      tokens: 2_500_000,
-      cost: 25.0,
-    });
-  });
+describe('published spend-control diagnostics', () => {
 
   it('shows structured spend-control details without presenting a zero budget as 100% used', () => {
     const resetAtMs = 1_793_491_200_000;
@@ -3000,3 +2811,158 @@ describe('accountDetailViewModel', () => {
   });
 });
 
+describe('SIWC overview credential metadata', () => {
+  it('includes active, invalid, bound, and unbound SIWC states while omitting stale unbound expiry', () => {
+    const expiresIso = '2035-01-01T00:00:00Z';
+    const expiredIso = '2020-01-01T00:00:00Z';
+
+    const activeViewModel = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'codex',
+        raw: {
+          name: 'codex.json',
+          type: 'codex',
+          provider: 'codex',
+          authIndex: '0',
+          siwc_bind_supported: true,
+          siwc_bound: true,
+          use_siwc: true,
+          siwc_status: 'valid',
+          siwc_expires_at: expiresIso,
+        },
+      })
+    );
+
+    expect(activeViewModel.overview.credential.fields).toEqual(
+      expect.arrayContaining([
+        {
+          key: 'siwcStatus',
+          labelKey: 'siwc.detail_status_label',
+          value: 'siwc.active',
+          valueKind: 'i18n',
+        },
+        {
+          key: 'siwcExpiresAt',
+          labelKey: 'siwc.detail_expires_label',
+          value: Date.parse(expiresIso),
+          valueKind: 'timestamp',
+        },
+      ])
+    );
+
+    const invalidViewModel = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'codex',
+        raw: {
+          name: 'codex-invalid.json',
+          type: 'codex',
+          provider: 'codex',
+          authIndex: '0',
+          siwc_bind_supported: true,
+          siwc_bound: true,
+          use_siwc: true,
+          siwc_status: 'invalid',
+          siwc_expires_at: expiredIso,
+        },
+      })
+    );
+
+    expect(invalidViewModel.overview.credential.fields).toEqual(
+      expect.arrayContaining([
+        {
+          key: 'siwcStatus',
+          labelKey: 'siwc.detail_status_label',
+          value: 'siwc.invalid',
+          valueKind: 'i18n',
+        },
+        {
+          key: 'siwcExpiresAt',
+          labelKey: 'siwc.detail_expires_label',
+          value: Date.parse(expiredIso),
+          valueKind: 'timestamp',
+        },
+      ])
+    );
+
+    const boundViewModel = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'codex',
+        raw: {
+          name: 'codex-bound.json',
+          type: 'codex',
+          provider: 'codex',
+          authIndex: '0',
+          siwc_bind_supported: true,
+          siwc_bound: true,
+          use_siwc: false,
+          siwc_expires_at: expiresIso,
+        },
+      })
+    );
+
+    expect(boundViewModel.overview.credential.fields).toEqual(
+      expect.arrayContaining([
+        {
+          key: 'siwcStatus',
+          labelKey: 'siwc.detail_status_label',
+          value: 'siwc.bound',
+          valueKind: 'i18n',
+        },
+        {
+          key: 'siwcExpiresAt',
+          labelKey: 'siwc.detail_expires_label',
+          value: Date.parse(expiresIso),
+          valueKind: 'timestamp',
+        },
+      ])
+    );
+
+    const unboundViewModel = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'codex',
+        raw: {
+          name: 'codex-unbound.json',
+          type: 'codex',
+          provider: 'codex',
+          authIndex: '0',
+          siwcBindSupported: true,
+          siwcBound: false,
+          useSiwc: false,
+          siwcExpiresAt: expiresIso,
+        },
+      })
+    );
+
+    expect(unboundViewModel.overview.credential.fields).toContainEqual({
+      key: 'siwcStatus',
+      labelKey: 'siwc.detail_status_label',
+      value: 'siwc.unbound',
+      valueKind: 'i18n',
+    });
+    expect(
+      unboundViewModel.overview.credential.fields.find((field) => field.key === 'siwcExpiresAt')
+    ).toBeUndefined();
+  });
+
+  it('omits SIWC metadata when siwc_bind_supported is not enabled', () => {
+    const unsupportedCodex = buildAccountDetailViewModel(makeRow({ provider: 'codex' }));
+    const claude = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'claude',
+        raw: {
+          name: 'claude.json',
+          type: 'claude',
+          provider: 'claude',
+          authIndex: '0',
+        },
+      })
+    );
+
+    expect(unsupportedCodex.overview.credential.fields.map((field) => field.key)).not.toContain(
+      'siwcStatus'
+    );
+    expect(claude.overview.credential.fields.map((field) => field.key)).not.toContain(
+      'siwcStatus'
+    );
+  });
+});

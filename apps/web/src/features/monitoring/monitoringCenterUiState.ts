@@ -1,4 +1,4 @@
-export type MonitoringDataTab = 'accounts' | 'apiKeys' | 'realtime';
+export type MonitoringDataTab = 'realtime' | 'accounts' | 'apiKeys';
 export type MonitoringCenterTimeRange =
   | 'today'
   | 'yesterday'
@@ -10,12 +10,12 @@ export type MonitoringCenterTimeRange =
 export type MonitoringCenterStatusFilter = 'all' | 'success' | 'failed';
 
 export const MONITORING_DATA_TABS: readonly MonitoringDataTab[] = [
+  'realtime',
   'accounts',
   'apiKeys',
-  'realtime',
 ] as const;
 
-export const DEFAULT_MONITORING_DATA_TAB: MonitoringDataTab = 'accounts';
+export const DEFAULT_MONITORING_DATA_TAB: MonitoringDataTab = 'realtime';
 export const DEFAULT_MONITORING_TIME_RANGE: MonitoringCenterTimeRange = 'today';
 export const DEFAULT_MONITORING_AUTO_REFRESH_MS = '30000';
 export const DEFAULT_MONITORING_TABLE_PAGE_SIZE = 12;
@@ -149,13 +149,23 @@ export const normalizeMonitoringCenterUiState = (value: unknown): MonitoringCent
   };
 };
 
+const getStorage = (): Storage | null => {
+  try {
+    if (typeof window === 'undefined') return null;
+    return window.localStorage ?? null;
+  } catch {
+    return null;
+  }
+};
+
 export const readMonitoringCenterUiState = (): MonitoringCenterUiState => {
-  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') {
+  const storage = getStorage();
+  if (!storage) {
     return getDefaultMonitoringCenterUiState();
   }
 
   try {
-    const raw = window.localStorage.getItem(MONITORING_CENTER_UI_STATE_STORAGE_KEY);
+    const raw = storage.getItem(MONITORING_CENTER_UI_STATE_STORAGE_KEY);
     if (raw) {
       return normalizeMonitoringCenterUiState(JSON.parse(raw));
     }
@@ -167,12 +177,13 @@ export const readMonitoringCenterUiState = (): MonitoringCenterUiState => {
 };
 
 export const writeMonitoringCenterUiState = (state: Partial<MonitoringCenterUiState>) => {
-  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') {
+  const storage = getStorage();
+  if (!storage) {
     return;
   }
 
   try {
-    window.localStorage.setItem(
+    storage.setItem(
       MONITORING_CENTER_UI_STATE_STORAGE_KEY,
       JSON.stringify(normalizeMonitoringCenterUiState(state))
     );

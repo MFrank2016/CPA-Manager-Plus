@@ -17,25 +17,25 @@ import (
 )
 
 type Event struct {
-	RequestID      string `json:"request_id,omitempty"`
-	EventHash      string `json:"event_hash"`
-	TimestampMS    int64  `json:"timestamp_ms"`
-	Timestamp      string `json:"timestamp"`
-	Provider       string `json:"provider,omitempty"`
-	ExecutorType   string `json:"executor_type,omitempty"`
-	Model          string `json:"model"`
-	AnalyticsModel string `json:"analytics_model,omitempty"`
-	RequestedModel string `json:"requested_model,omitempty"`
-	ResolvedModel  string `json:"resolved_model,omitempty"`
-	ResponseModel  string `json:"response_model,omitempty"`
-	SessionID      string `json:"session_id,omitempty"`
-	ParentSessionID string `json:"parent_session_id,omitempty"`
+	RequestID         string `json:"request_id,omitempty"`
+	EventHash         string `json:"event_hash"`
+	TimestampMS       int64  `json:"timestamp_ms"`
+	Timestamp         string `json:"timestamp"`
+	Provider          string `json:"provider,omitempty"`
+	ExecutorType      string `json:"executor_type,omitempty"`
+	Model             string `json:"model"`
+	AnalyticsModel    string `json:"analytics_model,omitempty"`
+	RequestedModel    string `json:"requested_model,omitempty"`
+	ResolvedModel     string `json:"resolved_model,omitempty"`
+	ResponseModel     string `json:"response_model,omitempty"`
+	SessionID         string `json:"session_id,omitempty"`
+	ParentSessionID   string `json:"parent_session_id,omitempty"`
 	AccessTokenSHA256 string `json:"access_token_sha256,omitempty"`
-	Generate       *bool  `json:"generate,omitempty"`
-	Stream         *bool  `json:"stream,omitempty"`
-	Endpoint       string `json:"endpoint,omitempty"`
-	Method         string `json:"method,omitempty"`
-	Path           string `json:"path,omitempty"`
+	Generate          *bool  `json:"generate,omitempty"`
+	Stream            *bool  `json:"stream,omitempty"`
+	Endpoint          string `json:"endpoint,omitempty"`
+	Method            string `json:"method,omitempty"`
+	Path              string `json:"path,omitempty"`
 	// Downstream request metadata is available only to authenticated monitoring
 	// APIs. Compatible usage payloads and JSONL exports intentionally omit it.
 	ClientIP              string `json:"-"`
@@ -191,11 +191,11 @@ type Payload struct {
 }
 
 const (
-	maxFailSummaryBytes            = 4096
-	maxClientIPBytes               = 64
-	maxXForwardedForBytes          = 2048
-	maxUserAgentBytes              = 1024
-	LongContextInputTokenThreshold = int64(272_000)
+	maxFailSummaryBytes                        = 4096
+	maxClientIPBytes                           = 64
+	maxXForwardedForBytes                      = 2048
+	maxUserAgentBytes                          = 1024
+	LongContextInputTokenThreshold             = int64(272_000)
 	CacheInputModeIncluded                     = "included_in_input"
 	CacheInputModeSeparate                     = "separate_from_input"
 	CacheInputModeReadIncludedCreationSeparate = "read_included_creation_separate"
@@ -249,16 +249,20 @@ func EffectiveServiceTier(context CacheInputContext, requestTier, legacyTier, re
 }
 
 type RawCacheAccountingHints struct {
-	ExplicitMode     string
-	ExplicitTotal    int64
-	HasExplicitTotal bool
-	ValidPayload     bool
+	ExplicitMode string
+	// ImportedDerivedMode records a CPAMP export's accounting result, not
+	// upstream explicit provenance. Only marked import payloads supply it.
+	ImportedDerivedMode string
+	ExplicitTotal       int64
+	HasExplicitTotal    bool
+	ValidPayload        bool
 }
 
 const (
-	canonicalTokenAccountingSchemaVersion int64 = 2
-	maxCanonicalJSONInteger               int64 = (1 << 53) - 1
-	canonicalTokenAccountingQualityComplete      = "complete"
+	importedCacheAccountingFormat                 = "cpamp_usage_export"
+	canonicalTokenAccountingSchemaVersion   int64 = 2
+	maxCanonicalJSONInteger                 int64 = (1 << 53) - 1
+	canonicalTokenAccountingQualityComplete       = "complete"
 )
 
 type canonicalTokenInputBreakdown struct {
@@ -282,6 +286,10 @@ type canonicalTokenBreakdown struct {
 
 func NormalizeCacheAccounting(context CacheInputContext, inputTokens, cachedTokens, cacheTokens, cacheReadTokens, cacheCreationTokens int64) CacheAccounting {
 	mode := InferCacheInputMode(context, cacheReadTokens, cacheCreationTokens)
+	return normalizeCacheAccountingForMode(mode, inputTokens, cachedTokens, cacheTokens, cacheReadTokens, cacheCreationTokens)
+}
+
+func normalizeCacheAccountingForMode(mode string, inputTokens, cachedTokens, cacheTokens, cacheReadTokens, cacheCreationTokens int64) CacheAccounting {
 	input := maxInt64(inputTokens, 0)
 	cacheRead := CompatibleCachedTokens(cachedTokens, cacheTokens, cacheReadTokens, cacheCreationTokens) + maxInt64(cacheReadTokens, 0)
 	cacheCreation := maxInt64(cacheCreationTokens, 0)
@@ -318,28 +326,33 @@ func NormalizeCacheAccountingWithRawJSON(
 		cacheReadTokens,
 		cacheCreationTokens,
 	)
-	if _, known := classifyCacheInputMode(context); known {
+	if _, strong := classifyStrongCacheInputMode(context); strong {
 		return accounting
 	}
-	breakdown, ok := canonicalTokenBreakdownFromJSON(raw)
-	if !ok {
-		return accounting
+	if breakdown, ok := canonicalTokenBreakdownFromJSON(raw); ok {
+		if canonical, valid := canonicalCacheAccounting(
+			breakdown,
+			inputTokens,
+			outputTokens,
+			reasoningTokens,
+			totalTokens,
+			cachedTokens,
+			cacheTokens,
+			cacheReadTokens,
+			cacheCreationTokens,
+		); valid {
+			return canonical
+		}
 	}
-	canonical, ok := canonicalCacheAccounting(
-		breakdown,
-		inputTokens,
-		outputTokens,
-		reasoningTokens,
-		totalTokens,
-		cachedTokens,
-		cacheTokens,
-		cacheReadTokens,
-		cacheCreationTokens,
-	)
-	if !ok {
-		return accounting
+	// Sanitized JSONL exports omit canonical raw evidence. Keep their marked
+	// derived result across migration without reclassifying it as raw explicit
+	// mode or trusting arbitrary persisted cache_input_mode columns.
+	if _, known := classifyCacheInputMode(context); !known {
+		if mode := RawCacheAccountingHintsFromJSON(raw).ImportedDerivedMode; mode != "" {
+			return normalizeCacheAccountingForMode(mode, inputTokens, cachedTokens, cacheTokens, cacheReadTokens, cacheCreationTokens)
+		}
 	}
-	return canonical
+	return accounting
 }
 
 func canonicalTokenBreakdownFromJSON(raw string) (canonicalTokenBreakdown, bool) {
@@ -530,12 +543,19 @@ func InferCacheInputMode(context CacheInputContext, cacheReadTokens, cacheCreati
 	return CacheInputModeIncluded
 }
 
-func classifyCacheInputMode(context CacheInputContext) (string, bool) {
+func classifyStrongCacheInputMode(context CacheInputContext) (string, bool) {
 	mode := normalizeCacheInputMode(context.ExplicitMode)
 	if mode == CacheInputModeIncluded || mode == CacheInputModeSeparate || mode == CacheInputModeReadIncludedCreationSeparate {
 		return mode, true
 	}
 	if classified, ok := classifyExecutorCacheInputMode(context.ExecutorType); ok {
+		return classified, true
+	}
+	return "", false
+}
+
+func classifyCacheInputMode(context CacheInputContext) (string, bool) {
+	if classified, ok := classifyStrongCacheInputMode(context); ok {
 		return classified, true
 	}
 	for _, provider := range []string{context.Provider, context.ProviderSnapshot} {
@@ -622,6 +642,36 @@ func classifyModelCacheInputMode(model string) (string, bool) {
 	return "", false
 }
 
+func reasoningTokensSeparateFromOutput(context CacheInputContext) bool {
+	for _, model := range []string{context.ResolvedModel, context.RequestedModel, context.DisplayModel} {
+		m := strings.ToLower(strings.TrimSpace(model))
+		if m == "" {
+			continue
+		}
+		if strings.Contains(m, "gemini") {
+			return true
+		}
+		if strings.Contains(m, "claude") || strings.Contains(m, "anthropic") ||
+			strings.Contains(m, "gpt-") || strings.Contains(m, "openai") ||
+			strings.Contains(m, "o1") || strings.Contains(m, "o3") || strings.Contains(m, "o4") ||
+			strings.Contains(m, "codex") {
+			return false
+		}
+	}
+	for _, field := range []string{context.ExecutorType, context.Provider, context.ProviderSnapshot, context.AuthType} {
+		v := strings.ToLower(strings.TrimSpace(field))
+		if v == "" {
+			continue
+		}
+		for _, marker := range []string{"gemini", "aistudio", "ai_studio", "ai-studio"} {
+			if strings.Contains(v, marker) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func RawCacheAccountingHintsFromJSON(raw string) RawCacheAccountingHints {
 	return rawCacheAccountingHintsFromJSON(raw, 0)
 }
@@ -642,6 +692,9 @@ func rawCacheAccountingHintsFromJSON(raw string, depth int) RawCacheAccountingHi
 		record = detail
 	}
 	hints := RawCacheAccountingHints{ExplicitMode: cacheInputModeFromRecord(record), ValidPayload: true}
+	if readString(record, "format") == importedCacheAccountingFormat {
+		hints.ImportedDerivedMode = derivedCacheInputModeFromRecord(record)
+	}
 	if total, ok := explicitPositiveTotalFromRecord(record); ok {
 		hints.ExplicitTotal = total
 		hints.HasExplicitTotal = true
@@ -651,12 +704,23 @@ func rawCacheAccountingHintsFromJSON(raw string, depth int) RawCacheAccountingHi
 		if hints.ExplicitMode == "" {
 			hints.ExplicitMode = nested.ExplicitMode
 		}
+		if hints.ImportedDerivedMode == "" {
+			hints.ImportedDerivedMode = nested.ImportedDerivedMode
+		}
 		if !hints.HasExplicitTotal && nested.HasExplicitTotal {
 			hints.ExplicitTotal = nested.ExplicitTotal
 			hints.HasExplicitTotal = true
 		}
 	}
 	return hints
+}
+
+func derivedCacheInputModeFromRecord(record map[string]any) string {
+	mode := normalizeCacheInputMode(readString(record, "derived_cache_input_mode", "derivedCacheInputMode"))
+	if mode == CacheInputModeIncluded || mode == CacheInputModeSeparate || mode == CacheInputModeReadIncludedCreationSeparate {
+		return mode
+	}
+	return ""
 }
 
 func cacheInputModeFromRecord(record map[string]any) string {
@@ -869,7 +933,10 @@ func NormalizeRaw(raw []byte) (Event, error) {
 		cacheCreationTokens,
 	)
 	if totalTokens <= 0 {
-		totalTokens = cacheAccounting.TotalInputTokens + maxInt64(outputTokens, 0) + maxInt64(reasoningTokens, 0)
+		totalTokens = cacheAccounting.TotalInputTokens + maxInt64(outputTokens, 0)
+		if reasoningTokensSeparateFromOutput(usageContext) {
+			totalTokens += maxInt64(reasoningTokens, 0)
+		}
 	}
 
 	event := Event{

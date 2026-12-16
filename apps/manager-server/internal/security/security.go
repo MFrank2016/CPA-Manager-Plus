@@ -59,17 +59,33 @@ func NewAdminCredential(adminKey string, source string) (model.AdminCredential, 
 	}, nil
 }
 
-func VerifyAdminKey(credential model.AdminCredential, adminKey string) bool {
-	adminKey = strings.TrimSpace(adminKey)
-	if adminKey == "" || credential.Salt == "" || credential.KeyHash == "" {
-		return false
+// IsValidAdminCredential checks supported stored credential structure without
+// deriving a key or claiming possession. Legacy salt sizes and the verifier's
+// non-positive iteration fallback remain supported.
+func IsValidAdminCredential(credential model.AdminCredential) bool {
+	_, _, ok := decodeAdminCredential(credential)
+	return ok
+}
+
+func decodeAdminCredential(credential model.AdminCredential) ([]byte, []byte, bool) {
+	if credential.Version != 1 {
+		return nil, nil, false
 	}
 	salt, err := base64.RawStdEncoding.DecodeString(credential.Salt)
-	if err != nil {
-		return false
+	if err != nil || len(salt) == 0 {
+		return nil, nil, false
 	}
 	want, err := base64.RawStdEncoding.DecodeString(credential.KeyHash)
-	if err != nil {
+	if err != nil || len(want) != sha256.Size {
+		return nil, nil, false
+	}
+	return salt, want, true
+}
+
+func VerifyAdminKey(credential model.AdminCredential, adminKey string) bool {
+	adminKey = strings.TrimSpace(adminKey)
+	salt, want, ok := decodeAdminCredential(credential)
+	if adminKey == "" || !ok {
 		return false
 	}
 	iterations := credential.Iterations
@@ -103,7 +119,13 @@ func LoadOrCreateDataKey(rawValue string, keyPath string) ([]byte, bool, error) 
 	}
 	if data, err := os.ReadFile(keyPath); err == nil {
 		key, err := parseStoredDataKey(strings.TrimSpace(string(data)))
-		return key, false, err
+		if err != nil {
+			return nil, false, err
+		}
+		if err := os.Chmod(keyPath, 0o600); err != nil {
+			return nil, false, fmt.Errorf("chmod data key %s: %w", keyPath, err)
+		}
+		return key, false, nil
 	} else if !os.IsNotExist(err) {
 		return nil, false, fmt.Errorf("read data key %s: %w", keyPath, err)
 	}
@@ -111,14 +133,40 @@ func LoadOrCreateDataKey(rawValue string, keyPath string) ([]byte, bool, error) 
 	if err != nil {
 		return nil, false, err
 	}
-	if err := os.MkdirAll(filepath.Dir(keyPath), 0o700); err != nil {
-		return nil, false, fmt.Errorf("create data key directory %s: %w", filepath.Dir(keyPath), err)
+	keyDir := filepath.Dir(keyPath)
+	_, dirStatErr := os.Lstat(keyDir)
+	if err := os.MkdirAll(keyDir, 0o700); err != nil {
+		return nil, false, fmt.Errorf("create data key directory %s: %w", keyDir, err)
+	}
+	if errors.Is(dirStatErr, os.ErrNotExist) {
+		_ = os.Chmod(keyDir, 0o700)
 	}
 	content := base64.RawStdEncoding.EncodeToString(key) + "\n"
 	if err := os.WriteFile(keyPath, []byte(content), 0o600); err != nil {
 		return nil, false, fmt.Errorf("write data key %s: %w", keyPath, err)
 	}
+	if err := os.Chmod(keyPath, 0o600); err != nil {
+		return nil, false, fmt.Errorf("chmod data key %s: %w", keyPath, err)
+	}
 	return key, true, nil
+}
+
+// LoadExistingDataKey resolves the Manager data key without ever creating one on
+// disk. Read-only inspection and upgrade verification use it so a missing or
+// concurrently removed key file fails closed instead of minting a new key.
+func LoadExistingDataKey(rawValue string, keyPath string) ([]byte, error) {
+	if strings.TrimSpace(rawValue) != "" {
+		return deriveDataKey(rawValue)
+	}
+	keyPath = strings.TrimSpace(keyPath)
+	if keyPath == "" {
+		return nil, errors.New("data key path is required")
+	}
+	data, err := os.ReadFile(keyPath)
+	if err != nil {
+		return nil, fmt.Errorf("read data key %s: %w", keyPath, err)
+	}
+	return parseStoredDataKey(strings.TrimSpace(string(data)))
 }
 
 type Protector struct {

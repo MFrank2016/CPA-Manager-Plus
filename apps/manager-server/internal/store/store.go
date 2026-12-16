@@ -10,12 +10,17 @@ import (
 	"sync"
 	"time"
 
+	adaptersqliteidentityprojection "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/adapters/sqlite/identityprojection"
+	adaptersqliteidentity "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/adapters/sqlite/identitystore"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
+	identityprojectionports "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/ports/identityprojection"
+	identitystoreports "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/ports/identitystore"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/accountaction"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/apikeyalias"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/codexinspection"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/datamigration"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/deadletter"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshstore"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/modelprice"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/quotacooldown"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/quotasnapshot"
@@ -41,6 +46,11 @@ type ManagerCollectorConfig = model.ManagerCollectorConfig
 type ManagerCodexInspectionConfig = model.ManagerCodexInspectionConfig
 type ManagerCodexInspectionScheduleConfig = model.ManagerCodexInspectionScheduleConfig
 type ManagerExternalUsageServiceConfig = model.ManagerExternalUsageServiceConfig
+type ManagerRetentionConfig = model.ManagerRetentionConfig
+type ManagerCollectorPatch = model.ManagerCollectorPatch
+type ManagerRetentionPatch = model.ManagerRetentionPatch
+type EmbeddedRuntimeDesiredLifecycle = model.EmbeddedRuntimeDesiredLifecycle
+type EmbeddedRuntimeDesiredState = model.EmbeddedRuntimeDesiredState
 type CodexInspectionRun = model.CodexInspectionRun
 type CodexInspectionResult = model.CodexInspectionResult
 type CodexInspectionLog = model.CodexInspectionLog
@@ -102,6 +112,7 @@ type AccountWindowUsageQuery = usageevent.AccountWindowUsageQuery
 type AccountWindowModelStat = usageevent.AccountWindowModelStat
 type LatestAccountRequestQuery = usageevent.LatestAccountRequestQuery
 type LatestAccountRequest = usageevent.LatestAccountRequest
+type AccountRecentBucketRow = usageevent.AccountRecentBucketRow
 type UsageRollupCheckpoint = usagerollup.Checkpoint
 type UsageRollupCatchUpResult = usagerollup.CatchUpResult
 type AccountHistoryRollupRow = usagerollup.AccountHistoryRow
@@ -129,6 +140,7 @@ type UsageArchiveRecord = usagearchive.Record
 type UsageArchiveRecordRef = usagearchive.RecordRef
 type UsageArchiveDeleteBatchResult = usagearchive.DeleteBatchResult
 type UsageArchiveRawCoverage = usagearchive.RawCoverage
+type UsageArchiveCoverageIncompleteDay = usagearchive.CoverageIncompleteDay
 type UsageMaintenanceLock = usagearchive.MaintenanceLock
 type UsageMaintenanceCounts = usagearchive.MaintenanceCounts
 type SQLitePageStats = sqliterepo.PageStats
@@ -154,25 +166,36 @@ type UsagePricingAccountSnapshot struct {
 }
 
 type Store struct {
-	db            *sql.DB
-	modelPricesMu sync.RWMutex
+	db                        *sql.DB
+	modelPricesMu             sync.RWMutex
+	derivedMaintenanceMu      sync.Mutex
+	derivedMaintenanceStopped bool
+	derivedMaintenanceWGs     []func()
 
-	Settings         setting.Repository
-	UsageEvents      usageevent.Repository
-	DeadLetters      deadletter.Repository
-	ModelPrices      modelprice.Repository
-	APIKeyAliases    apikeyalias.Repository
-	AccountActions   accountaction.Repository
-	CodexInspections codexinspection.Repository
-	DataMigrations   datamigration.Repository
-	QuotaCooldowns   quotacooldown.Repository
-	QuotaSnapshots   quotasnapshot.Repository
-	UsageAggregates  usageaggregate.Repository
-	UsageArchives    *usagearchive.Repository
-	UsagePricing     usagepricing.Repository
-	UsageMonitoring  usagemonitoring.Repository
-	UsageRollups     usagerollup.Repository
+	Settings            setting.Repository
+	UsageEvents         usageevent.Repository
+	DeadLetters         deadletter.Repository
+	ModelPrices         modelprice.Repository
+	APIKeyAliases       apikeyalias.Repository
+	AccountActions      accountaction.Repository
+	CodexInspections    codexinspection.Repository
+	DataMigrations      datamigration.Repository
+	QuotaCooldowns      quotacooldown.Repository
+	QuotaSnapshots      quotasnapshot.Repository
+	UsageAggregates     usageaggregate.Repository
+	UsagePricing        usagepricing.Repository
+	UsageMonitoring     usagemonitoring.Repository
+	UsageRollups        usagerollup.Repository
+	Identities          identitystoreports.Repository
+	IdentityProjections identityprojectionports.Repository
+	UsageArchives       *usagearchive.Repository
 }
+
+func (s *Store) FreshStore() freshstore.Store { return freshstore.New(s.db) }
+
+// SQLDB shares the Store-owned pool with composition-root repository adapters.
+// Callers must not close it; the Store retains the connection lifetime.
+func (s *Store) SQLDB() *sql.DB { return s.db }
 
 func Open(path string, protector ...*security.Protector) (*Store, error) {
 	db, err := sqliterepo.Open(path)
@@ -184,22 +207,24 @@ func Open(path string, protector ...*security.Protector) (*Store, error) {
 
 func New(db *sql.DB, protector ...*security.Protector) *Store {
 	return &Store{
-		db:               db,
-		Settings:         setting.New(db, protector...),
-		UsageEvents:      usageevent.New(db),
-		DeadLetters:      deadletter.New(db),
-		ModelPrices:      modelprice.New(db),
-		APIKeyAliases:    apikeyalias.New(db),
-		AccountActions:   accountaction.New(db),
-		CodexInspections: codexinspection.New(db),
-		DataMigrations:   datamigration.New(db),
-		QuotaCooldowns:   quotacooldown.New(db),
-		QuotaSnapshots:   quotasnapshot.New(db),
-		UsageAggregates:  usageaggregate.New(db),
-		UsageArchives:    usagearchive.New(db),
-		UsagePricing:     usagepricing.New(db),
-		UsageMonitoring:  usagemonitoring.New(db),
-		UsageRollups:     usagerollup.New(db),
+		db:                  db,
+		Settings:            setting.New(db, protector...),
+		UsageEvents:         usageevent.New(db),
+		DeadLetters:         deadletter.New(db),
+		ModelPrices:         modelprice.New(db),
+		APIKeyAliases:       apikeyalias.New(db),
+		AccountActions:      accountaction.New(db),
+		CodexInspections:    codexinspection.New(db),
+		DataMigrations:      datamigration.New(db),
+		QuotaCooldowns:      quotacooldown.New(db),
+		QuotaSnapshots:      quotasnapshot.New(db),
+		UsageAggregates:     usageaggregate.New(db),
+		UsagePricing:        usagepricing.New(db),
+		UsageMonitoring:     usagemonitoring.New(db),
+		UsageRollups:        usagerollup.New(db),
+		Identities:          adaptersqliteidentity.New(db),
+		IdentityProjections: adaptersqliteidentityprojection.New(db),
+		UsageArchives:       usagearchive.New(db),
 	}
 }
 
@@ -211,10 +236,34 @@ func (s *Store) Close() error {
 }
 
 func (s *Store) StartDerivedMaintenance(ctx context.Context) {
+	if s == nil || s.db == nil || ctx == nil || ctx.Err() != nil {
+		return
+	}
+	s.derivedMaintenanceMu.Lock()
+	if s.derivedMaintenanceStopped || ctx.Err() != nil {
+		s.derivedMaintenanceMu.Unlock()
+		return
+	}
+	wait := sqliterepo.StartDerivedMaintenanceTracked(ctx, s.db)
+	s.derivedMaintenanceWGs = append(s.derivedMaintenanceWGs, wait)
+	s.derivedMaintenanceMu.Unlock()
+}
+
+// WaitDerivedMaintenance waits until every StartDerivedMaintenance goroutine has exited.
+func (s *Store) WaitDerivedMaintenance() {
 	if s == nil {
 		return
 	}
-	sqliterepo.StartDerivedMaintenance(ctx, s.db)
+	s.derivedMaintenanceMu.Lock()
+	s.derivedMaintenanceStopped = true
+	waits := s.derivedMaintenanceWGs
+	s.derivedMaintenanceWGs = nil
+	s.derivedMaintenanceMu.Unlock()
+	for _, wait := range waits {
+		if wait != nil {
+			wait()
+		}
+	}
 }
 
 func (s *Store) RunDerivedStartupMaintenance(ctx context.Context) error {
@@ -267,6 +316,30 @@ func (s *Store) NormalizeLegacyConnectionStorage(ctx context.Context, cfg Manage
 
 func (s *Store) LoadManagerConfig(ctx context.Context) (ManagerConfig, bool, error) {
 	return s.Settings.LoadManagerConfig(ctx)
+}
+
+func (s *Store) PatchManagerCollectorEnabled(ctx context.Context, enabled bool) (bool, error) {
+	return s.Settings.PatchManagerCollectorEnabled(ctx, enabled)
+}
+
+func (s *Store) PatchManagerCollectorConfig(ctx context.Context, patch ManagerCollectorPatch) (bool, error) {
+	return s.Settings.PatchManagerCollectorConfig(ctx, patch)
+}
+
+func (s *Store) PatchManagerRetentionConfig(ctx context.Context, patch ManagerRetentionPatch) (bool, error) {
+	return s.Settings.PatchManagerRetentionConfig(ctx, patch)
+}
+
+func (s *Store) SetEmbeddedRuntimeDesiredLifecycle(ctx context.Context, desired EmbeddedRuntimeDesiredLifecycle) (EmbeddedRuntimeDesiredState, error) {
+	return s.Settings.SetEmbeddedRuntimeDesiredLifecycle(ctx, desired)
+}
+
+func (s *Store) SeedEmbeddedRuntimeDesiredLifecycleIfAbsent(ctx context.Context, desired EmbeddedRuntimeDesiredLifecycle) (bool, error) {
+	return s.Settings.SeedEmbeddedRuntimeDesiredLifecycleIfAbsent(ctx, desired)
+}
+
+func (s *Store) LoadEmbeddedRuntimeDesiredState(ctx context.Context) (EmbeddedRuntimeDesiredState, bool, error) {
+	return s.Settings.LoadEmbeddedRuntimeDesiredState(ctx)
 }
 
 func (s *Store) SaveAutomationSettings(ctx context.Context, settings AutomationSettings) (AutomationSettings, error) {
@@ -580,6 +653,13 @@ func (s *Store) RecordUsagePricingFailure(ctx context.Context, rollupErr error, 
 	return s.UsagePricing.RecordFailure(ctx, rollupErr, nowMS)
 }
 
+func (s *Store) CatchUpIdentityProjection(ctx context.Context, limit int, nowMS int64) (identityprojectionports.CatchUpResult, error) {
+	if s == nil || s.IdentityProjections == nil {
+		return identityprojectionports.CatchUpResult{}, nil
+	}
+	return s.IdentityProjections.CatchUp(ctx, limit, nowMS)
+}
+
 func (s *Store) CatchUpUsageMonitoringStats(ctx context.Context, limit int, nowMS int64) (UsageMonitoringCatchUpResult, error) {
 	ready, err := s.UsageCacheAccountingMigrationReady(ctx)
 	if err != nil {
@@ -887,6 +967,14 @@ func (s *Store) RecentAccountRequests(ctx context.Context, targets []LatestAccou
 	return s.UsageEvents.RecentAccountRequests(ctx, targets, limit)
 }
 
+func (s *Store) RecentAccountRequestBuckets(
+	ctx context.Context,
+	targets []LatestAccountRequestQuery,
+	fromMS, toMS, bucketMS int64,
+) ([]AccountRecentBucketRow, error) {
+	return s.UsageEvents.RecentAccountRequestBuckets(ctx, targets, fromMS, toMS, bucketMS)
+}
+
 func (s *Store) DashboardHourlyRollupRows(ctx context.Context, fromMS, toMS int64) ([]DashboardHourlyRollupRow, error) {
 	return s.UsageRollups.DashboardHourlyRows(ctx, fromMS, toMS)
 }
@@ -911,12 +999,28 @@ func (s *Store) ListDueQuotaCooldowns(ctx context.Context, nowMS int64, limit in
 	return s.QuotaCooldowns.ListDue(ctx, nowMS, limit)
 }
 
-func (s *Store) MarkQuotaCooldownRecovered(ctx context.Context, id int64, recoveredAtMS int64) error {
-	return s.QuotaCooldowns.MarkRecovered(ctx, id, recoveredAtMS)
+func (s *Store) MarkQuotaCooldownRecovered(ctx context.Context, id int64, expectedUpdatedAtMS int64, recoveredAtMS int64) error {
+	return s.QuotaCooldowns.MarkRecovered(ctx, id, expectedUpdatedAtMS, recoveredAtMS)
 }
 
-func (s *Store) MarkQuotaCooldownSkipped(ctx context.Context, id int64, reason string) error {
-	return s.QuotaCooldowns.MarkSkipped(ctx, id, reason)
+func (s *Store) MarkQuotaCooldownSkipped(ctx context.Context, id int64, expectedUpdatedAtMS int64, reason string) error {
+	return s.QuotaCooldowns.MarkSkipped(ctx, id, expectedUpdatedAtMS, reason)
+}
+
+func (s *Store) ClaimQuotaCooldownRecovery(ctx context.Context, id int64, expectedUpdatedAtMS int64, reason string) (int64, error) {
+	return s.QuotaCooldowns.ClaimRecovery(ctx, id, expectedUpdatedAtMS, reason)
+}
+
+func (s *Store) MarkQuotaCooldownClaimedRecovered(ctx context.Context, id int64, claimedUpdatedAtMS int64, recoveredAtMS int64) error {
+	return s.QuotaCooldowns.MarkClaimedRecovered(ctx, id, claimedUpdatedAtMS, recoveredAtMS)
+}
+
+func (s *Store) MarkQuotaCooldownClaimedSkipped(ctx context.Context, id int64, claimedUpdatedAtMS int64, reason string) error {
+	return s.QuotaCooldowns.MarkClaimedSkipped(ctx, id, claimedUpdatedAtMS, reason)
+}
+
+func (s *Store) ReopenQuotaCooldownClaim(ctx context.Context, id int64, claimedUpdatedAtMS int64, reason string) error {
+	return s.QuotaCooldowns.ReopenClaim(ctx, id, claimedUpdatedAtMS, reason)
 }
 
 func (s *Store) RecordQuotaCooldownFailure(ctx context.Context, id int64, reason string) error {
@@ -932,6 +1036,17 @@ func (s *Store) DeadLetterExistsSince(ctx context.Context, payload string, parse
 		return s.DeadLetters.ExistsSince(ctx, payload, "", sinceMS)
 	}
 	return s.DeadLetters.ExistsSince(ctx, payload, parseErr.Error(), sinceMS)
+}
+
+func (s *Store) DeadLetterMaxID(ctx context.Context) (int64, error) {
+	return s.DeadLetters.MaxID(ctx)
+}
+
+func (s *Store) DeadLetterExistsAfterID(ctx context.Context, afterID int64, payload string, parseErr error) (bool, error) {
+	if parseErr == nil {
+		return s.DeadLetters.ExistsAfterID(ctx, afterID, payload, "")
+	}
+	return s.DeadLetters.ExistsAfterID(ctx, afterID, payload, parseErr.Error())
 }
 
 func (s *Store) RecentEvents(ctx context.Context, limit int) ([]usage.Event, error) {

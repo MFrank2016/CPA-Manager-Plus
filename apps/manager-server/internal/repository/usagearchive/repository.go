@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"slices"
 	"strings"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/coverageincomplete"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/datamigration"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageaggregate"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageevent"
@@ -168,6 +170,20 @@ type RawCoverage struct {
 	RawDeletedEventCount  int64 `json:"raw_deleted_event_count"`
 	MinDeletedTimestampMS int64 `json:"min_deleted_timestamp_ms,omitempty"`
 	MaxDeletedTimestampMS int64 `json:"max_deleted_timestamp_ms,omitempty"`
+	// Incomplete reports whether any day in the range carries a permanent
+	// Upgrade mark, and IncompleteDays names each of those days with its
+	// reason. The counts above still describe exactly what this store holds: a
+	// marked day is a lower bound, not a different number.
+	Incomplete     bool                    `json:"incomplete"`
+	IncompleteDays []CoverageIncompleteDay `json:"incomplete_days,omitempty"`
+}
+
+// CoverageIncompleteDay is one UTC day whose covered numbers are a permanent
+// lower bound. The v2 Upgrade marked it because the source can never be read
+// again for it, so no read may present the day as complete.
+type CoverageIncompleteDay struct {
+	Day    string `json:"day"`
+	Reason string `json:"reason"`
 }
 
 type MaintenanceLock struct {
@@ -310,15 +326,7 @@ func (r *Repository) ListRuns(ctx context.Context, filter RunListFilter) (RunLis
 		args = append(args, filter.BeforeCreatedAtMS, filter.BeforeCreatedAtMS, filter.BeforeID)
 	}
 	args = append(args, filter.Limit+1)
-	rows, err := r.db.QueryContext(ctx, `select
-		id, mode, schema_version, format, status, resume_status, requested_stage,
-		progress_phase, progress_current, progress_total, progress_unit, progress_updated_at_ms, cutoff_timestamp_ms,
-		target_event_id, event_count, estimated_bytes, last_archived_event_id,
-		archived_event_count, archived_uncompressed_bytes, archived_compressed_bytes,
-		archive_digest, manifest_file, manifest_sha256, last_deleted_event_id,
-		deleted_event_count, created_at_ms, updated_at_ms, started_at_ms, archived_at_ms,
-		verified_at_ms, delete_started_at_ms, completed_at_ms, last_error
-	from usage_archive_runs where `+where+` order by created_at_ms desc, id desc limit ?`, args...)
+	rows, err := r.db.QueryContext(ctx, archiveRunsSelectSQL+` where `+where+` order by created_at_ms desc, id desc limit ?`, args...)
 	if err != nil {
 		return RunListResult{}, err
 	}
@@ -553,11 +561,13 @@ func requestedStageSatisfied(run Run, stage string) bool {
 }
 
 func (r *Repository) Segments(ctx context.Context, runID string) ([]Segment, error) {
-	rows, err := r.db.QueryContext(ctx, `select
-		run_id, sequence, status, file_name, first_event_id, last_event_id,
-		min_timestamp_ms, max_timestamp_ms, event_count, uncompressed_bytes,
-		compressed_bytes, content_sha256, event_hash_digest, created_at_ms, verified_at_ms
-	from usage_archive_segments where run_id = ? order by sequence`, runID)
+	return segmentsQuery(ctx, r.db, runID)
+}
+
+func segmentsQuery(ctx context.Context, query interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, runID string) ([]Segment, error) {
+	rows, err := query.QueryContext(ctx, archiveSegmentsSelectSQL+` where run_id = ? order by sequence`, runID)
 	if err != nil {
 		return nil, err
 	}
@@ -622,6 +632,19 @@ func (r *Repository) RawCoverage(ctx context.Context, fromTimestampMS, toTimesta
 		if err := tx.QueryRowContext(ctx, `select count(*) from usage_events
 			where timestamp_ms >= ? and timestamp_ms < ?`, fromTimestampMS, toTimestampMS).Scan(&coverage.RawEventCount); err != nil {
 			return RawCoverage{}, err
+		}
+	}
+	// The marks are read in the same snapshot as the counts they qualify, so a
+	// day cannot be reported complete beside an incomplete number.
+	marks, err := coverageincomplete.DaysIn(ctx, tx, fromTimestampMS, toTimestampMS)
+	if err != nil {
+		return RawCoverage{}, err
+	}
+	if len(marks) > 0 {
+		coverage.Incomplete = true
+		coverage.IncompleteDays = make([]CoverageIncompleteDay, 0, len(marks))
+		for _, mark := range marks {
+			coverage.IncompleteDays = append(coverage.IncompleteDays, CoverageIncompleteDay{Day: mark.Day, Reason: mark.Reason})
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -878,19 +901,7 @@ func (r *Repository) Records(ctx context.Context, runID string, afterEventID int
 	if err := validateRunContract(run); err != nil {
 		return nil, err
 	}
-	rows, err := r.db.QueryContext(ctx, `select
-		e.id,
-		e.event_hash,
-		e.timestamp_ms,
-		`+archiveRecordExpression+` as payload
-	from usage_events e
-	where e.id > ? and e.id <= ? and e.timestamp_ms < ?
-		and not exists (
-			select 1 from usage_archive_event_refs archived
-			where archived.event_hash = e.event_hash
-		)
-	order by e.id asc
-	limit ?`, run.SchemaVersion, afterEventID, run.TargetEventID, run.CutoffTimestampMS, limit)
+	rows, err := r.db.QueryContext(ctx, archiveRecordsSQL, run.SchemaVersion, afterEventID, run.TargetEventID, run.CutoffTimestampMS, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -991,29 +1002,10 @@ func (r *Repository) RecordSegment(ctx context.Context, runID string, segment Se
 		return Run{}, err
 	}
 	for _, ref := range refs {
-		if _, err := tx.ExecContext(ctx, `insert or ignore into usage_event_identity_ledger (
-			event_hash, raw_event_id, timestamp_ms, bucket_ms, aggregate_schema_version,
-			first_seen_at_ms, updated_at_ms
-		)
-		select
-			e.event_hash,
-			e.id,
-			e.timestamp_ms,
-			e.timestamp_ms - (e.timestamp_ms % 3600000),
-			0,
-			case when e.created_at_ms > 0 then e.created_at_ms else ? end,
-			?
-		from usage_events e
-		where e.id = ? and e.event_hash = ?`, nowMS, nowMS, ref.EventID, ref.EventHash); err != nil {
+		if _, err := tx.ExecContext(ctx, recordSegmentLedgerInsertSQL, nowMS, nowMS, ref.EventID, ref.EventHash); err != nil {
 			return Run{}, err
 		}
-		result, err := tx.ExecContext(ctx, `update usage_event_identity_ledger set
-			raw_event_id = ?,
-			timestamp_ms = (select timestamp_ms from usage_events where id = ? and event_hash = ?),
-			bucket_ms = (select timestamp_ms - (timestamp_ms % 3600000)
-				from usage_events where id = ? and event_hash = ?),
-			updated_at_ms = ?
-		where event_hash = ? and (raw_event_id is null or raw_event_id = ?)`,
+		result, err := tx.ExecContext(ctx, recordSegmentLedgerUpdateSQL,
 			ref.EventID,
 			ref.EventID,
 			ref.EventHash,
@@ -1033,13 +1025,7 @@ func (r *Repository) RecordSegment(ctx context.Context, runID string, segment Se
 		if updated != 1 {
 			return Run{}, fmt.Errorf("%w: identity ledger missing archive event %d", ErrCoverageIncomplete, ref.EventID)
 		}
-		result, err = tx.ExecContext(ctx, `insert into usage_archive_event_refs (
-			event_hash, run_id, segment_sequence, raw_event_id, timestamp_ms,
-			archived_at_ms, raw_deleted_at_ms
-		)
-		select event_hash, ?, ?, raw_event_id, timestamp_ms, ?, null
-		from usage_event_identity_ledger
-		where event_hash = ? and raw_event_id = ?`,
+		result, err = tx.ExecContext(ctx, recordSegmentRefsInsertSQL,
 			runID,
 			segment.Sequence,
 			nowMS,
@@ -1219,12 +1205,45 @@ func (r *Repository) MarkVerified(ctx context.Context, runID string, nowMS int64
 	return r.Run(ctx, runID)
 }
 
-func (r *Repository) DeleteBatch(ctx context.Context, runID string, limit int, nowMS int64) (DeleteBatchResult, error) {
+// DeleteFileCheck only rechecks file identity/version metadata. It must not hash,
+// decompress, parse archive contents, reenter SQLite, or publish progress.
+type DeleteFileCheck func(context.Context) error
+
+// DeleteFileVerifier binds this batch's archive evidence to fully verified files
+// outside a transaction and returns a cheap file-version check. An invocation may
+// reuse content verification only while evidence and file versions still match.
+type DeleteFileVerifier func(context.Context, Run, []Segment) (DeleteFileCheck, error)
+
+// DeleteBatch verifies files before taking the SQLite write lock. Inside the
+// transaction it rechecks every database safety gate, binds the verified snapshot
+// to current evidence, and checks file versions before deleting and committing.
+func (r *Repository) DeleteBatch(ctx context.Context, runID string, limit int, nowMS int64, prepareFiles DeleteFileVerifier) (DeleteBatchResult, error) {
+	if prepareFiles == nil {
+		return DeleteBatchResult{}, fmt.Errorf("%w: archive file verifier is required", ErrCoverageIncomplete)
+	}
 	if limit <= 0 {
 		limit = 1_000
 	}
 	if nowMS <= 0 {
 		return DeleteBatchResult{}, fmt.Errorf("nowMS must be greater than zero")
+	}
+	verifiedRun, err := r.Run(ctx, runID)
+	if err != nil {
+		return DeleteBatchResult{}, err
+	}
+	verifiedSegments, err := r.Segments(ctx, runID)
+	if err != nil {
+		return DeleteBatchResult{}, err
+	}
+	if err := validateDeleteArchiveEvidence(verifiedRun, verifiedSegments); err != nil {
+		return DeleteBatchResult{}, err
+	}
+	checkFiles, err := prepareFiles(ctx, verifiedRun, slices.Clone(verifiedSegments))
+	if err != nil {
+		return DeleteBatchResult{}, fmt.Errorf("revalidate usage archive before raw cleanup batch: %w", err)
+	}
+	if checkFiles == nil {
+		return DeleteBatchResult{}, fmt.Errorf("%w: archive file version check is required", ErrCoverageIncomplete)
 	}
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1244,9 +1263,35 @@ func (r *Repository) DeleteBatch(ctx context.Context, runID string, limit int, n
 	if err := validateRunContract(run); err != nil {
 		return DeleteBatchResult{}, err
 	}
+	if (run.Mode != RunModeManual && run.Mode != RunModeRetention) ||
+		(run.RequestedStage != "" && run.RequestedStage != StatusDeleting) || run.DeleteStartedAtMS <= 0 {
+		return DeleteBatchResult{}, fmt.Errorf("%w: raw cleanup is not authorized for this run", ErrInvalidState)
+	}
+	if err := validateDeleteLock(ctx, tx, run.ID); err != nil {
+		return DeleteBatchResult{}, err
+	}
+	if err := validateCoverage(ctx, tx, run); err != nil {
+		return DeleteBatchResult{}, err
+	}
 	aggregateState, err := validateCurrentDeleteReadiness(ctx, tx, run)
 	if err != nil {
 		return DeleteBatchResult{}, err
+	}
+	if err := validateDeletedRetainedProjection(ctx, tx, run); err != nil {
+		return DeleteBatchResult{}, err
+	}
+	segments, err := segmentsQuery(ctx, tx, run.ID)
+	if err != nil {
+		return DeleteBatchResult{}, err
+	}
+	if err := validateDeleteArchiveEvidence(run, segments); err != nil {
+		return DeleteBatchResult{}, err
+	}
+	if deleteEvidenceRun(run) != deleteEvidenceRun(verifiedRun) || !slices.Equal(segments, verifiedSegments) {
+		return DeleteBatchResult{}, fmt.Errorf("%w: archive evidence changed during file verification", ErrCoverageIncomplete)
+	}
+	if err := checkFiles(ctx); err != nil {
+		return DeleteBatchResult{}, fmt.Errorf("recheck usage archive files before raw cleanup batch: %w", err)
 	}
 	var staleWatermarkRef bool
 	if err := tx.QueryRowContext(ctx, deleteBatchWatermarkCheckQuery, runID, run.LastDeletedEventID).Scan(&staleWatermarkRef); err != nil {
@@ -1259,7 +1304,7 @@ func (r *Repository) DeleteBatch(ctx context.Context, runID string, limit int, n
 			run.LastDeletedEventID,
 		)
 	}
-	rows, err := tx.QueryContext(ctx, deleteBatchCandidatesQuery, runID, run.LastDeletedEventID, limit)
+	rows, err := tx.QueryContext(ctx, deleteCandidatesSQL, runID, run.LastDeletedEventID, limit)
 	if err != nil {
 		return DeleteBatchResult{}, err
 	}
@@ -1301,7 +1346,7 @@ func (r *Repository) DeleteBatch(ctx context.Context, runID string, limit int, n
 				candidate.TimestampMS,
 			)
 		}
-		if !rawID.Valid || !rawHash.Valid || rawHash.String != candidate.EventHash ||
+		if !rawID.Valid || rawID.Int64 != candidate.ID || !rawHash.Valid || rawHash.String != candidate.EventHash ||
 			!rawTimestampMS.Valid || rawTimestampMS.Int64 != candidate.TimestampMS {
 			_ = rows.Close()
 			return DeleteBatchResult{}, fmt.Errorf("%w: an archived raw event disappeared outside bounded delete", ErrCoverageIncomplete)
@@ -1342,6 +1387,8 @@ func (r *Repository) DeleteBatch(ctx context.Context, runID string, limit int, n
 		// A projection watermark is not proof that every retained row is actually
 		// present. Repair only missing or timestamp-mismatched rows, then prove the
 		// whole bounded batch is retained before any irreversible raw deletion.
+		// This handoff proves row presence and matching event timestamps, not
+		// field-by-field semantic integrity. Projection writers own those fields.
 		candidateIDs := make([]int64, len(candidates))
 		for index, candidate := range candidates {
 			candidateIDs[index] = candidate.ID
@@ -1402,23 +1449,17 @@ func (r *Repository) DeleteBatch(ctx context.Context, runID string, limit int, n
 	type dailyDeleted struct{ count, minMS, maxMS int64 }
 	daily := make(map[int64]dailyDeleted)
 	if len(candidates) > 0 {
-		deleteRawStmt, err := tx.PrepareContext(ctx, `delete from usage_events
-			where id = ? and event_hash = ?`)
+		deleteRawStmt, err := tx.PrepareContext(ctx, deleteRawEventSQL)
 		if err != nil {
 			return DeleteBatchResult{}, err
 		}
 		defer deleteRawStmt.Close()
-		detachLedgerStmt, err := tx.PrepareContext(ctx, `update usage_event_identity_ledger set
-			raw_event_id = null, updated_at_ms = ?
-			where event_hash = ? and raw_event_id = ?`)
+		detachLedgerStmt, err := tx.PrepareContext(ctx, deleteDetachLedgerSQL)
 		if err != nil {
 			return DeleteBatchResult{}, err
 		}
 		defer detachLedgerStmt.Close()
-		markRefDeletedStmt, err := tx.PrepareContext(ctx, `update usage_archive_event_refs set
-			raw_deleted_at_ms = ?
-			where run_id = ? and event_hash = ? and raw_event_id = ?
-				and raw_deleted_at_ms is null`)
+		markRefDeletedStmt, err := tx.PrepareContext(ctx, deleteMarkRefSQL)
 		if err != nil {
 			return DeleteBatchResult{}, err
 		}
@@ -1479,13 +1520,7 @@ func (r *Repository) DeleteBatch(ctx context.Context, runID string, limit int, n
 		}
 	}
 	for day, entry := range daily {
-		if _, err := tx.ExecContext(ctx, `insert into usage_archive_deleted_coverage_daily (
-			utc_day, deleted_event_count, min_timestamp_ms, max_timestamp_ms
-		) values (?, ?, ?, ?)
-		on conflict(utc_day) do update set
-			deleted_event_count = deleted_event_count + excluded.deleted_event_count,
-			min_timestamp_ms = min(min_timestamp_ms, excluded.min_timestamp_ms),
-			max_timestamp_ms = max(max_timestamp_ms, excluded.max_timestamp_ms)`,
+		if _, err := tx.ExecContext(ctx, deleteDailyCoverageUpsertSQL,
 			day, entry.count, entry.minMS, entry.maxMS); err != nil {
 			return DeleteBatchResult{}, err
 		}
@@ -1529,6 +1564,9 @@ func (r *Repository) DeleteBatch(ctx context.Context, runID string, limit int, n
 			return DeleteBatchResult{}, err
 		}
 	}
+	if err := checkFiles(ctx); err != nil {
+		return DeleteBatchResult{}, fmt.Errorf("recheck usage archive files before raw cleanup commit: %w", err)
+	}
 	if err := tx.Commit(); err != nil {
 		return DeleteBatchResult{}, err
 	}
@@ -1537,6 +1575,15 @@ func (r *Repository) DeleteBatch(ctx context.Context, runID string, limit int, n
 		return DeleteBatchResult{}, err
 	}
 	return DeleteBatchResult{Deleted: len(candidates), LastID: lastID, Completed: completed, Run: updated}, nil
+}
+
+// Progress writes may occur during file verification. Only telemetry is excluded;
+// archive identity, authorization, verification and deletion checkpoints must match.
+func deleteEvidenceRun(run Run) Run {
+	run.UpdatedAtMS = 0
+	run.ProgressPhase, run.ProgressUnit, run.LastError = "", "", ""
+	run.ProgressCurrent, run.ProgressTotal, run.ProgressUpdatedAtMS = 0, 0, 0
+	return run
 }
 
 func (r *Repository) RecordFailure(ctx context.Context, runID, resumeStatus string, failure error, nowMS int64) (Run, error) {
@@ -1623,15 +1670,7 @@ func previewQuery(ctx context.Context, queryer interface {
 func runQuery(ctx context.Context, queryer interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }, id string) (Run, error) {
-	run, err := scanRun(queryer.QueryRowContext(ctx, `select
-		id, mode, schema_version, format, status, resume_status, requested_stage,
-		progress_phase, progress_current, progress_total, progress_unit, progress_updated_at_ms, cutoff_timestamp_ms,
-		target_event_id, event_count, estimated_bytes, last_archived_event_id,
-		archived_event_count, archived_uncompressed_bytes, archived_compressed_bytes,
-		archive_digest, manifest_file, manifest_sha256, last_deleted_event_id,
-		deleted_event_count, created_at_ms, updated_at_ms, started_at_ms, archived_at_ms,
-		verified_at_ms, delete_started_at_ms, completed_at_ms, last_error
-	from usage_archive_runs where id = ?`, id))
+	run, err := scanRun(queryer.QueryRowContext(ctx, archiveRunsSelectSQL+` where id = ?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Run{}, ErrNotFound
 	}
@@ -1750,6 +1789,39 @@ func releaseLock(ctx context.Context, tx *sql.Tx, runID string) error {
 	return err
 }
 
+func validateDeleteLock(ctx context.Context, tx *sql.Tx, runID string) error {
+	var owner, operation string
+	err := tx.QueryRowContext(ctx, `select run_id, operation from usage_maintenance_locks where name = ?`, MaintenanceLockName).Scan(&owner, &operation)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && (owner != runID || operation != StatusDeleting)) {
+		return fmt.Errorf("%w: raw cleanup no longer owns the maintenance lock", ErrMaintenanceLocked)
+	}
+	return err
+}
+
+func validateDeleteArchiveEvidence(run Run, segments []Segment) error {
+	if run.VerifiedAtMS <= 0 || run.ArchivedAtMS <= 0 || run.ArchiveDigest == "" ||
+		run.ManifestFile == "" || run.ManifestSHA256 == "" || len(segments) == 0 {
+		return fmt.Errorf("%w: verified archive evidence is missing", ErrCoverageIncomplete)
+	}
+	var count, uncompressed, compressed, lastID int64
+	for index, segment := range segments {
+		if segment.RunID != run.ID || segment.Sequence != index+1 || segment.Status != SegmentStatusVerified ||
+			segment.VerifiedAtMS <= 0 || segment.FirstEventID <= lastID || segment.LastEventID < segment.FirstEventID ||
+			segment.EventCount <= 0 || segment.ContentSHA256 == "" || segment.EventHashDigest == "" {
+			return fmt.Errorf("%w: segment %d verification is incomplete", ErrCoverageIncomplete, segment.Sequence)
+		}
+		count += segment.EventCount
+		uncompressed += segment.UncompressedBytes
+		compressed += segment.CompressedBytes
+		lastID = segment.LastEventID
+	}
+	if count != run.EventCount || uncompressed != run.ArchivedUncompressedBytes ||
+		compressed != run.ArchivedCompressedBytes || lastID != run.LastArchivedEventID || lastID != run.TargetEventID {
+		return fmt.Errorf("%w: verified segments do not cover the archive run", ErrCoverageIncomplete)
+	}
+	return nil
+}
+
 func validateCoverage(ctx context.Context, tx *sql.Tx, run Run) error {
 	if run.ArchivedEventCount != run.EventCount {
 		return fmt.Errorf("%w: archived %d of %d events", ErrCoverageIncomplete, run.ArchivedEventCount, run.EventCount)
@@ -1772,6 +1844,8 @@ func validateCoverage(ctx context.Context, tx *sql.Tx, run Run) error {
 		coalesce(sum(case
 			when ledger.aggregate_schema_version = ?
 				and ledger.aggregate_structure_revision = ?
+				and ledger.timestamp_ms = archived.timestamp_ms
+				and ledger.bucket_ms = archived.timestamp_ms - (archived.timestamp_ms % 3600000)
 				and (
 					(archived.raw_deleted_at_ms is null and ledger.raw_event_id = archived.raw_event_id)
 					or (archived.raw_deleted_at_ms is not null and ledger.raw_event_id is null)
@@ -1813,21 +1887,8 @@ func validateDeleteCoverage(ctx context.Context, tx *sql.Tx, run Run) error {
 	if _, err := validateCurrentDeleteReadiness(ctx, tx, run); err != nil {
 		return err
 	}
-	// A rollup watermark proves worker progress, not that retained rows from an
-	// interrupted delete are still materialized. Never resume destructive cleanup
-	// if this run has already lost an exact retained projection row.
-	var retainedProjectionIncomplete bool
-	if err := tx.QueryRowContext(ctx, `select exists (
-		select 1
-		from usage_archive_event_refs archived
-		left join usage_monitoring_event_projection_v1 p on p.event_id = archived.raw_event_id
-		where archived.run_id = ? and archived.raw_deleted_at_ms is not null
-			and (p.event_id is null or p.timestamp_ms <> archived.timestamp_ms)
-	)`, run.ID).Scan(&retainedProjectionIncomplete); err != nil {
+	if err := validateDeletedRetainedProjection(ctx, tx, run); err != nil {
 		return err
-	}
-	if retainedProjectionIncomplete {
-		return fmt.Errorf("%w: retained usage projection is missing a deleted archive event", ErrCoverageIncomplete)
 	}
 	var staleWatermarkRef bool
 	if err := tx.QueryRowContext(ctx, deleteBatchWatermarkCheckQuery, run.ID, run.LastDeletedEventID).Scan(&staleWatermarkRef); err != nil {
@@ -1849,6 +1910,26 @@ func validateDeleteCoverage(ctx context.Context, tx *sql.Tx, run Run) error {
 	}
 	if missingRaw {
 		return fmt.Errorf("%w: an archived raw event disappeared outside bounded delete", ErrCoverageIncomplete)
+	}
+	return nil
+}
+
+func validateDeletedRetainedProjection(ctx context.Context, tx *sql.Tx, run Run) error {
+	// A rollup watermark proves worker progress, not that retained rows from an
+	// interrupted delete are still materialized. Never resume destructive cleanup
+	// if this run has already lost an exact retained projection row.
+	var retainedProjectionIncomplete bool
+	if err := tx.QueryRowContext(ctx, `select exists (
+		select 1
+		from usage_archive_event_refs archived
+		left join usage_monitoring_event_projection_v1 p on p.event_id = archived.raw_event_id
+		where archived.run_id = ? and archived.raw_deleted_at_ms is not null
+			and (p.event_id is null or p.timestamp_ms <> archived.timestamp_ms)
+	)`, run.ID).Scan(&retainedProjectionIncomplete); err != nil {
+		return err
+	}
+	if retainedProjectionIncomplete {
+		return fmt.Errorf("%w: retained usage projection is missing a deleted archive event", ErrCoverageIncomplete)
 	}
 	return nil
 }
@@ -2117,7 +2198,50 @@ func validateCurrentDeleteReadiness(
 			)
 		}
 	}
+	if err := validateGatewayIdentityCoverage(ctx, tx, run); err != nil {
+		return hourlyAggregateCoverageState{}, err
+	}
 	return aggregateState, nil
+}
+
+func validateGatewayIdentityCoverage(ctx context.Context, tx *sql.Tx, run Run) error {
+	var version int
+	var status string
+	var coverage, bindingRevision, sourceRevision int64
+	if err := tx.QueryRowContext(ctx, `select p.schema_version, p.status,
+		p.last_processed_event_id, p.binding_revision, s.revision
+		from gateway_usage_identity_projection_state p
+		join gateway_source_binding_revision s on s.id = 1
+		where p.state_name = 'canonical_identity_v1'`).Scan(
+		&version, &status, &coverage, &bindingRevision, &sourceRevision); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: canonical identity checkpoint is missing", ErrCoverageIncomplete)
+		}
+		return err
+	}
+	if version != 1 || (status != "ready" && status != "backfilling") ||
+		coverage < run.TargetEventID || bindingRevision != sourceRevision {
+		return fmt.Errorf("%w: canonical identity projection is not current through archive target", ErrCoverageIncomplete)
+	}
+	var incomplete bool
+	if err := tx.QueryRowContext(ctx, `select exists (
+		select 1 from usage_archive_event_refs archived
+		left join usage_events e on e.id = archived.raw_event_id
+		left join gateway_usage_identity_projection_v1 p on p.usage_event_id = archived.raw_event_id
+		where archived.run_id = ?
+			and (p.usage_event_id is null or p.schema_version <> 1 or p.event_hash <> archived.event_hash
+				or p.evidence_timestamp_ms <> archived.timestamp_ms
+				or (archived.raw_deleted_at_ms is null and
+					(e.id is null or e.event_hash <> archived.event_hash or e.timestamp_ms <> archived.timestamp_ms
+						or p.request_id <> coalesce(e.request_id, '')))
+				or (archived.raw_deleted_at_ms is not null and e.id is not null))
+	)`, run.ID).Scan(&incomplete); err != nil {
+		return err
+	}
+	if incomplete {
+		return fmt.Errorf("%w: canonical identity projection is missing or mismatches an archive event", ErrCoverageIncomplete)
+	}
+	return nil
 }
 
 func validateDerivedCoverage(
@@ -2171,55 +2295,6 @@ func validateRunContract(run Run) error {
 		run.Format,
 	)
 }
-
-const (
-	deleteCoverageMissingRawQuery = `select exists (
-		select 1
-		from usage_archive_event_refs archived
-		left join usage_events e
-			on e.id = archived.raw_event_id
-			and e.event_hash = archived.event_hash
-			and e.timestamp_ms = archived.timestamp_ms
-		where archived.run_id = ?
-			and archived.raw_deleted_at_ms is null
-			and e.id is null
-		limit 1
-	)`
-	deleteBatchWatermarkCheckQuery = `select exists (
-		select 1
-		from usage_archive_event_refs
-		where run_id = ?
-			and raw_deleted_at_ms is null
-			and raw_event_id <= ?
-		limit 1
-	)`
-	deleteBatchCandidatesQuery = `select
-		archived.raw_event_id,
-		archived.event_hash,
-		archived.timestamp_ms,
-		e.id,
-		e.event_hash,
-		e.timestamp_ms,
-		l.event_hash,
-		l.raw_event_id,
-		l.aggregate_schema_version,
-		l.aggregate_structure_revision
-	from usage_archive_event_refs archived
-	left join usage_events e on e.id = archived.raw_event_id
-	left join usage_event_identity_ledger l on l.event_hash = archived.event_hash
-	where archived.run_id = ?
-		and archived.raw_deleted_at_ms is null
-		and archived.raw_event_id > ?
-	order by archived.raw_event_id asc
-	limit ?`
-	deleteBatchRemainingCheckQuery = `select exists (
-		select 1
-		from usage_archive_event_refs
-		where run_id = ?
-			and raw_deleted_at_ms is null
-		limit 1
-	)`
-)
 
 const archiveRecordExpression = `json_patch(
 	json_patch(

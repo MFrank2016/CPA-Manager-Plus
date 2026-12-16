@@ -16,8 +16,6 @@ export type AuthFileType =
   | 'xai'
   | 'iflow'
   | 'vertex'
-  | 'devin'
-  | 'meta'
   | 'empty'
   | 'unknown';
 
@@ -44,6 +42,22 @@ export interface AuthFileItem {
   geminiVirtualProject?: string;
   recent_requests?: RecentRequestBucket[];
   recentRequests?: RecentRequestBucket[];
+  siwc_bind_supported?: boolean;
+  siwcBindSupported?: boolean;
+  use_siwc?: boolean;
+  useSiwc?: boolean;
+  siwc_bound?: boolean;
+  siwcBound?: boolean;
+  siwc_expires_at?: string;
+  siwcExpiresAt?: string;
+  siwc_status?: string;
+  siwcStatus?: string;
+  supports_quota?: boolean;
+  supportsQuota?: boolean;
+  quota_provider?: string;
+  quotaProvider?: string;
+  quota_plugin_id?: string;
+  quotaPluginId?: string;
   [key: string]: unknown;
 }
 

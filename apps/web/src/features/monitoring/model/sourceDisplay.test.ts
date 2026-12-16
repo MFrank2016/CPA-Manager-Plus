@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { buildSourceInfoMap } from '@/utils/sourceResolver';
+import { sha256Hex } from '@/utils/apiKeyHash';
 import {
   buildMonitoringSourceDisplay,
   isGenericMonitoringProviderLabel,
@@ -22,10 +23,6 @@ describe('isGenericMonitoringProviderLabel', () => {
     expect(isGenericMonitoringProviderLabel('x-ai')).toBe(true);
     expect(isGenericMonitoringProviderLabel('grok')).toBe(true);
     expect(isGenericMonitoringProviderLabel('antigravity')).toBe(true);
-    expect(isGenericMonitoringProviderLabel('devin')).toBe(true);
-    expect(isGenericMonitoringProviderLabel('Devin')).toBe(true);
-    expect(isGenericMonitoringProviderLabel('meta')).toBe(true);
-    expect(isGenericMonitoringProviderLabel('Meta')).toBe(true);
     expect(isGenericMonitoringProviderLabel('anyrouter.top #1')).toBe(false);
   });
 });
@@ -162,45 +159,6 @@ describe('buildMonitoringSourceDisplay', () => {
     expect(display.meta).toBe('codex');
   });
 
-  it('keeps generic devin provider labels secondary to the account identity', () => {
-    const authMetaMap = new Map<string, MonitoringAuthMeta>([
-      [
-        'devin-1',
-        {
-          authIndex: 'devin-1',
-          label: 'devin',
-          account: 'user@example.com',
-          provider: 'devin',
-          status: 'active',
-          disabled: false,
-          unavailable: false,
-          runtimeOnly: false,
-          planType: '-',
-          updatedAt: '',
-        },
-      ],
-    ]);
-
-    const display = buildMonitoringSourceDisplay(
-      {
-        authIndex: 'devin-1',
-        accountSnapshot: 'user@example.com',
-        authLabelSnapshot: 'devin',
-        authProviderSnapshot: 'devin',
-        channel: 'devin',
-      },
-      {
-        authMetaMap,
-        channelByAuthIndex: new Map(),
-      }
-    );
-
-    expect(display.primary).toBe('use***@example.com');
-    expect(display.meta).toBe('devin');
-    expect(display.accountMasked).toBe('use***@example.com');
-    expect(display.provider).toBe('devin');
-  });
-
   it('still prefers non-generic channel names over the account identity', () => {
     const display = buildMonitoringSourceDisplay(
       {
@@ -310,90 +268,376 @@ describe('buildMonitoringSourceDisplay', () => {
     expect(display.meta).toBe('openai');
   });
 
-  it('prefers credential account over dynamic/unknown provider when channel and source are provider-equivalent (#686)', () => {
-    const authMetaMap = new Map<string, MonitoringAuthMeta>([
-      [
-        'wb-1',
+  it('treats CPA synthesized *-apikey runtime labels as generic and overrides them with configured provider aliases', () => {
+    expect(isGenericMonitoringProviderLabel('claude-apikey')).toBe(true);
+    expect(isGenericMonitoringProviderLabel('gemini-interactions')).toBe(true);
+    expect(isGenericMonitoringProviderLabel('interactions-apikey')).toBe(true);
+    expect(isGenericMonitoringProviderLabel('vertex-compat')).toBe(true);
+    expect(isGenericMonitoringProviderLabel('meta-apikey')).toBe(true);
+
+    const sourceInfoMap = buildSourceInfoMap({
+      claudeApiKeys: [
         {
-          authIndex: 'wb-1',
-          label: 'workbuddy',
-          account: 'marscosmo',
-          provider: 'workbuddy',
+          name: 'Anthropic Main',
+          apiKey: 'sk-ant-1111111111aaaa',
+          authIndex: 'claude-idx-1',
+        },
+      ],
+    });
+
+    const display = buildMonitoringSourceDisplay(
+      {
+        authIndex: 'claude-idx-1',
+        source: 'm:sk-a...aaaa',
+        accountSnapshot: 'claude-apikey',
+        authLabelSnapshot: 'claude-apikey',
+        authProviderSnapshot: 'claude',
+        channel: 'claude-apikey',
+      },
+      {
+        authMetaMap: new Map(),
+        channelByAuthIndex: new Map(),
+        sourceInfoMap,
+      }
+    );
+
+    expect(display.primary).toBe('Anthropic Main');
+    expect(display.sourceLabel).toBe('Anthropic Main');
+    expect(display.meta).toBe('claude');
+  });
+
+  it('reflects renamed native and OpenAI API-key providers over stale snapshot and channel labels without affecting OAuth accounts', () => {
+    const sourceInfoMap = buildSourceInfoMap({
+      claudeApiKeys: [
+        {
+          name: 'Claude Renamed Alias',
+          prefix: 'old-claude-prefix',
+          apiKey: 'sk-ant-9999999999zzzz',
+          authIndex: 'claude-rename-idx',
+        },
+      ],
+      openaiCompatibility: [
+        {
+          name: 'OpenRouter Renamed',
+          baseUrl: 'https://openrouter.ai/api/v1',
+          apiKeyEntries: [
+            { apiKey: 'sk-or-1111111111aaaa', authIndex: 'or-rename-1' },
+            { apiKey: 'sk-or-2222222222bbbb', authIndex: 'or-rename-2' },
+          ],
+        },
+      ],
+    });
+
+    const renamedNativeDisplay = buildMonitoringSourceDisplay(
+      {
+        authIndex: 'claude-rename-idx',
+        source: 't:old-claude-prefix',
+        accountSnapshot: 'Old Claude Alias',
+        authLabelSnapshot: 'Old Claude Alias',
+        authProviderSnapshot: 'claude',
+        channel: 'Old Claude Alias',
+      },
+      {
+        authMetaMap: new Map(),
+        channelByAuthIndex: new Map(),
+        sourceInfoMap,
+      }
+    );
+    expect(renamedNativeDisplay.primary).toBe('Claude Renamed Alias');
+    expect(renamedNativeDisplay.sourceLabel).toBe('Claude Renamed Alias');
+    expect(renamedNativeDisplay.account).toBe('Claude Renamed Alias');
+
+    const renamedOpenAIDisplay = buildMonitoringSourceDisplay(
+      {
+        authIndex: 'or-rename-1',
+        source: 'm:sk-o...aaaa',
+        accountSnapshot: 'Old OpenRouter Name',
+        authLabelSnapshot: 'Old OpenRouter Name',
+        authProviderSnapshot: 'openai',
+        channel: 'Old OpenRouter Name',
+      },
+      {
+        authMetaMap: new Map(),
+        channelByAuthIndex: new Map([
+          [
+            'or-rename-1',
+            {
+              key: 'openai:0',
+              name: 'OpenRouter Renamed',
+              baseUrl: 'https://openrouter.ai/api/v1',
+              host: 'openrouter.ai',
+              disabled: false,
+              authIndices: ['or-rename-1', 'or-rename-2'],
+              modelNames: [],
+            },
+          ],
+        ]),
+        sourceInfoMap,
+      }
+    );
+    expect(renamedOpenAIDisplay.primary).toBe('OpenRouter Renamed #1');
+    expect(renamedOpenAIDisplay.sourceLabel).toBe('OpenRouter Renamed #1');
+
+    const oauthMeta = new Map<string, MonitoringAuthMeta>([
+      [
+        'oauth-idx-1',
+        {
+          authIndex: 'oauth-idx-1',
+          label: 'OAuth Team Seat',
+          account: 'seat@example.com',
+          provider: 'codex',
           status: 'active',
           disabled: false,
           unavailable: false,
           runtimeOnly: false,
-          planType: '-',
+          planType: '',
           updatedAt: '',
         },
       ],
     ]);
-
-    const display = buildMonitoringSourceDisplay(
+    const oauthDisplay = buildMonitoringSourceDisplay(
       {
-        authIndex: 'wb-1',
-        account: 'marscosmo',
-        accountSnapshot: 'marscosmo',
-        authLabelSnapshot: 'workbuddy',
-        authProviderSnapshot: 'workbuddy',
-        channel: 'workbuddy',
-        source: 'workbuddy',
+        authIndex: 'oauth-idx-1',
+        source: 'codex-oauth.json',
+        authLabelSnapshot: 'Stale OAuth Label',
+        authProviderSnapshot: 'codex',
       },
       {
-        authMetaMap,
+        authMetaMap: oauthMeta,
         channelByAuthIndex: new Map(),
+        sourceInfoMap,
       }
     );
-
-    expect(display.primary).toBe('marscosmo');
-    expect(display.meta).toBe('workbuddy');
+    expect(oauthDisplay.sourceLabel).toBe('OAuth Team Seat');
   });
 
-  it('preserves distinct custom channel name over account for unknown provider', () => {
-    const display = buildMonitoringSourceDisplay(
+  it('preserves historical non-generic snapshot account and label when an unmatched authIndex falls back to bySource', () => {
+    const sourceInfoMap = buildSourceInfoMap({
+      codexApiKeys: [
+        {
+          name: 'Current Codex Pool',
+          prefix: 'shared-prefix',
+          apiKey: 'sk-codex-live-11111111',
+          authIndex: 'codex-live-idx',
+        },
+      ],
+    });
+
+    const deletedOAuthDisplay = buildMonitoringSourceDisplay(
       {
-        authIndex: 'wb-1',
-        account: 'marscosmo',
-        channel: 'Team WorkBuddy Relay',
-        authProviderSnapshot: 'workbuddy',
+        authIndex: 'deleted-oauth-idx',
+        source: 't:shared-prefix',
+        accountSnapshot: 'alice@example.com',
+        authLabelSnapshot: 'codex',
+        authProviderSnapshot: 'codex',
+        channel: 'codex',
       },
-      emptyContext
-    );
-
-    expect(display.primary).toBe('Team WorkBuddy Relay');
-    expect(display.meta).toBe('workbuddy');
-  });
-
-  it('preserves key-disambiguated source over account for unknown provider', () => {
-    const display = buildMonitoringSourceDisplay(
       {
-        authIndex: 'wb-1',
-        account: 'marscosmo',
-        channel: 'workbuddy',
-        source: 'workbuddy #1',
-        authProviderSnapshot: 'workbuddy',
-      },
-      emptyContext
+        authMetaMap: new Map(),
+        channelByAuthIndex: new Map(),
+        sourceInfoMap,
+      }
     );
+    expect(deletedOAuthDisplay.primary).toBe('ali***@example.com');
+    expect(deletedOAuthDisplay.accountMasked).toBe('ali***@example.com');
 
-    expect(display.primary).toBe('workbuddy #1');
-    expect(display.meta).toBe('marscosmo');
+    const rotatedKeySnapshotDisplay = buildMonitoringSourceDisplay(
+      {
+        authIndex: 'rotated-out-key-idx',
+        source: 't:shared-prefix',
+        accountSnapshot: 'Legacy Dedicated Relay',
+        authLabelSnapshot: 'Legacy Dedicated Relay',
+        authProviderSnapshot: 'codex',
+      },
+      {
+        authMetaMap: new Map(),
+        channelByAuthIndex: new Map(),
+        sourceInfoMap,
+      }
+    );
+    expect(rotatedKeySnapshotDisplay.primary).toBe('Legacy Dedicated Relay');
+    expect(rotatedKeySnapshotDisplay.sourceLabel).toBe('Legacy Dedicated Relay');
   });
 
-  it('falls back to unknown provider rather than opaque hash when no account exists', () => {
+  it('keeps opaque h:<sha256>, k:, and m: usage sources secondary to readable metadata (#781)', () => {
     const validHash = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
-    const display = buildMonitoringSourceDisplay(
+
+    const withAccount = buildMonitoringSourceDisplay(
       {
-        authIndex: 'future-1',
-        account: '',
-        channel: 'future-provider',
         source: `h:${validHash}`,
-        authProviderSnapshot: 'future-provider',
+        account: 'readable-team-account',
+        channel: 'codex',
+        authProviderSnapshot: 'codex',
       },
       emptyContext
     );
+    expect(withAccount.primary).toBe('readable-team-account');
+    expect(withAccount.meta).toBe('codex');
 
-    expect(display.primary).toBe('future-provider');
-    expect(display.primary).not.toContain('h:');
+    const withProviderOnly = buildMonitoringSourceDisplay(
+      {
+        source: `h:${validHash}`,
+        channel: 'codex',
+        authProviderSnapshot: 'codex',
+      },
+      emptyContext
+    );
+    expect(withProviderOnly.primary).toBe('codex');
+    expect(withProviderOnly.meta).toBe(`h:${validHash}`);
+
+    const opaqueFallback = buildMonitoringSourceDisplay(
+      {
+        source: `h:${validHash}`,
+      },
+      emptyContext
+    );
+    expect(opaqueFallback.primary).toBe(`h:${validHash}`);
+    expect(opaqueFallback.meta).toBe('');
+  });
+
+  it('preserves non-opaque generic sources in meta while keeping opaque ids secondary', () => {
+    const validHash = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+
+    const withHostAndGenericSource = buildMonitoringSourceDisplay(
+      {
+        authIndex: 'host-only-idx',
+        source: 'codex',
+      },
+      {
+        authMetaMap: new Map(),
+        channelByAuthIndex: new Map([
+          [
+            'host-only-idx',
+            {
+              key: 'host:0',
+              name: '',
+              baseUrl: 'https://api.example.com/v1',
+              host: 'api.example.com',
+              disabled: false,
+              authIndices: ['host-only-idx'],
+              modelNames: [],
+            },
+          ],
+        ]),
+      }
+    );
+    expect(withHostAndGenericSource.primary).toBe('api.example.com');
+    expect(withHostAndGenericSource.meta).toBe('codex');
+
+    const withGenericSourceAndAccount = buildMonitoringSourceDisplay(
+      {
+        source: 'codex',
+        account: 'alice@example.com',
+        authLabel: 'codex',
+      },
+      emptyContext
+    );
+    expect(withGenericSourceAndAccount.primary).toBe('ali***@example.com');
+    expect(withGenericSourceAndAccount.meta).toBe('codex');
+
+    const withHostAndOpaqueSource = buildMonitoringSourceDisplay(
+      {
+        authIndex: 'host-opaque-idx',
+        source: `h:${validHash}`,
+        apiKeyAlias: 'Prod Key',
+      },
+      {
+        authMetaMap: new Map(),
+        channelByAuthIndex: new Map([
+          [
+            'host-opaque-idx',
+            {
+              key: 'host:1',
+              name: '',
+              baseUrl: 'https://api.example.com/v1',
+              host: 'api.example.com',
+              disabled: false,
+              authIndices: ['host-opaque-idx'],
+              modelNames: [],
+            },
+          ],
+        ]),
+      }
+    );
+    expect(withHostAndOpaqueSource.primary).toBe('api.example.com');
+    expect(withHostAndOpaqueSource.meta).toBe('Prod Key');
+    expect(withHostAndOpaqueSource.meta).not.toContain('h:');
+  });
+
+  it('prefers configured source display over opaque historical snapshots while preserving non-generic snapshots and multi-key disambiguation', () => {
+    const singleApiKey = 'sk-proj-configured-codex-single-1234567890';
+    const singleHashedKey = sha256Hex(singleApiKey);
+    const multiKeyOne = 'sk-proj-multi-relay-key-one-1111111111aaaa';
+    const multiKeyTwo = 'sk-proj-multi-relay-key-two-2222222222bbbb';
+    const multiHashedKeyOne = sha256Hex(multiKeyOne);
+
+    const sourceInfoMap = buildSourceInfoMap({
+      codexApiKeys: [
+        {
+          name: 'Configured Codex Pool',
+          prefix: 'shared-codex-prefix',
+          apiKey: singleApiKey,
+          baseUrl: 'https://api.codex-pool.example/v1',
+          authIndex: 'live-single-idx',
+        },
+        {
+          apiKey: multiKeyOne,
+          baseUrl: 'https://relay.example.com/v1',
+          authIndex: 'live-multi-1',
+        },
+        {
+          apiKey: multiKeyTwo,
+          baseUrl: 'https://relay.example.com/v1',
+          authIndex: 'live-multi-2',
+        },
+      ],
+    });
+
+    for (const opaqueSnapshot of [
+      `h:${'abcdef0123456789'.repeat(4)}`,
+      'k:0123456789abcdef',
+      'm:sk-p...7890',
+    ]) {
+      const missingAuth = buildMonitoringSourceDisplay(
+        {
+          source: `h:${singleHashedKey}`,
+          authIndex: '',
+          accountSnapshot: opaqueSnapshot,
+          authLabelSnapshot: opaqueSnapshot,
+          authProviderSnapshot: 'codex',
+        },
+        { authMetaMap: new Map(), channelByAuthIndex: new Map(), sourceInfoMap }
+      );
+      expect(missingAuth.primary).toBe('Configured Codex Pool');
+      expect(missingAuth.sourceLabel).toBe('Configured Codex Pool');
+      expect(missingAuth.account).toBe('Configured Codex Pool');
+      expect(missingAuth.meta).toBe('codex');
+
+      const staleAuthMultiKey = buildMonitoringSourceDisplay(
+        {
+          source: `h:${multiHashedKeyOne}`,
+          authIndex: 'stale-multi-idx',
+          accountSnapshot: opaqueSnapshot,
+          authLabelSnapshot: opaqueSnapshot,
+          authProviderSnapshot: 'codex',
+        },
+        { authMetaMap: new Map(), channelByAuthIndex: new Map(), sourceInfoMap }
+      );
+      expect(staleAuthMultiKey.primary).toBe('relay.example.com #1');
+      expect(staleAuthMultiKey.sourceLabel).toBe('relay.example.com #1');
+    }
+
+    const realHumanSnapshot = buildMonitoringSourceDisplay(
+      {
+        source: 't:shared-codex-prefix',
+        authIndex: 'deleted-cred-idx',
+        accountSnapshot: 'Legacy Human Credential',
+        authLabelSnapshot: 'Legacy Human Credential',
+        authProviderSnapshot: 'codex',
+      },
+      { authMetaMap: new Map(), channelByAuthIndex: new Map(), sourceInfoMap }
+    );
+    expect(realHumanSnapshot.primary).toBe('Legacy Human Credential');
+    expect(realHumanSnapshot.sourceLabel).toBe('Legacy Human Credential');
   });
 });

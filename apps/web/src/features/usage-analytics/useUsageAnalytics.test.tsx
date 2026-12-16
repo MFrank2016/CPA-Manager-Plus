@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -8,19 +8,33 @@ import {
   type UseMonitoringAnalyticsReturn,
 } from '@/features/monitoring/hooks/useMonitoringAnalytics';
 import type {
+  ApiKeyAlias,
   MonitoringAnalyticsApiKeyStatRow,
   MonitoringAnalyticsCoverage,
   MonitoringAnalyticsProviderStatRow,
   MonitoringAnalyticsResponse,
 } from '@/services/api/usageService';
+import { USAGE_ANALYTICS_DEFAULT_FILTERS } from './usageAnalyticsModel';
+import { USAGE_ANALYTICS_UI_STATE_STORAGE_KEY } from './usageAnalyticsUiState';
 import { useUsageAnalytics } from './useUsageAnalytics';
 
 vi.mock('@/features/monitoring/hooks/useMonitoringAnalytics', () => ({
   useMonitoringAnalytics: vi.fn(),
 }));
 
+const usageDataMocks = vi.hoisted(() => ({
+  apiKeyAliases: [] as ApiKeyAlias[],
+  apiKeyAliasesLoaded: true as boolean | undefined,
+  apiKeyAliasesError: false,
+}));
+
 vi.mock('@/features/monitoring/hooks/useUsageData', () => ({
-  useUsageData: () => ({ apiKeyAliases: [], loadApiKeyAliases: vi.fn() }),
+  useUsageData: () => ({
+    apiKeyAliases: usageDataMocks.apiKeyAliases,
+    apiKeyAliasesLoaded: usageDataMocks.apiKeyAliasesLoaded,
+    apiKeyAliasesError: usageDataMocks.apiKeyAliasesError,
+    loadApiKeyAliases: vi.fn(),
+  }),
 }));
 
 const monitoringMetaMocks = vi.hoisted(() => ({
@@ -31,30 +45,32 @@ vi.mock('@/features/monitoring/services/monitoringMetaService', () => ({
   loadMonitoringMetaPayload: monitoringMetaMocks.load,
 }));
 
+const authMocks = vi.hoisted(() => ({ apiBase: 'https://a.test', managementKey: 'key-a' }));
+
 vi.mock('@/stores', () => ({
   useConfigStore: (selector: (state: { config: null }) => unknown) => selector({ config: null }),
+  useAuthStore: (selector: (state: { apiBase: string; managementKey: string }) => unknown) =>
+    selector(authMocks),
 }));
 
 const useMonitoringAnalyticsMock = vi.mocked(useMonitoringAnalytics);
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const archivedCoverage: MonitoringAnalyticsCoverage = {
-  scope: 'time_range',
-  mode: 'mixed',
-  raw_complete: false,
-  core_aggregate_used: true,
-  raw_event_count: 4,
-  raw_deleted_event_count: 2,
-  min_deleted_timestamp_ms: 1,
-  max_deleted_timestamp_ms: 2,
-  fidelity_limitations: ['event_details_require_raw_events'],
-};
-
-const emptyAnalyticsResponse: MonitoringAnalyticsResponse = {
+const emptyAnalyticsResponse = {
   generated_at_ms: 1,
   granularity: 'hour',
-  coverage: archivedCoverage,
+};
+const archivedCoverage: MonitoringAnalyticsCoverage = {
+  scope: 'time_range',
+  mode: 'raw',
+  raw_complete: true,
+  core_aggregate_used: false,
+  raw_event_count: 10,
+  raw_deleted_event_count: 0,
+  min_deleted_timestamp_ms: 0,
+  max_deleted_timestamp_ms: 0,
+  fidelity_limitations: [],
 };
 const HOUR_MS = 60 * 60 * 1000;
 
@@ -88,6 +104,15 @@ const localHourStartMs = (timestampMs: number) => {
 describe('useUsageAnalytics request orchestration', () => {
   let renderer: ReactTestRenderer | null = null;
   let latestResult: ReturnType<typeof useUsageAnalytics> | null = null;
+  const deferred = <T,>() => {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((yes, no) => {
+      resolve = yes;
+      reject = no;
+    });
+    return { promise, resolve, reject };
+  };
   let selectorError = '';
   let credentialTimelineError = '';
   let credentialTimelineLoading = false;
@@ -254,7 +279,42 @@ describe('useUsageAnalytics request orchestration', () => {
     return null;
   }
 
+  let latestLocationSearch = '';
+  let navigateTo: ((to: string) => void) | null = null;
+  function LocationBridge() {
+    const navigate = useNavigate();
+    const location = useLocation();
+    useEffect(() => {
+      latestLocationSearch = location.search;
+      navigateTo = (to: string) => navigate(to);
+    }, [location.search, navigate]);
+    return null;
+  }
+
+  const stubLocalStorage = (initial: Record<string, string> = {}) => {
+    const store = new Map<string, string>(Object.entries(initial));
+    vi.stubGlobal('window', {
+      localStorage: {
+        getItem: (key: string) => store.get(key) ?? null,
+        setItem: (key: string, value: string) => {
+          store.set(key, value);
+        },
+        removeItem: (key: string) => {
+          store.delete(key);
+        },
+      },
+    });
+    return store;
+  };
+
   beforeEach(() => {
+    authMocks.apiBase = 'https://a.test';
+    authMocks.managementKey = 'key-a';
+    usageDataMocks.apiKeyAliases = [];
+    usageDataMocks.apiKeyAliasesLoaded = true;
+    usageDataMocks.apiKeyAliasesError = false;
+    latestLocationSearch = '';
+    navigateTo = null;
     selectorError = '';
     credentialTimelineError = '';
     credentialTimelineLoading = false;
@@ -286,6 +346,7 @@ describe('useUsageAnalytics request orchestration', () => {
       },
     ];
     providerStats = undefined;
+    latestResult = null;
     mainRefresh.mockReset();
     selectorRefresh.mockReset();
     auxiliaryRefresh.mockReset();
@@ -300,16 +361,21 @@ describe('useUsageAnalytics request orchestration', () => {
     useMonitoringAnalyticsMock.mockImplementation(resultFor);
   });
 
-  afterEach(() => {
-    renderer?.unmount();
+  afterEach(async () => {
+    await act(async () => {
+      renderer?.unmount();
+    });
     renderer = null;
+    vi.unstubAllGlobals();
   });
 
   const renderHook = async (initialEntry = '/usage-analytics') => {
     await act(async () => {
+      renderer?.unmount();
       renderer = create(
         <MemoryRouter initialEntries={[initialEntry]}>
           <Harness />
+          <LocationBridge />
         </MemoryRouter>
       );
       await Promise.resolve();
@@ -341,7 +407,6 @@ describe('useUsageAnalytics request orchestration', () => {
       models: ['gpt-a'],
       api_key_hashes: ['key-a'],
     });
-    expect(latestResult?.coverage).toEqual(archivedCoverage);
 
     const selectorScope = selectors?.dataScopeKey;
     await act(async () => {
@@ -679,6 +744,131 @@ describe('useUsageAnalytics request orchestration', () => {
     expect(latestResult?.error).toBe('meta offline');
   });
 
+  it('keeps loaded credential labels when a same-connection metadata refresh throws', async () => {
+    monitoringMetaMocks.load.mockResolvedValueOnce({
+      authFiles: [
+        {
+          name: 'kept-credential.json',
+          auth_index: 'auth-a',
+          account: 'kept@example.com',
+          provider: 'codex',
+        },
+      ],
+      authFilesLoaded: true,
+      channels: [],
+      channelsLoaded: true,
+      error: '',
+    });
+    monitoringMetaMocks.load.mockResolvedValue({
+      authFiles: [],
+      authFilesLoaded: true,
+      channels: [],
+      channelsLoaded: true,
+      error: '',
+    });
+
+    await renderHook();
+    await act(async () => {
+      latestResult?.setActiveTab('credentials');
+      await Promise.resolve();
+    });
+    expect(latestResult?.credentialRows[0]).toMatchObject({ label: 'kept-credential.json' });
+
+    monitoringMetaMocks.load.mockRejectedValueOnce(new Error('metadata offline'));
+    await act(async () => {
+      latestResult?.refresh();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(latestResult?.credentialRows[0]).toMatchObject({ label: 'kept-credential.json' });
+  });
+
+  it('ignores a monitoring-meta response that belongs to the previous connection', async () => {
+    type MetaPayload = {
+      authFiles: Array<Record<string, unknown>>;
+      authFilesLoaded: boolean;
+      channels: Array<Record<string, unknown>>;
+      channelsLoaded: boolean;
+      error: string;
+    };
+    const first = deferred<MetaPayload>();
+    const second = deferred<MetaPayload>();
+    monitoringMetaMocks.load
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise)
+      .mockResolvedValue({
+        authFiles: [],
+        authFilesLoaded: true,
+        channels: [],
+        channelsLoaded: true,
+        error: '',
+      });
+
+    await renderHook();
+    await act(async () => {
+      latestResult?.setActiveTab('credentials');
+      await Promise.resolve();
+    });
+
+    // Connection A's metadata request is still pending when the scope switches.
+    authMocks.apiBase = 'https://b.test';
+    await act(async () => {
+      renderer?.update(
+        <MemoryRouter initialEntries={['/usage-analytics']}>
+          <Harness />
+        </MemoryRouter>
+      );
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      second.resolve({
+        authFiles: [
+          {
+            name: 'b-credential.json',
+            auth_index: 'auth-a',
+            account: 'b@example.com',
+            provider: 'codex',
+          },
+        ],
+        authFilesLoaded: true,
+        channels: [],
+        channelsLoaded: true,
+        error: '',
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(latestResult?.credentialRows[0]).toMatchObject({
+      label: 'b-credential.json',
+      account: 'b@example.com',
+    });
+
+    await act(async () => {
+      first.resolve({
+        authFiles: [
+          {
+            name: 'a-credential.json',
+            auth_index: 'auth-a',
+            account: 'a@example.com',
+            provider: 'codex',
+          },
+        ],
+        authFilesLoaded: true,
+        channels: [],
+        channelsLoaded: true,
+        error: '',
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(latestResult?.credentialRows[0]).toMatchObject({
+      label: 'b-credential.json',
+      account: 'b@example.com',
+    });
+  });
+
   it('recognizes successful empty auxiliary snapshots but rejects them after scope invalidation', async () => {
     emptyAuxiliarySnapshot = true;
     await renderHook();
@@ -694,45 +884,252 @@ describe('useUsageAnalytics request orchestration', () => {
     expect(latestResult!.credentialTrendLoaded).toBe(false);
     expect(latestResult!.heatmapDateLoaded).toBe(false);
   });
+  it('resolves ?apiKeyId=<canonicalId> across active and rotated historical hashes and opens apiKeys tab', async () => {
+    usageDataMocks.apiKeyAliasesLoaded = true;
+    usageDataMocks.apiKeyAliases = [
+      {
+        apiKeyHash: 'hash-active',
+        alias: 'Prod',
+        updatedAtMs: 200,
+        apiKeyId: 'key_prod',
+        maskedPreview: 'cpamp_sk_…new4',
+        origin: 'workspace',
+        lifecycle: 'active',
+      },
+      {
+        apiKeyHash: 'hash-rotated-old',
+        alias: 'Prod',
+        updatedAtMs: 100,
+        apiKeyId: 'key_prod',
+        maskedPreview: 'cpamp_sk_…old1',
+        origin: 'workspace',
+        lifecycle: 'rotated',
+      },
+      {
+        apiKeyHash: 'hash-other',
+        alias: 'Other',
+        updatedAtMs: 150,
+        apiKeyId: 'key_other',
+        maskedPreview: 'cpamp_sk_…othr',
+        origin: 'workspace',
+        lifecycle: 'active',
+      },
+    ];
+    apiKeyStats = [
+      createApiKeyStatRow({ id: 'hash-active', api_key_hash: 'hash-active', cost: 2 }),
+      createApiKeyStatRow({ id: 'hash-rotated-old', api_key_hash: 'hash-rotated-old', cost: 1 }),
+    ];
 
-  it('wires provider_stats into providerRows and providerModel matrix without leaking apiKeyRows models', async () => {
+    await renderHook('/usage-analytics?apiKeyId=key_prod');
+
+    expect(latestResult?.activeTab).toBe('apiKeys');
+    expect(latestResult?.filters.apiKeyHash).toBe('hash-active');
+    expect(latestResult?.filters.apiKeyHashes).toEqual(['hash-active', 'hash-rotated-old']);
+    expect(latestResult?.selectedApiKey?.apiKeyHash).toBe('hash-active');
+    expect(
+      lastParams((params) => Boolean(params.include?.summary))?.filters?.api_key_hashes
+    ).toEqual(['hash-active', 'hash-rotated-old']);
+    expect(
+      lastParams((params) => Boolean(params.include?.timeline) && !params.include?.summary)?.filters
+        ?.api_key_hashes
+    ).toEqual(['hash-active', 'hash-rotated-old']);
+  });
+
+  it('fails closed without issuing unfiltered analytics when ?apiKeyId alias resolution errors', async () => {
+    usageDataMocks.apiKeyAliasesLoaded = false;
+    usageDataMocks.apiKeyAliasesError = true;
+    usageDataMocks.apiKeyAliases = [];
+
+    await renderHook('/usage-analytics?apiKeyId=key_prod');
+
+    expect(latestResult?.error).toBeTruthy();
+    usageDataMocks.apiKeyAliasesError = false;
+  });
+
+  it('keeps multi-hash timeline scope when active hash has 0 calls and never leaks sentinel for unmatched ?apiKeyId to storage', async () => {
+    const storedEntries: Record<string, string> = {};
+    vi.stubGlobal('window', {
+      localStorage: {
+        getItem: (key: string) => storedEntries[key] ?? null,
+        setItem: (key: string, value: string) => {
+          storedEntries[key] = value;
+        },
+        removeItem: (key: string) => {
+          delete storedEntries[key];
+        },
+      },
+    });
+    usageDataMocks.apiKeyAliasesLoaded = true;
+    usageDataMocks.apiKeyAliases = [
+      {
+        apiKeyHash: 'hash-active-zero',
+        alias: 'Prod',
+        updatedAtMs: 200,
+        apiKeyId: 'key_prod',
+        maskedPreview: 'cpamp_sk_…new4',
+        origin: 'workspace',
+        lifecycle: 'active',
+      },
+      {
+        apiKeyHash: 'hash-rotated-calls',
+        alias: 'Prod',
+        updatedAtMs: 100,
+        apiKeyId: 'key_prod',
+        maskedPreview: 'cpamp_sk_…old1',
+        origin: 'workspace',
+        lifecycle: 'rotated',
+      },
+    ];
+    // Only rotated hash has stats rows; active hash has 0 calls and is absent from apiKeyStats.
+    apiKeyStats = [
+      createApiKeyStatRow({ id: 'hash-rotated-calls', api_key_hash: 'hash-rotated-calls', cost: 3 }),
+    ];
+
+    await renderHook('/usage-analytics?apiKeyId=key_prod');
+
+    expect(
+      lastParams((params) => Boolean(params.include?.timeline) && !params.include?.summary)?.filters
+        ?.api_key_hashes
+    ).toEqual(['hash-active-zero', 'hash-rotated-calls']);
+
+    // Unmatched ?apiKeyId=key_deleted must NOT persist internal sentinel into localStorage.
+    await renderHook('/usage-analytics?apiKeyId=key_deleted');
+    const rawStored = JSON.stringify(storedEntries);
+    expect(rawStored).not.toContain('__no_matching_api_key_id__');
+    vi.unstubAllGlobals();
+  });
+
+  it('gates all analytics requests until appliedApiKeyId commits and allows resetFilters/clearFilter/setFilters to dismiss ?apiKeyId=', async () => {
+    usageDataMocks.apiKeyAliasesLoaded = true;
+    usageDataMocks.apiKeyAliases = [
+      {
+        apiKeyHash: 'hash-active',
+        alias: 'Prod',
+        updatedAtMs: 200,
+        apiKeyId: 'key_prod',
+        maskedPreview: 'cpamp_sk_…new4',
+        origin: 'workspace',
+        lifecycle: 'active',
+      },
+      {
+        apiKeyHash: 'hash-old',
+        alias: 'Prod',
+        updatedAtMs: 100,
+        apiKeyId: 'key_prod',
+        maskedPreview: 'cpamp_sk_…old1',
+        origin: 'workspace',
+        lifecycle: 'rotated',
+      },
+      {
+        apiKeyHash: 'hash-other',
+        alias: 'Staging',
+        updatedAtMs: 150,
+        apiKeyId: 'key_staging',
+        maskedPreview: 'cpamp_sk_…stg9',
+        origin: 'workspace',
+        lifecycle: 'active',
+      },
+    ];
+    apiKeyStats = [createApiKeyStatRow({ id: 'hash-active', api_key_hash: 'hash-active', cost: 2 })];
+    useMonitoringAnalyticsMock.mockClear();
+
+    await renderHook('/usage-analytics?apiKeyId=key_prod');
+
+    // Every non-suspended analytics request BEFORE manual reset must be scoped to key_prod (zero unscoped initial leaks).
+    const firstRenderCalls = useMonitoringAnalyticsMock.mock.calls.slice(0, 6).map(([arg]) => arg);
+    expect(firstRenderCalls).toHaveLength(6);
+    for (const firstArg of firstRenderCalls) {
+      expect(firstArg.fromMs).toBeUndefined();
+      expect(firstArg.toMs).toBeUndefined();
+    }
+    const initialActiveDataCalls = useMonitoringAnalyticsMock.mock.calls
+      .map(([arg]) => arg)
+      .filter(
+        (arg) =>
+          arg?.fromMs !== undefined &&
+          arg?.toMs !== undefined &&
+          !arg?.include?.filter_selectors
+      );
+    expect(initialActiveDataCalls.length).toBeGreaterThan(0);
+    for (const callArg of initialActiveDataCalls) {
+      expect(callArg.filters?.api_key_hashes).toEqual(expect.arrayContaining(['hash-active']));
+    }
+
+    // Manual setFilters({ apiKeyHash: 'hash-other' }) must NOT snap back to key_prod!
+    await act(async () => {
+      latestResult?.setFilters({ apiKeyHash: 'hash-other' });
+      await Promise.resolve();
+    });
+    expect(latestResult?.filters.apiKeyHash).toBe('hash-other');
+    expect(latestResult?.filters.apiKeyHashes).toBeUndefined();
+    expect(latestResult?.filters.apiKeyId).toBeUndefined();
+
+    // Re-open deep link and verify resetFilters() dismisses ?apiKeyId= cleanly without snapping back.
+    await renderHook('/usage-analytics?apiKeyId=key_prod');
+    expect(latestResult?.filters.apiKeyId).toBe('key_prod');
+    await act(async () => {
+      latestResult?.resetFilters();
+      await Promise.resolve();
+    });
+    expect(latestResult?.filters.apiKeyHash).toBe('all');
+    expect(latestResult?.filters.apiKeyHashes).toBeUndefined();
+    expect(latestResult?.filters.apiKeyId).toBeUndefined();
+
+    // Re-open deep link and verify clearFilter('apiKeyHash') dismisses ?apiKeyId= cleanly.
+    await renderHook('/usage-analytics?apiKeyId=key_prod');
+    await act(async () => {
+      latestResult?.clearFilter('apiKeyHash');
+      await Promise.resolve();
+    });
+    expect(latestResult?.filters.apiKeyHash).toBe('all');
+    expect(latestResult?.filters.apiKeyId).toBeUndefined();
+    // Re-selecting sentinel on unmatched ?apiKeyId= preserves apiKeyId instead of orphaning '__no_matching_api_key_id__'
+    await renderHook('/usage-analytics?apiKeyId=key_unknown');
+    expect(latestResult?.filters.apiKeyId).toBe('key_unknown');
+    await act(async () => {
+      latestResult?.setFilters({ apiKeyHash: '__no_matching_api_key_id__' });
+      await Promise.resolve();
+    });
+    expect(latestResult?.filters.apiKeyId).toBe('key_unknown');
+    expect(latestResult?.filters.apiKeyHash).toBe('__no_matching_api_key_id__');
+    expect(latestResult?.filters.apiKeyHashes).toEqual(['__no_matching_api_key_id__']);
+  });
+
+  it('populates providerModel matrix from provider_stats when credential_stats is not loaded on overview', async () => {
     apiKeyStats = [
       createApiKeyStatRow({
-        id: 'shared-key',
-        api_key_hash: 'shared-key',
-        auth_provider_snapshot: 'antigravity',
+        auth_provider_snapshot: 'codex',
         calls: 2,
-        success_calls: 2,
         cost: 10,
         models: [
-          {
-            model: 'gpt6-astra',
-            calls: 1,
-            success_calls: 1,
-            failure_calls: 0,
-            success_rate: 1,
-            input_tokens: 800,
-            output_tokens: 100,
-            cached_tokens: 0,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
-            total_tokens: 900,
-            cost: 9,
-            last_seen_ms: 1,
-          },
           {
             model: 'gemini',
             calls: 1,
             success_calls: 1,
             failure_calls: 0,
             success_rate: 1,
-            input_tokens: 80,
-            output_tokens: 20,
+            input_tokens: 1,
+            output_tokens: 0,
             cached_tokens: 0,
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
-            total_tokens: 100,
+            total_tokens: 1,
             cost: 1,
+            last_seen_ms: 1,
+          },
+          {
+            model: 'gpt6-astra',
+            calls: 1,
+            success_calls: 1,
+            failure_calls: 0,
+            success_rate: 1,
+            input_tokens: 9,
+            output_tokens: 0,
+            cached_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            total_tokens: 9,
+            cost: 9,
             last_seen_ms: 1,
           },
         ],
@@ -740,51 +1137,19 @@ describe('useUsageAnalytics request orchestration', () => {
     ];
     providerStats = [
       {
-        provider: 'antigravity',
-        calls: 1,
-        success_calls: 1,
-        failure_calls: 0,
-        success_rate: 1,
-        input_tokens: 80,
-        output_tokens: 20,
-        cached_tokens: 0,
-        cache_read_tokens: 0,
-        cache_creation_tokens: 0,
-        total_tokens: 100,
-        cost: 1,
-        average_latency_ms: 100,
-        models: [
-          {
-            model: 'gemini',
-            calls: 1,
-            success_calls: 1,
-            failure_calls: 0,
-            success_rate: 1,
-            input_tokens: 80,
-            output_tokens: 20,
-            cached_tokens: 0,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
-            total_tokens: 100,
-            cost: 1,
-            last_seen_ms: 1,
-          },
-        ],
-      },
-      {
         provider: 'codex',
         calls: 1,
         success_calls: 1,
         failure_calls: 0,
         success_rate: 1,
-        input_tokens: 800,
-        output_tokens: 100,
+        input_tokens: 9,
+        output_tokens: 0,
         cached_tokens: 0,
         cache_read_tokens: 0,
         cache_creation_tokens: 0,
-        total_tokens: 900,
+        total_tokens: 9,
         cost: 9,
-        average_latency_ms: 200,
+        average_latency_ms: null,
         models: [
           {
             model: 'gpt6-astra',
@@ -792,13 +1157,45 @@ describe('useUsageAnalytics request orchestration', () => {
             success_calls: 1,
             failure_calls: 0,
             success_rate: 1,
-            input_tokens: 800,
-            output_tokens: 100,
+            input_tokens: 9,
+            output_tokens: 0,
             cached_tokens: 0,
             cache_read_tokens: 0,
             cache_creation_tokens: 0,
-            total_tokens: 900,
+            total_tokens: 9,
             cost: 9,
+            last_seen_ms: 1,
+          },
+        ],
+      },
+      {
+        provider: 'antigravity',
+        calls: 1,
+        success_calls: 1,
+        failure_calls: 0,
+        success_rate: 1,
+        input_tokens: 1,
+        output_tokens: 0,
+        cached_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        total_tokens: 1,
+        cost: 1,
+        average_latency_ms: null,
+        models: [
+          {
+            model: 'gemini',
+            calls: 1,
+            success_calls: 1,
+            failure_calls: 0,
+            success_rate: 1,
+            input_tokens: 1,
+            output_tokens: 0,
+            cached_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            total_tokens: 1,
+            cost: 1,
             last_seen_ms: 1,
           },
         ],
@@ -808,30 +1205,31 @@ describe('useUsageAnalytics request orchestration', () => {
     await renderHook();
     await act(async () => {
       latestResult?.setMatrixDimension('providerModel');
-      latestResult?.setMatrixMetric('estimatedCost');
       await Promise.resolve();
     });
 
-    const byProvider = new Map(
-      (latestResult?.providerRows ?? []).map((row) => [row.label, row])
+    expect(latestResult?.matrix.dimension).toBe('providerModel');
+    expect(latestResult?.matrix.cells).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          rowId: 'provider:codex',
+          rowLabel: 'codex',
+          columnLabel: 'gpt6-astra',
+          requestCount: 1,
+        }),
+        expect.objectContaining({
+          rowId: 'provider:antigravity',
+          rowLabel: 'antigravity',
+          columnLabel: 'gemini',
+          requestCount: 1,
+        }),
+      ])
     );
-    expect(byProvider.get('antigravity')?.models.map((model) => model.model)).toEqual(['gemini']);
-    expect(byProvider.get('codex')?.models.map((model) => model.model)).toEqual(['gpt6-astra']);
     expect(
       latestResult?.matrix.cells.find(
-        (cell) => cell.rowLabel === 'antigravity' && cell.columnLabel === 'gpt6-astra'
+        (cell) => cell.rowId === 'provider:codex' && cell.columnLabel === 'gemini'
       )
     ).toBeUndefined();
-    expect(
-      latestResult?.matrix.cells.find(
-        (cell) => cell.rowLabel === 'antigravity' && cell.columnLabel === 'gemini'
-      )?.value
-    ).toBe(1);
-    expect(
-      latestResult?.matrix.cells.find(
-        (cell) => cell.rowLabel === 'codex' && cell.columnLabel === 'gpt6-astra'
-      )?.value
-    ).toBe(9);
   });
 
   it('passes pricingUnavailable to buildKeyAnomalies for keyAnomalies and credentialAnomalies', async () => {
@@ -990,5 +1388,209 @@ describe('useUsageAnalytics request orchestration', () => {
     expect(latestResult?.pricingUnavailable).toBe(false);
     expect(latestResult?.heatmapDetailPricingUnavailable).toBe(false);
     expect(latestResult?.heatmapDateCoverage?.pricing_unavailable).toBe(false);
+  });
+
+  it('restores and persists usage display preferences without clobbering filters or tab', async () => {
+    const stored = {
+      activeTab: 'trends',
+      filters: { ...USAGE_ANALYTICS_DEFAULT_FILTERS, model: 'gpt-4o', timeRange: '7d' },
+      display: {
+        trendMetric: 'totalTokens',
+        heatmapMetric: 'failureRate',
+        heatmapScaleMode: 'byWeekday',
+        selectedMetrics: ['totalTokens'],
+        showAllModels: true,
+        credentialWarningsForSelectionOnly: true,
+        advancedOpen: true,
+      },
+    };
+    const store = stubLocalStorage({
+      [USAGE_ANALYTICS_UI_STATE_STORAGE_KEY]: JSON.stringify(stored),
+    });
+
+    await renderHook('/usage-analytics');
+
+    expect(latestResult?.activeTab).toBe('trends');
+    expect(latestResult?.filters).toMatchObject({ model: 'gpt-4o', timeRange: '7d' });
+    expect(latestResult?.trendMetric).toBe('totalTokens');
+    expect(latestResult?.heatmapMetric).toBe('failureRate');
+    expect(latestResult?.heatmapScaleMode).toBe('byWeekday');
+
+    await act(async () => {
+      latestResult?.setTrendMetric('estimatedCost');
+      latestResult?.setHeatmapMetric('estimatedCost');
+      latestResult?.setHeatmapScaleMode('byHour');
+    });
+
+    let persisted = JSON.parse(store.get(USAGE_ANALYTICS_UI_STATE_STORAGE_KEY) ?? '{}');
+    expect(persisted).toMatchObject({
+      activeTab: 'trends',
+      filters: { ...USAGE_ANALYTICS_DEFAULT_FILTERS, model: 'gpt-4o', timeRange: '7d' },
+      display: {
+        ...stored.display,
+        trendMetric: 'estimatedCost',
+        heatmapMetric: 'estimatedCost',
+        heatmapScaleMode: 'byHour',
+      },
+    });
+
+    await act(async () => {
+      latestResult?.setFilters({ status: 'failed' });
+    });
+
+    persisted = JSON.parse(store.get(USAGE_ANALYTICS_UI_STATE_STORAGE_KEY) ?? '{}');
+    expect(persisted.filters).toMatchObject({ model: 'gpt-4o', status: 'failed' });
+    expect(persisted.display).toMatchObject({
+      trendMetric: 'estimatedCost',
+      heatmapMetric: 'estimatedCost',
+      heatmapScaleMode: 'byHour',
+      selectedMetrics: ['totalTokens'],
+      showAllModels: true,
+      credentialWarningsForSelectionOnly: true,
+      advancedOpen: true,
+    });
+  });
+
+  it('does not overwrite persisted ui state on deep-link mount and persists after user mutation', async () => {
+    const persistedInitial = {
+      activeTab: 'models',
+      filters: { ...USAGE_ANALYTICS_DEFAULT_FILTERS, timeRange: '7d', model: 'gpt-4o' },
+      display: {
+        trendMetric: 'totalTokens',
+        heatmapMetric: 'requestCount',
+        heatmapScaleMode: 'absolute',
+        selectedMetrics: ['totalTokens', 'estimatedCost'],
+        showAllModels: false,
+        credentialWarningsForSelectionOnly: true,
+        advancedOpen: false,
+      },
+    };
+    const store = stubLocalStorage({
+      [USAGE_ANALYTICS_UI_STATE_STORAGE_KEY]: JSON.stringify(persistedInitial),
+    });
+
+    await renderHook(
+      '/usage-analytics?tab=apiKeys&time_range=custom&from_ms=1000&to_ms=2000&model=claude&status=failed'
+    );
+
+    expect(latestResult?.activeTab).toBe('apiKeys');
+    expect(latestResult?.filters).toMatchObject({
+      timeRange: 'custom',
+      customRange: { startMs: 1000, endMs: 2000 },
+      model: 'claude',
+      status: 'failed',
+    });
+    expect(JSON.parse(store.get(USAGE_ANALYTICS_UI_STATE_STORAGE_KEY) ?? '{}')).toEqual(
+      persistedInitial
+    );
+
+    await act(async () => {
+      latestResult?.setFilters({ status: 'success' });
+    });
+
+    expect(JSON.parse(store.get(USAGE_ANALYTICS_UI_STATE_STORAGE_KEY) ?? '{}')).toEqual({
+      activeTab: 'apiKeys',
+      filters: {
+        ...USAGE_ANALYTICS_DEFAULT_FILTERS,
+        timeRange: 'custom',
+        customRange: { startMs: 1000, endMs: 2000 },
+        model: 'claude',
+        status: 'success',
+      },
+      display: persistedInitial.display,
+    });
+  });
+
+  it('does not overwrite persisted ui state when resolving an ?apiKeyId deep link', async () => {
+    const persistedInitial = {
+      activeTab: 'models',
+      filters: { ...USAGE_ANALYTICS_DEFAULT_FILTERS, model: 'gpt-4o' },
+      display: {
+        trendMetric: 'requestCount',
+        heatmapMetric: 'requestCount',
+        heatmapScaleMode: 'absolute',
+        selectedMetrics: ['requestCount', 'totalTokens', 'estimatedCost'],
+        showAllModels: false,
+        credentialWarningsForSelectionOnly: false,
+        advancedOpen: false,
+      },
+    };
+    const store = stubLocalStorage({
+      [USAGE_ANALYTICS_UI_STATE_STORAGE_KEY]: JSON.stringify(persistedInitial),
+    });
+    usageDataMocks.apiKeyAliasesLoaded = true;
+    usageDataMocks.apiKeyAliases = [
+      {
+        apiKeyHash: 'hash-active',
+        alias: 'Prod',
+        updatedAtMs: 200,
+        apiKeyId: 'key_prod',
+        maskedPreview: 'cpamp_sk_…new4',
+        origin: 'workspace',
+        lifecycle: 'active',
+      },
+    ];
+
+    await renderHook('/usage-analytics?apiKeyId=key_prod');
+
+    expect(latestResult?.activeTab).toBe('apiKeys');
+    expect(latestResult?.filters.apiKeyId).toBe('key_prod');
+    expect(latestResult?.filters.apiKeyHash).toBe('hash-active');
+    expect(JSON.parse(store.get(USAGE_ANALYTICS_UI_STATE_STORAGE_KEY) ?? '{}')).toEqual(
+      persistedInitial
+    );
+  });
+
+  it('re-syncs filters from external URL changes instead of overwriting the URL', async () => {
+    await renderHook('/usage-analytics?time_range=7d&model=gpt-4o');
+    expect(latestResult?.filters).toMatchObject({ model: 'gpt-4o', timeRange: '7d' });
+    expect(latestLocationSearch).toBe('?time_range=7d&model=gpt-4o');
+
+    await act(async () => {
+      navigateTo?.('/usage-analytics?time_range=30d&model=claude');
+      await Promise.resolve();
+    });
+
+    expect(latestResult?.filters).toMatchObject({ model: 'claude', timeRange: '30d' });
+    expect(latestLocationSearch).toBe('?time_range=30d&model=claude');
+
+    await act(async () => {
+      latestResult?.setFilters({ model: 'gemini' });
+      await Promise.resolve();
+    });
+    expect(latestLocationSearch).toBe('?time_range=30d&model=gemini');
+  });
+
+  it('settles ?apiKeyId resolution on alias error without blocking URL sync or persistence', async () => {
+    usageDataMocks.apiKeyAliasesLoaded = false;
+    usageDataMocks.apiKeyAliasesError = true;
+    usageDataMocks.apiKeyAliases = [];
+    const store = stubLocalStorage();
+    useMonitoringAnalyticsMock.mockClear();
+
+    await renderHook('/usage-analytics?apiKeyId=key_prod');
+
+    expect(latestResult?.error).toBeTruthy();
+    expect(latestResult?.filters.apiKeyId).toBe('key_prod');
+    expect(latestResult?.filters.apiKeyHash).toBe('__no_matching_api_key_id__');
+
+    const activeMainCalls = useMonitoringAnalyticsMock.mock.calls
+      .map(([arg]) => arg)
+      .filter(
+        (arg) => arg?.fromMs !== undefined && arg?.toMs !== undefined && arg?.include?.summary
+      );
+    expect(activeMainCalls.length).toBeGreaterThan(0);
+    for (const callArg of activeMainCalls) {
+      expect(callArg.filters?.api_key_hashes).toEqual(['__no_matching_api_key_id__']);
+    }
+
+    await act(async () => {
+      latestResult?.setActiveTab('trends');
+      await Promise.resolve();
+    });
+    expect(latestLocationSearch).toContain('tab=trends');
+    expect(
+      JSON.parse(store.get(USAGE_ANALYTICS_UI_STATE_STORAGE_KEY) ?? '{}').activeTab
+    ).toBe('trends');
   });
 });

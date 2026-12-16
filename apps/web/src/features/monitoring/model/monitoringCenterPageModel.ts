@@ -7,8 +7,7 @@ import type {
   ClaudeQuotaWindow,
   CodexQuotaState,
   CodexQuotaWindow,
-  DevinQuotaState,
-  DevinQuotaWindow,
+  GenericQuotaState,
   KimiQuotaState,
   KimiQuotaRow,
   XaiBillingSummary,
@@ -41,13 +40,18 @@ import type {
 } from '@/features/monitoring/accountOverviewQuotaTargets';
 import { formatStatusWindowLabel } from '@/features/monitoring/model/statusWindow';
 import {
+  adjustQuotaResetAtMs,
+  assignOrderIndependentGenericQuotaKeys,
   buildCodexQuotaWindowInfos,
+  encodeGenericQuotaIdentitySegment,
   filterFreshCodexQuotaWindows,
+  formatGenericQuotaMetricValue,
   formatKimiResetHint,
   formatQuotaResetTime,
   resolveAbsoluteQuotaReset,
   findCodexProviderWindowMatch,
   resolveCodexUsageQuotaScope,
+  resolveGenericQuotaPlanType,
 } from '@/utils/quota';
 import { getCredentialScopedQuotaState } from '@/utils/quota/credentialScope';
 import {
@@ -61,16 +65,20 @@ import {
   hasUsageHeaderQuotaSignal,
 } from '@/utils/usageHeaderSnapshots';
 import { formatXaiBillingDiagnostics } from '@/utils/quota/xaiPresentation';
-import { isUsageImportFile } from '@/utils/usageImport';
 import {
   calculateCacheHitRateFromTotals,
   formatCompactNumber,
   formatDurationMs,
-  formatUsd,
   UNAVAILABLE_COST_DISPLAY,
+  formatUsd,
   normalizeAuthIndex,
   type ModelPrice,
 } from '@/utils/usage';
+import {
+  formatApiKeyDisplayName,
+  resolveApiKeyDisplayName,
+  type ApiKeyDisplayInfo,
+} from '@/features/monitoring/model/apiKeys';
 
 export type StatusFilter = 'all' | 'success' | 'failed';
 
@@ -89,13 +97,6 @@ export type PriceDraft = {
   prompt: string;
   completion: string;
   cache: string;
-};
-
-export type RealtimeLogRow = MonitoringEventRow & {
-  requestCount: number;
-  successRate: number;
-  streamKey: string;
-  recentPattern: boolean[];
 };
 
 export type AccountOverviewColumn = {
@@ -164,6 +165,7 @@ export const buildMonitoringInitialStateFromQuery = (
   const toMs = parseQueryTimestamp(params, 'to_ms');
   const model = params.get('model')?.trim();
   const apiKeyHash = params.get('api_key_hash')?.trim();
+  const apiKeyId = params.get('apiKeyId')?.trim();
   const status = params.get('status')?.trim();
   const provider = params.get('provider')?.trim();
   const authFile = params.get('auth_file')?.trim();
@@ -194,7 +196,7 @@ export const buildMonitoringInitialStateFromQuery = (
     customEndInput: hasRange ? formatDateTimeLocalValue(new Date(toMs)) : state.customEndInput,
     selectedModel: model || state.selectedModel,
     selectedProvider: provider || state.selectedProvider,
-    selectedApiKeyHash: apiKeyHash || state.selectedApiKeyHash,
+    selectedApiKeyHash: apiKeyHash || (apiKeyId ? 'all' : state.selectedApiKeyHash),
     selectedHeaderTraceId: headerTraceId || state.selectedHeaderTraceId,
     selectedStatus:
       status === 'success' || status === 'failed' || status === 'all'
@@ -205,6 +207,7 @@ export const buildMonitoringInitialStateFromQuery = (
       hasRange ||
       model ||
       apiKeyHash ||
+      apiKeyId ||
       status ||
       provider ||
       searchQuery ||
@@ -361,12 +364,29 @@ export const buildChannelOptionsFromValues = (
     selectedChannel
   );
 
+const formatUnmatchedMonitoringApiKeyId = (apiKeyId?: string) => {
+  const trimmed = String(apiKeyId ?? '').trim();
+  if (!trimmed) return '-';
+  return trimmed.length > 18
+    ? `ID: ${trimmed.slice(0, 10)}…${trimmed.slice(-4)}`
+    : `ID: ${trimmed}`;
+};
+
 const buildApiKeyOptionsFromMap = (
   optionMap: Map<string, string>,
   selectedApiKeyHash: string,
-  t: TFunction
-) =>
-  ensureSelectedOption(
+  t: TFunction,
+  apiKeyDisplayMap?: ReadonlyMap<string, ApiKeyDisplayInfo>,
+  unmatchedApiKeyId?: string
+) => {
+  const selectedDisplay =
+    selectedApiKeyHash === '__no_matching_api_key_id__'
+      ? formatUnmatchedMonitoringApiKeyId(unmatchedApiKeyId)
+      : selectedApiKeyHash && selectedApiKeyHash !== 'all'
+        ? resolveApiKeyDisplayName(apiKeyDisplayMap?.get(selectedApiKeyHash.toLowerCase())) ||
+          selectedApiKeyHash
+        : selectedApiKeyHash;
+  return ensureSelectedOption(
     [
       {
         value: 'all',
@@ -381,35 +401,70 @@ const buildApiKeyOptionsFromMap = (
         .map(([value, label]) => ({ value, label })),
     ],
     selectedApiKeyHash,
-    selectedApiKeyHash
+    selectedDisplay
   );
+};
 
 export const buildApiKeyOptions = (
   rows: MonitoringEventRow[],
   selectedApiKeyHash: string,
-  t: TFunction
+  t: TFunction,
+  apiKeyDisplayMap?: ReadonlyMap<string, ApiKeyDisplayInfo>,
+  unmatchedApiKeyId?: string
 ) => {
   const optionMap = new Map<string, string>();
   rows.forEach((row) => {
     if (!row.apiKeyHash || optionMap.has(row.apiKeyHash)) return;
-    optionMap.set(row.apiKeyHash, row.apiKeyLabel || row.apiKeyMasked || row.apiKeyHash);
+    const display =
+      row.apiKeyDisplayName ||
+      formatApiKeyDisplayName(
+        row.apiKeyLabel,
+        row.apiKeyMasked,
+        Boolean(row.apiKeyIsRevoked),
+        undefined,
+        Boolean(row.apiKeyIsRotated)
+      );
+    optionMap.set(row.apiKeyHash, display || row.apiKeyLabel || row.apiKeyMasked || row.apiKeyHash);
   });
 
-  return buildApiKeyOptionsFromMap(optionMap, selectedApiKeyHash, t);
+  return buildApiKeyOptionsFromMap(
+    optionMap,
+    selectedApiKeyHash,
+    t,
+    apiKeyDisplayMap,
+    unmatchedApiKeyId
+  );
 };
 
 export const buildApiKeyOptionsFromRows = (
   rows: MonitoringApiKeyRow[],
   selectedApiKeyHash: string,
-  t: TFunction
+  t: TFunction,
+  apiKeyDisplayMap?: ReadonlyMap<string, ApiKeyDisplayInfo>,
+  unmatchedApiKeyId?: string
 ) => {
   const optionMap = new Map<string, string>();
   rows.forEach((row) => {
     if (!row.apiKeyHash || optionMap.has(row.apiKeyHash)) return;
-    optionMap.set(row.apiKeyHash, row.apiKeyLabel || row.apiKeyMasked || row.apiKeyHash);
+    const display =
+      row.apiKeyDisplayName ||
+      formatApiKeyDisplayName(
+        row.apiKeyLabel,
+        row.apiKeyMasked,
+        Boolean(row.apiKeyIsRevoked),
+        undefined,
+        Boolean(row.apiKeyIsRotated)
+      );
+    optionMap.set(row.apiKeyHash, display || row.apiKeyLabel || row.apiKeyMasked || row.apiKeyHash);
   });
 
-  return buildApiKeyOptionsFromMap(optionMap, selectedApiKeyHash, t);
+  return buildApiKeyOptionsFromMap(
+    optionMap,
+    selectedApiKeyHash,
+    t,
+    apiKeyDisplayMap,
+    unmatchedApiKeyId
+  );
 };
 
 export const buildStatusOptions = (t: TFunction): MonitoringOption[] => [
@@ -592,16 +647,16 @@ export const buildPrimarySummaryCards = ({
   summary,
   accountCount,
   failedGroupCount,
-  hasPrices,
   pricingUnavailable = false,
+  hasPrices,
   locale,
   t,
 }: {
   summary: MonitoringSummary;
   accountCount: number;
   failedGroupCount: number;
-  hasPrices: boolean;
   pricingUnavailable?: boolean;
+  hasPrices: boolean;
   locale: string;
   t: TFunction;
 }): SummaryCardProps[] => [
@@ -651,7 +706,7 @@ export const buildPrimarySummaryCards = ({
       : hasPrices
         ? t('monitoring.estimated_cost_hint')
         : t('monitoring.estimated_cost_missing'),
-    tone: pricingUnavailable || !hasPrices ? 'warn' : undefined,
+    tone: pricingUnavailable ? 'warn' : undefined,
     icon: 'cost',
     accent: 'amber',
   },
@@ -720,7 +775,16 @@ export const buildSecondarySummaryCards = (
   ];
 };
 
-export { isUsageImportFile };
+export const isUsageImportFile = (file: File) => {
+  const normalizedName = file.name.toLowerCase();
+  const normalizedType = file.type.toLowerCase();
+  return (
+    /\.(json|jsonl|ndjson|txt)$/.test(normalizedName) ||
+    normalizedType === 'application/json' ||
+    normalizedType === 'application/x-ndjson' ||
+    normalizedType === 'text/plain'
+  );
+};
 
 export const buildPaginationState = <T>(
   items: readonly T[],
@@ -1232,12 +1296,12 @@ const buildXaiAccountQuotaWindows = (
   const productReset = weeklyReset;
   const hasWeeklyData =
     billing.periodType === 'weekly' &&
-    (billing.usagePercent !== null ||
-      Boolean(billing.periodStart) ||
-      Boolean(billing.periodEnd) ||
+    ((typeof billing.usagePercent === 'number' && Number.isFinite(billing.usagePercent)) ||
+      resolveAbsoluteQuotaReset(billing.periodStart).resetAtMs !== null ||
+      weeklyReset.resetAtMs !== null ||
       billing.productUsage.length > 0);
   const hasMonthlyData =
-    billing.usedPercent !== null ||
+    (typeof billing.usedPercent === 'number' && Number.isFinite(billing.usedPercent)) ||
     (typeof billing.monthlyLimitCents === 'number' &&
       Number.isFinite(billing.monthlyLimitCents) &&
       billing.monthlyLimitCents > 0);
@@ -1309,39 +1373,106 @@ const buildXaiAccountQuotaWindows = (
   return windows;
 };
 
-const buildDevinAccountQuotaWindows = (
-  windows: DevinQuotaWindow[] | undefined,
+const buildGenericAccountQuotaWindows = (
+  quota: GenericQuotaState,
   t: TFunction
-): AccountQuotaWindow[] =>
-  (windows ?? []).map((window) => {
-    const remainingPercent =
-      typeof window.remainingPercent === 'number' && Number.isFinite(window.remainingPercent)
-        ? Math.max(0, Math.min(100, window.remainingPercent))
-        : null;
-    const hasReset =
-      typeof window.resetAtMs === 'number' &&
-      Number.isFinite(window.resetAtMs) &&
-      window.resetAtMs > 0;
-    const resetLabel =
-      hasReset && window.resetAtMs !== null
-        ? formatQuotaResetTime(window.resetAtMs)
-        : '-';
-    const label = window.id === 'daily' ? t('devin_quota.daily') : t('devin_quota.weekly');
+): AccountQuotaWindow[] => {
+  interface PendingWindow {
+    baseId: string;
+    discriminator: string;
+    window: Omit<AccountQuotaWindow, 'id'>;
+  }
+  const pending: PendingWindow[] = [];
 
-    return {
-      id: window.id,
-      label,
-      remainingPercent,
-      resetLabel,
-      resetAtMs: window.resetAtMs,
-      resetAccuracy: hasReset ? 'exact' : 'unknown',
-      usageLabel: null,
-    };
+  quota.groups.forEach((group) => {
+    const groupId = group.id?.trim() ?? '';
+    const groupName = group.displayName.trim();
+    const groupSegment = encodeGenericQuotaIdentitySegment(groupId || groupName, 'default', {
+      explicitId: Boolean(groupId),
+    });
+    group.buckets.forEach((bucket) => {
+      if (typeof bucket.remainingFraction !== 'number' || !Number.isFinite(bucket.remainingFraction)) {
+        return;
+      }
+      const remainingPercent = Math.max(0, Math.min(100, bucket.remainingFraction * 100));
+      const reset = resolveAbsoluteQuotaReset(bucket.resetTime);
+      const adjustedResetAtMs = adjustQuotaResetAtMs(reset.resetAtMs, quota.serverTimeOffsetMs);
+      const resetLabel =
+        adjustedResetAtMs !== null
+          ? formatQuotaResetTime(adjustedResetAtMs)
+          : bucket.resetTime?.trim() || '-';
+      const bucketId = bucket.id?.trim() ?? '';
+      const bucketWindow = bucket.window.trim();
+      const bucketSegment = encodeGenericQuotaIdentitySegment(
+        bucketId || bucketWindow,
+        'default',
+        { explicitId: Boolean(bucketId) }
+      );
+      const bucketLabel = bucketWindow || t('accounts.col_quota');
+      const label =
+        groupName && !bucketLabel.toLowerCase().includes(groupName.toLowerCase())
+          ? `${groupName} ${bucketLabel}`
+          : bucketLabel;
+      const usageLabel = bucket.description?.trim() || null;
+      pending.push({
+        baseId: `generic:bucket:${groupSegment}:${bucketSegment}`,
+        discriminator: JSON.stringify([
+          groupName,
+          bucketWindow,
+          usageLabel ?? '',
+          adjustedResetAtMs ?? bucket.resetTime?.trim() ?? '',
+          remainingPercent,
+        ]),
+        window: {
+          label,
+          remainingPercent,
+          resetLabel,
+          resetAtMs: adjustedResetAtMs,
+          usageLabel,
+        },
+      });
+    });
   });
+  quota.summary.forEach((metric) => {
+    if (typeof metric.value !== 'number' || !Number.isFinite(metric.value)) return;
+    const metricSegment = encodeGenericQuotaIdentitySegment(
+      metric.key || metric.label,
+      'default'
+    );
+    const label = metric.label?.trim() || metric.key?.trim() || t('accounts.col_quota');
+    pending.push({
+      baseId: `generic:summary:${metricSegment}`,
+      discriminator: JSON.stringify([
+        label,
+        metric.unit?.trim() ?? '',
+        metric.format?.trim() ?? '',
+        metric.currency?.trim() ?? '',
+        metric.value,
+      ]),
+      window: {
+        label,
+        remainingPercent: null,
+        resetLabel: '-',
+        resetAtMs: null,
+        usageLabel: formatGenericQuotaMetricValue(metric),
+      },
+    });
+  });
+  const assignedIds = assignOrderIndependentGenericQuotaKeys(
+    pending,
+    (item) => item.baseId,
+    (item) => item.discriminator
+  );
+  return pending.map((item, index) => ({
+    id: assignedIds[index],
+    ...item.window,
+  }));
+};
 
 export const getAccountQuotaProviderLabel = (
   provider: MonitoringAccountQuotaProvider,
-  t: TFunction
+  t: TFunction,
+  quotaProvider?: string
 ) => {
   switch (provider) {
     case 'antigravity':
@@ -1352,8 +1483,8 @@ export const getAccountQuotaProviderLabel = (
       return t('kimi_quota.title');
     case 'xai':
       return t('xai_quota.title');
-    case 'devin':
-      return t('devin_quota.title');
+    case 'generic':
+      return quotaProvider?.trim() || t('accounts.col_quota');
     case 'codex':
     default:
       return t('codex_quota.title');
@@ -1370,8 +1501,8 @@ const getAccountQuotaEmptyMessage = (provider: MonitoringAccountQuotaProvider, t
       return t('kimi_quota.empty_data');
     case 'xai':
       return t('xai_quota.empty_data');
-    case 'devin':
-      return t('devin_quota.empty_data');
+    case 'generic':
+      return t('accounts.quota_plugin_empty_response');
     case 'codex':
     default:
       return t('codex_quota.empty_windows');
@@ -1383,10 +1514,19 @@ const buildBaseAccountQuotaEntry = (
   t: TFunction,
   metaLabels: string[] = []
 ): Omit<AccountQuotaEntry, 'windows'> => {
-  const providerLabel = getAccountQuotaProviderLabel(target.provider, t);
+  const providerLabel = getAccountQuotaProviderLabel(
+    target.provider,
+    t,
+    target.quotaProvider ??
+      (typeof target.file.quota_provider === 'string' ? target.file.quota_provider : undefined) ??
+      (typeof target.file.provider === 'string' ? target.file.provider : undefined) ??
+      (typeof target.file.type === 'string' ? target.file.type : undefined)
+  );
   return {
     key: target.key,
     provider: target.provider,
+    ...(target.credentialProvider ? { credentialProvider: target.credentialProvider } : {}),
+    ...(target.quotaProvider ? { quotaProvider: target.quotaProvider } : {}),
     providerLabel,
     authLabel: target.authLabel,
     fileName: target.fileName,
@@ -1400,19 +1540,18 @@ export type MonitoringQuotaStores = {
   antigravityQuota: Record<string, AntigravityQuotaState>;
   claudeQuota: Record<string, ClaudeQuotaState>;
   codexQuota: Record<string, CodexQuotaState>;
-  devinQuota: Record<string, DevinQuotaState>;
   kimiQuota: Record<string, KimiQuotaState>;
   xaiQuota: Record<string, XaiQuotaState>;
+  genericQuota?: Record<string, GenericQuotaState>;
 };
 
 export type MonitoringProviderQuotaState =
   | AntigravityQuotaState
   | ClaudeQuotaState
   | CodexQuotaState
-  | DevinQuotaState
   | KimiQuotaState
-  | XaiQuotaState;
-
+  | XaiQuotaState
+  | GenericQuotaState;
 type ProviderQuotaStateMetadata = {
   fetchedAtMs?: number;
   failedAtMs?: number;
@@ -1475,11 +1614,7 @@ export const buildAccountQuotaEntryFromProviderState = (
       }
       return applyProviderQuotaStateMetadata(
         {
-          ...buildBaseAccountQuotaEntry(
-            { ...target, planType },
-            t,
-            metaLabels
-          ),
+          ...buildBaseAccountQuotaEntry({ ...target, planType }, t, metaLabels),
           planType,
           windows: buildClaudeAccountQuotaWindows(quota.windows, t),
         },
@@ -1523,22 +1658,23 @@ export const buildAccountQuotaEntryFromProviderState = (
         quota
       );
     }
-    case 'devin': {
-      const quota = state as DevinQuotaState;
-      const planType = quota.plan ?? target.planType;
-      const metaLabels: string[] = [];
-      if (quota.plan) {
-        metaLabels.push(`${t('devin_quota.plan_label')}: ${quota.plan}`);
-      }
+    case 'generic': {
+      const quota = state as GenericQuotaState;
+      const planType = resolveGenericQuotaPlanType(quota.subscription) ?? target.planType;
+      const planLabel = getPlanPresentation({
+        provider: target.quotaProvider || target.provider,
+        planType,
+        t,
+      })?.shortLabel;
       return applyProviderQuotaStateMetadata(
         {
           ...buildBaseAccountQuotaEntry(
             { ...target, planType },
             t,
-            metaLabels
+            planLabel ? [`${t('plans.label')}: ${planLabel}`] : []
           ),
           planType,
-          windows: buildDevinAccountQuotaWindows(quota.windows, t),
+          windows: buildGenericAccountQuotaWindows(quota, t),
         },
         quota
       );
@@ -1589,12 +1725,6 @@ export const buildCachedAccountQuotaEntry = (
         getCredentialScopedQuotaState(stores.codexQuota, target.file),
         t
       );
-    case 'devin':
-      return buildAccountQuotaEntryFromProviderState(
-        target,
-        getCredentialScopedQuotaState(stores.devinQuota, target.file),
-        t
-      );
     case 'kimi':
       return buildAccountQuotaEntryFromProviderState(
         target,
@@ -1605,6 +1735,14 @@ export const buildCachedAccountQuotaEntry = (
       return buildAccountQuotaEntryFromProviderState(
         target,
         getCredentialScopedQuotaState(stores.xaiQuota, target.file),
+        t
+      );
+    case 'generic':
+      return buildAccountQuotaEntryFromProviderState(
+        target,
+        stores.genericQuota
+          ? getCredentialScopedQuotaState(stores.genericQuota, target.file)
+          : undefined,
         t
       );
   }
@@ -1724,39 +1862,10 @@ export const buildObservedCodexAccountQuotaEntry = (
     observedFromUsageHeaders: true,
   };
 };
-export const buildRealtimeLogRows = (rows: MonitoringEventRow[]): RealtimeLogRow[] => {
-  const sortedAsc = [...rows].sort(
-    (left, right) => left.timestampMs - right.timestampMs || left.id.localeCompare(right.id)
+export const buildRealtimeLogRows = (rows: MonitoringEventRow[]): MonitoringEventRow[] =>
+  [...rows].sort(
+    (left, right) => right.timestampMs - left.timestampMs || right.id.localeCompare(left.id)
   );
-  const metricsByStream = new Map<string, { total: number; success: number; pattern: boolean[] }>();
-
-  const enriched = sortedAsc.map((row) => {
-    const streamKey = [row.account, row.provider, row.model, row.channel].join('::');
-    const previous = metricsByStream.get(streamKey) ?? { total: 0, success: 0, pattern: [] };
-    const nextPattern = [...previous.pattern, !row.failed].slice(-10);
-    const next = {
-      total: previous.total + (row.statsIncluded ? 1 : 0),
-      success: previous.success + (row.statsIncluded && !row.failed ? 1 : 0),
-      pattern: nextPattern,
-    };
-    metricsByStream.set(streamKey, next);
-
-    return {
-      ...row,
-      streamKey,
-      requestCount: next.total,
-      successRate: next.total > 0 ? next.success / next.total : 1,
-      recentPattern: nextPattern,
-    } satisfies RealtimeLogRow;
-  });
-
-  return enriched.sort(
-    (left, right) =>
-      right.timestampMs - left.timestampMs ||
-      right.requestCount - left.requestCount ||
-      right.id.localeCompare(left.id)
-  );
-};
 
 export const formatAccountOverviewScopeText = (
   bounds: { startMs: number; endMs: number } | null,

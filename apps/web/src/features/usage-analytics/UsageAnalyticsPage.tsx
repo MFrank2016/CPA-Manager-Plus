@@ -2,6 +2,7 @@ import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -23,7 +24,12 @@ import type { ComposeOption, ECElementEvent } from 'echarts/core';
 import { EChartsView } from '@/components/charts/EChartsView';
 import { UsageCoverageWarning } from '@/components/usage/UsageCoverageWarning';
 import type { MonitoringAnalyticsCoverage } from '@/services/api/usageService';
+import { MobileFilterSheet } from '@/components/common/MobileFilterSheet';
+import { PageControlBar } from '@/components/common/PageControlBar';
+import { usePageTransitionLayer } from '@/components/common/PageTransitionLayer';
 import { Button } from '@/components/ui/Button';
+import { EmptyState } from '@/components/ui/EmptyState';
+import { Input } from '@/components/ui/Input';
 import { Select, type SelectOption } from '@/components/ui/Select';
 import { SegmentedTabs, type SegmentedTabItem } from '@/components/ui/SegmentedTabs';
 import {
@@ -38,12 +44,16 @@ import {
   IconRefreshCw,
   IconSearch,
   IconShield,
+  IconSlidersHorizontal,
   IconTrendingUp,
   IconX,
 } from '@/components/ui/icons';
+import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
+import { useRequestMonitoringSwitch } from '@/hooks/useRequestMonitoringSwitch';
+import { configurationText as workspaceText } from '@/i18n/configurationWorkspace';
 import { useNotificationStore, useThemeStore } from '@/stores';
 import { copyToClipboard } from '@/utils/clipboard';
-import { formatCompactUsd } from '@/utils/usage';
+import { getDataPalette, hexToRgba } from '@/utils/dataPalette';
 import { getPlanPresentation } from '@/utils/plans';
 import {
   buildUsageHeatmapChartData,
@@ -75,6 +85,7 @@ import {
   USAGE_TIME_RANGES,
   type UsageAnalyticsTab,
   type UsageEntityTrendSeries,
+  type UsageAnalyticsTimeRange,
   type UsageAnalyticsGranularity,
   type UsageAnalyticsCacheStatus,
   type UsageAnalyticsLatencyFilter,
@@ -100,6 +111,11 @@ import {
   type UsageTrendMetricKey,
 } from './usageAnalyticsModel';
 import { useUsageAnalytics } from './useUsageAnalytics';
+import {
+  readUsageAnalyticsUiState,
+  writeUsageAnalyticsUiState,
+  type UsageAnalyticsDisplayState,
+} from './usageAnalyticsUiState';
 import { UsageSummarySection } from './components/UsageSummaryCards';
 import {
   buildUsageEntitySummaryCards,
@@ -112,8 +128,8 @@ import {
   formatUsageDurationMs,
 } from './usageAnalyticsPresentation';
 import styles from './UsageAnalyticsPage.module.scss';
-
 const PricingUnavailableContext = createContext(false);
+
 
 const trendMetricOptions: Array<{ value: UsageTrendMetricKey; labelKey: string }> = [
   { value: 'requestCount', labelKey: 'usage_analytics.trend_metric_requestCount' },
@@ -206,90 +222,57 @@ type UsageChartTheme = {
   tokenStructureColors: string[];
 };
 
-const lightUsageChartTheme: UsageChartTheme = {
-  axisColors: {
-    requests: '#409eff',
-    tokens: '#14b8a6',
-    cost: '#f59e0b',
-  },
-  categoryPalette: ['#409eff', '#14b8a6', '#f59e0b', '#f56c6c', '#94a3b8'],
-  heatmapColors: ['#eff6ff', '#93c5fd', '#409eff', '#0f766e'],
-  healthColors: {
-    failure: '#f56c6c',
-    latency: '#0ea5e9',
-    success: '#67c23a',
-  },
-  metricColors: {
-    cachedTokens: '#06b6d4',
-    estimatedCost: '#f59e0b',
-    inputTokens: '#60a5fa',
-    outputTokens: '#22c55e',
-    requestCount: '#409eff',
-    totalTokens: '#14b8a6',
-  },
-  surface: {
-    axisLabel: '#5f6c7b',
-    axisLine: '#d8e5f2',
-    axisPointer: '#8b95a6',
-    barBackground: 'rgba(139, 149, 166, 0.14)',
-    heatmapCellBorder: '#ffffff',
-    heatmapEmphasisBorder: '#2c3e50',
-    pieBorder: '#ffffff',
-    pieShadow: 'rgba(15, 23, 42, 0.18)',
-    selectedLine: '#8b95a6',
-    splitLine: '#d3e1ef',
-    tooltipBackground: 'rgba(255, 255, 255, 0.96)',
-    tooltipBorder: '#d8e5f2',
-    tooltipMuted: '#5f6c7b',
-    tooltipShadow: 'box-shadow: 0 16px 36px rgba(15, 23, 42, 0.14);',
-    tooltipText: '#2c3e50',
-  },
-  tokenStructureColors: ['#60a5fa', '#22c55e', '#06b6d4', '#f59e0b'],
-};
+const getUsageChartTheme = (resolvedTheme: 'light' | 'dark'): UsageChartTheme => {
+  const palette = getDataPalette(resolvedTheme);
+  const inputTokenColor = resolvedTheme === 'dark' ? palette.blue : palette.blueSoft;
 
-const darkUsageChartTheme: UsageChartTheme = {
-  axisColors: {
-    requests: '#79bbff',
-    tokens: '#2dd4bf',
-    cost: '#fbbf24',
-  },
-  categoryPalette: ['#79bbff', '#2dd4bf', '#fbbf24', '#fab6b6', '#a3a6ad'],
-  heatmapColors: ['#102f4f', '#1d5f98', '#409eff', '#79bbff'],
-  healthColors: {
-    failure: '#fab6b6',
-    latency: '#7dd3fc',
-    success: '#95d475',
-  },
-  metricColors: {
-    cachedTokens: '#22d3ee',
-    estimatedCost: '#fbbf24',
-    inputTokens: '#60a5fa',
-    outputTokens: '#95d475',
-    requestCount: '#79bbff',
-    totalTokens: '#2dd4bf',
-  },
-  surface: {
-    axisLabel: '#a3a3a3',
-    axisLine: 'rgba(255, 255, 255, 0.12)',
-    axisPointer: '#7a7a7a',
-    barBackground: 'rgba(255, 255, 255, 0.08)',
-    heatmapCellBorder: '#1b1f2a',
-    heatmapEmphasisBorder: '#e5e5e5',
-    pieBorder: '#1b1f2a',
-    pieShadow: 'rgba(0, 0, 0, 0.36)',
-    selectedLine: '#7a7a7a',
-    splitLine: 'rgba(255, 255, 255, 0.1)',
-    tooltipBackground: 'rgba(24, 28, 40, 0.96)',
-    tooltipBorder: 'rgba(255, 255, 255, 0.12)',
-    tooltipMuted: '#a3a3a3',
-    tooltipShadow: 'box-shadow: 0 16px 36px rgba(0, 0, 0, 0.38);',
-    tooltipText: '#e5e5e5',
-  },
-  tokenStructureColors: ['#60a5fa', '#95d475', '#22d3ee', '#fbbf24'],
+  return {
+    axisColors: {
+      requests: palette.blue,
+      tokens: palette.teal,
+      cost: palette.amber,
+    },
+    categoryPalette: [
+      palette.blue,
+      palette.teal,
+      palette.amber,
+      palette.red,
+      resolvedTheme === 'dark' ? palette.slate : palette.slateMuted,
+    ],
+    heatmapColors: [...palette.heatmap],
+    healthColors: {
+      failure: palette.red,
+      latency: palette.cyan,
+      success: palette.green,
+    },
+    metricColors: {
+      cachedTokens: palette.cyan,
+      estimatedCost: palette.amber,
+      inputTokens: inputTokenColor,
+      outputTokens: palette.green,
+      requestCount: palette.blue,
+      totalTokens: palette.teal,
+    },
+    surface: {
+      axisLabel: palette.surface.axisLabel,
+      axisLine: palette.surface.usageAxisLine,
+      axisPointer: palette.surface.axisPointer,
+      barBackground: palette.surface.barBackground,
+      heatmapCellBorder: palette.surface.cellBorder,
+      heatmapEmphasisBorder: palette.surface.emphasisBorder,
+      pieBorder: palette.surface.cellBorder,
+      pieShadow: palette.surface.pieShadow,
+      selectedLine: palette.surface.axisPointer,
+      splitLine: palette.surface.usageSplitLine,
+      tooltipBackground: palette.surface.tooltipBackground,
+      tooltipBorder: palette.surface.usageTooltipBorder,
+      tooltipMuted: palette.surface.tooltipMuted,
+      tooltipShadow: palette.surface.tooltipShadow,
+      tooltipText: palette.surface.usageTooltipText,
+    },
+    tokenStructureColors: [inputTokenColor, palette.green, palette.cyan, palette.amber],
+  };
 };
-
-const getUsageChartTheme = (resolvedTheme: 'light' | 'dark'): UsageChartTheme =>
-  resolvedTheme === 'dark' ? darkUsageChartTheme : lightUsageChartTheme;
 
 const useUsageChartTheme = () => {
   const resolvedTheme = useThemeStore((state) => state.resolvedTheme);
@@ -297,8 +280,7 @@ const useUsageChartTheme = () => {
 };
 
 const appendHexAlpha = (color: string, alphaHex: string) =>
-  /^#[\da-f]{6}$/i.test(color) ? `${color}${alphaHex}` : color;
-
+  hexToRgba(color, Number.parseInt(alphaHex, 16) / 255);
 const getThemedUsageMetrics = (chartTheme: UsageChartTheme): typeof USAGE_METRICS =>
   USAGE_METRICS.map((metric) => ({
     ...metric,
@@ -382,7 +364,6 @@ const formatHeatmapVisualValue = (
   scaleMode === 'absolute'
     ? formatHeatmapMetricDisplay(metric, value, pricingUnavailable)
     : `${Math.round((Number.isFinite(value) ? value : 0) * 100)}%`;
-
 const heatmapMetricValueFromDatum = (
   metric: UsageHeatmapMetricKey,
   calls = 0,
@@ -522,7 +503,7 @@ const getMetricAxisIndex = (axis: (typeof USAGE_METRICS)[number]['axis']) =>
   usageChartAxisKeys[axis];
 
 const getAxisValueFormatter = (axis: (typeof USAGE_METRICS)[number]['axis']) => {
-  if (axis === 'cost') return (value: number) => formatCompactUsd(value);
+  if (axis === 'cost') return (value: number) => formatMetricValue('estimatedCost', value);
   if (axis === 'requests') return (value: number) => compactNumber(value);
   return (value: number) => compactNumber(value);
 };
@@ -597,6 +578,7 @@ const buildUsageTrendChartOption = ({
   const costVisible = visibleAxisSet.has('cost');
   const tokensOnRight = tokensVisible && requestsVisible;
   const costOnRight = costVisible && (requestsVisible || tokensVisible);
+  const rightAxisCount = Number(tokensOnRight) + Number(costOnRight);
   const splitLineAxis = requestsVisible ? 'requests' : tokensVisible ? 'tokens' : 'cost';
   const selectedLine =
     selectedLabel && metrics.length > 0
@@ -633,12 +615,9 @@ const buildUsageTrendChartOption = ({
         : [],
     grid: {
       bottom: compact ? 34 : 44,
-      // Let ECharts include the offset axes once, instead of reserving their
-      // labels again inside an already padded grid on narrow screens.
-      outerBoundsMode: 'same',
-      outerBoundsContain: 'axisLabel',
+      containLabel: true,
       left: 10,
-      right: 10,
+      right: rightAxisCount > 1 ? 104 : rightAxisCount === 1 ? 72 : 28,
       top: compact ? 16 : 28,
     },
     legend: {
@@ -718,7 +697,7 @@ const buildUsageTrendChartOption = ({
           formatter: getAxisValueFormatter('tokens'),
           fontWeight: 700,
         },
-        offset: tokensOnRight && costOnRight ? 64 : 0,
+        offset: tokensOnRight && costOnRight ? 46 : 0,
         position: tokensOnRight ? 'right' : 'left',
         scale: true,
         show: tokensVisible,
@@ -1302,7 +1281,9 @@ function UsageHeatmapChart({
           )}${tooltipRowHtml(
             chartTheme,
             escapeHtml(t('usage_analytics.heatmap_color_value')),
-            escapeHtml(formatHeatmapVisualValue(metric, scaleMode, visualValue ?? 0, pricingUnavailable))
+            escapeHtml(
+              formatHeatmapVisualValue(metric, scaleMode, visualValue ?? 0, pricingUnavailable)
+            )
           )}${tooltipRowHtml(
             chartTheme,
             escapeHtml(t('usage_analytics.metric_request_count')),
@@ -1442,34 +1423,19 @@ function HeatmapDateTabs({
   const { t } = useTranslation();
   return (
     <div className={styles.heatmapDateTabsRow}>
-      <div
-        className={`${styles.segmentedControl} ${styles.heatmapDateTabs}`}
-        aria-label={t('usage_analytics.heatmap_date_tabs_label')}
-      >
-        <button
-          type="button"
-          aria-pressed={selectedKey === 'all'}
-          className={`${styles.segmentButton} ${
-            selectedKey === 'all' ? styles.segmentButtonActive : ''
-          }`}
-          onClick={() => onSelect('all')}
-        >
-          {t('usage_analytics.heatmap_date_all')}
-        </button>
-        {dateOptions.map((option) => (
-          <button
-            key={option.key}
-            type="button"
-            aria-pressed={selectedKey === option.key}
-            className={`${styles.segmentButton} ${
-              selectedKey === option.key ? styles.segmentButtonActive : ''
-            }`}
-            onClick={() => onSelect(option.key)}
-          >
-            {option.label}
-          </button>
-        ))}
-      </div>
+      <SegmentedTabs<string>
+        variant="joined"
+        roleMode="group"
+        responsiveFullWidth={false}
+        ariaLabel={t('usage_analytics.heatmap_date_tabs_label')}
+        activeTab={selectedKey}
+        onChange={onSelect}
+        className={styles.heatmapDateTabs}
+        items={[
+          { id: 'all', label: t('usage_analytics.heatmap_date_all') },
+          ...dateOptions.map((option) => ({ id: option.key, label: option.label })),
+        ]}
+      />
     </div>
   );
 }
@@ -1561,7 +1527,13 @@ function HeatmapDetailPanel({
     return {
       ...dateCoverage,
       raw_deleted_event_count: 0,
+      comparison_raw_deleted_event_count: 0,
       raw_complete: true,
+      incomplete: false,
+      incomplete_days: undefined,
+      comparison_incomplete: false,
+      comparison_incomplete_days: undefined,
+      auxiliary_ranges: undefined,
       comparison_pricing_unavailable: false,
     };
   }, [contextPricingUnavailable, dateCoverage]);
@@ -1723,7 +1695,9 @@ function HeatmapDetailPanel({
           <div className={styles.heatmapComparisonPanel}>
             <div className={styles.heatmapComparisonHeader}>
               <span>{t(`usage_analytics.heatmap_metric_${metric}`)}</span>
-              <strong>{formatHeatmapMetricDisplay(metric, detail.metricValue, pricingUnavailable)}</strong>
+              <strong>
+                {formatHeatmapMetricDisplay(metric, detail.metricValue, pricingUnavailable)}
+              </strong>
             </div>
             <div className={styles.heatmapComparisonList}>
               {comparisons.map((item) => {
@@ -1753,7 +1727,11 @@ function HeatmapDetailPanel({
                     <div className={styles.heatmapComparisonValues}>
                       <strong>
                         {t('usage_analytics.heatmap_compare_average_value', {
-                          value: formatHeatmapMetricDisplay(metric, item.average, pricingUnavailable),
+                          value: formatHeatmapMetricDisplay(
+                            metric,
+                            item.average,
+                            pricingUnavailable
+                          ),
                         })}
                       </strong>
                       <b>{formatHeatmapMetricDifference(metric, difference, pricingUnavailable)}</b>
@@ -1823,7 +1801,11 @@ function HeatmapDetailPanel({
           onSelect={onSelectDate}
         />
         {scopedDatePricingCoverage ? (
-          <UsageCoverageWarning coverage={scopedDatePricingCoverage} t={t} />
+          <UsageCoverageWarning
+            coverage={scopedDatePricingCoverage}
+            t={t}
+            storageKey="usageAnalytics.heatmap_coverage_warning_dismissed"
+          />
         ) : null}
         {content}
       </div>
@@ -2430,7 +2412,9 @@ function ProviderOverviewPanel({
                   <td>{formatMetricValue('requestCount', row.requestCount)}</td>
                   <td>{formatPercent(row.requestShare)}</td>
                   <td>{formatCostMetricValue(row.estimatedCost, pricingUnavailable)}</td>
-                  <td>{pricingUnavailable ? UNAVAILABLE_COST_DISPLAY : formatPercent(row.costShare)}</td>
+                  <td>
+                    {pricingUnavailable ? UNAVAILABLE_COST_DISPLAY : formatPercent(row.costShare)}
+                  </td>
                   <td>{formatMetricValue('totalTokens', row.totalTokens)}</td>
                   <td
                     className={
@@ -2471,31 +2455,78 @@ function ProviderOverviewPanel({
     </div>
   );
 }
+function MonitoringPausedNotice() {
+  const { t } = useTranslation();
+  const showNotification = useNotificationStore((state) => state.showNotification);
+  const requestMonitoringSwitch = useRequestMonitoringSwitch();
 
-function EmptyState({ title, body }: { title: string; body: string }) {
+  useEffect(() => {
+    if (!requestMonitoringSwitch.failed) return;
+    showNotification(workspaceText('requestMonitoringFailed'), 'error');
+  }, [requestMonitoringSwitch.failed, showNotification]);
+
   return (
-    <div className={styles.emptyState}>
-      <IconInbox size={28} />
-      <strong>{title}</strong>
-      <span>{body}</span>
-    </div>
+    <section
+      className={styles.pausedNoticePanel}
+      role="status"
+      data-testid="usage-analytics-monitoring-paused-notice"
+    >
+      <div className={styles.pausedNoticeLead}>
+        <IconShield size={20} />
+        <div className={styles.pausedNoticeText}>
+          <strong>{t('usage_analytics.monitoring_paused_title')}</strong>
+          <span>{t('usage_analytics.monitoring_paused_body')}</span>
+        </div>
+      </div>
+      {requestMonitoringSwitch.writable ? (
+        <Button
+          type="button"
+          variant="primary"
+          size="sm"
+          data-testid="usage-analytics-enable-request-monitoring"
+          disabled={requestMonitoringSwitch.saving}
+          onClick={() => void requestMonitoringSwitch.setEnabled(true)}
+        >
+          {requestMonitoringSwitch.saving
+            ? workspaceText('requestMonitoringSaving')
+            : workspaceText('requestMonitoringEnable')}
+        </Button>
+      ) : null}
+    </section>
   );
 }
 
 function UsageAnalyticsPageInner() {
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
-  const usage = useUsageAnalytics();
-  const pricingUnavailable = Boolean(usage.pricingUnavailable || usage.coverage?.pricing_unavailable);
+  const usage = useUsageAnalytics(i18n.language);
+  const pricingUnavailable = Boolean(
+    usage.pricingUnavailable || usage.coverage?.pricing_unavailable
+  );
+  const pageTransitionLayer = usePageTransitionLayer();
+  const isCurrentLayer = pageTransitionLayer
+    ? (pageTransitionLayer.isCurrentLayer ?? pageTransitionLayer.status === 'current')
+    : true;
+  useHeaderRefresh(usage.refresh, isCurrentLayer);
   const showNotification = useNotificationStore((state) => state.showNotification);
   const chartTheme = useUsageChartTheme();
   const themedUsageMetrics = useMemo(() => getThemedUsageMetrics(chartTheme), [chartTheme]);
-  const [selectedMetrics, setSelectedMetrics] =
-    useState<UsageMetricKey[]>(DEFAULT_SELECTED_METRICS);
-  const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [showAllModels, setShowAllModels] = useState(false);
-  const [credentialWarningsForSelectionOnly, setCredentialWarningsForSelectionOnly] =
-    useState(false);
+  const [displayState, setDisplayState] = useState<UsageAnalyticsDisplayState>(
+    () => readUsageAnalyticsUiState().display
+  );
+  const displayStateRef = useRef(displayState);
+  useEffect(() => {
+    displayStateRef.current = displayState;
+  }, [displayState]);
+  const updateDisplayState = useCallback(
+    (patch: Partial<UsageAnalyticsDisplayState>) => {
+      const next = { ...displayStateRef.current, ...patch };
+      displayStateRef.current = next;
+      setDisplayState(next);
+      writeUsageAnalyticsUiState({ display: patch });
+    },
+    []
+  );
   const [customRangeFallbackEndMs] = useState(() => Date.now());
   const customStartInputRef = useRef<HTMLInputElement | null>(null);
   const customEndInputRef = useRef<HTMLInputElement | null>(null);
@@ -2603,6 +2634,8 @@ function UsageAnalyticsPageInner() {
           {
             ...usage.filters,
             apiKeyHash,
+            apiKeyHashes: undefined,
+            apiKeyId: undefined,
             status: status ?? usage.filters.status,
           }
         )
@@ -2641,6 +2674,78 @@ function UsageAnalyticsPageInner() {
       })),
     [t]
   );
+  const timeRangeItems = useMemo<ReadonlyArray<SegmentedTabItem<UsageAnalyticsTimeRange>>>(
+    () =>
+      USAGE_TIME_RANGES.map((range) => ({
+        id: range,
+        label: t(`usage_analytics.range_${range}`),
+      })),
+    [t]
+  );
+  const granularityItems = useMemo<ReadonlyArray<SegmentedTabItem<UsageAnalyticsGranularity>>>(
+    () =>
+      (['auto', 'hour', 'day'] as UsageAnalyticsGranularity[]).map((granularity) => ({
+        id: granularity,
+        label: t(`usage_analytics.granularity_${granularity}`),
+      })),
+    [t]
+  );
+  const trendMetricItems = useMemo<ReadonlyArray<SegmentedTabItem<UsageTrendMetricKey>>>(
+    () =>
+      trendMetricOptions.map((option) => {
+        const isPricingDisabled = pricingUnavailable && option.value === 'estimatedCost';
+        return {
+          id: option.value,
+          label: t(option.labelKey),
+          disabled: isPricingDisabled,
+          title: isPricingDisabled ? t('usage_analytics.pricing_unavailable_short') : undefined,
+        };
+      }),
+    [pricingUnavailable, t]
+  );
+  const effectiveTrendMetric =
+    pricingUnavailable && usage.trendMetric === 'estimatedCost'
+      ? ('' as UsageTrendMetricKey)
+      : usage.trendMetric;
+  const handleTrendMetricChange = useCallback(
+    (metric: UsageTrendMetricKey) => {
+      if (pricingUnavailable && metric === 'estimatedCost') return;
+      usage.setTrendMetric(metric);
+    },
+    [pricingUnavailable, usage]
+  );
+  const heatmapMetricItems = useMemo<ReadonlyArray<SegmentedTabItem<UsageHeatmapMetricKey>>>(
+    () =>
+      heatmapMetricOptions.map((option) => {
+        const isPricingDisabled = pricingUnavailable && option.value === 'estimatedCost';
+        return {
+          id: option.value,
+          label: t(option.labelKey),
+          disabled: isPricingDisabled,
+          title: isPricingDisabled ? t('usage_analytics.pricing_unavailable_short') : undefined,
+        };
+      }),
+    [pricingUnavailable, t]
+  );
+  const effectiveHeatmapMetric =
+    pricingUnavailable && usage.heatmapMetric === 'estimatedCost'
+      ? ('' as UsageHeatmapMetricKey)
+      : usage.heatmapMetric;
+  const handleHeatmapMetricChange = useCallback(
+    (metric: UsageHeatmapMetricKey) => {
+      if (pricingUnavailable && metric === 'estimatedCost') return;
+      usage.setHeatmapMetric(metric);
+    },
+    [pricingUnavailable, usage]
+  );
+  const heatmapScaleItems = useMemo<ReadonlyArray<SegmentedTabItem<UsageHeatmapScaleMode>>>(
+    () =>
+      heatmapScaleOptions.map((option) => ({
+        id: option.value,
+        label: t(option.labelKey),
+      })),
+    [t]
+  );
 
   const modelOptions = useMemo<SelectOption[]>(
     () =>
@@ -2652,12 +2757,20 @@ function UsageAnalyticsPageInner() {
     return [
       { value: 'all', label: allApiKeyOptionLabel },
       ...mergeSelectOptions([
-        ...displayOptionCache.apiKeys,
+        ...displayOptionCache.apiKeys.map((option) => ({
+          value: option.value,
+          label: resolveUsageApiKeyLabel(option.value, usage.apiKeyDisplayMap, option.label),
+        })),
         ...(selectedApiKeyHash
           ? [
               {
                 value: selectedApiKeyHash,
-                label: resolveUsageApiKeyLabel(selectedApiKeyHash, usage.apiKeyDisplayMap),
+                label: resolveUsageApiKeyLabel(
+                  selectedApiKeyHash,
+                  usage.apiKeyDisplayMap,
+                  null,
+                  usage.filters.apiKeyId
+                ),
               },
             ]
           : []),
@@ -2668,6 +2781,7 @@ function UsageAnalyticsPageInner() {
     displayOptionCache.apiKeys,
     usage.apiKeyDisplayMap,
     usage.filters.apiKeyHash,
+    usage.filters.apiKeyId,
   ]);
   const providerOptions = useMemo<SelectOption[]>(
     () =>
@@ -2703,6 +2817,104 @@ function UsageAnalyticsPageInner() {
     { value: 'hit', label: t('usage_analytics.cache_status_hit') },
     { value: 'miss', label: t('usage_analytics.cache_status_miss') },
   ];
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
+  const filtersButtonLabel = t('common.filters', { defaultValue: 'Filters' });
+  const findOptionLabel = (options: SelectOption[], value: string) =>
+    options.find((option) => option.value === value)?.label ?? value;
+  const activeFilterChips: string[] = [];
+  if (usage.filters.granularity !== 'auto') {
+    activeFilterChips.push(findOptionLabel(granularityItems.map((i) => ({ value: i.id, label: String(i.label) })), usage.filters.granularity));
+  }
+  if (usage.filters.model !== 'all') activeFilterChips.push(findOptionLabel(modelOptions, usage.filters.model));
+  if (usage.filters.apiKeyHash !== 'all') {
+    activeFilterChips.push(findOptionLabel(apiKeyOptions, usage.filters.apiKeyHash));
+  }
+  if (usage.filters.provider !== 'all') {
+    activeFilterChips.push(findOptionLabel(providerOptions, usage.filters.provider));
+  }
+  if (usage.filters.status !== 'all') {
+    activeFilterChips.push(findOptionLabel(statusOptions, usage.filters.status));
+  }
+  if (usage.filters.authFile !== 'all') {
+    activeFilterChips.push(findOptionLabel(authFileOptions, usage.filters.authFile));
+  }
+  if (usage.filters.minLatencyMs !== 'all') {
+    activeFilterChips.push(findOptionLabel(latencyOptions, usage.filters.minLatencyMs));
+  }
+  if (usage.filters.cacheStatus !== 'all') {
+    activeFilterChips.push(findOptionLabel(cacheStatusOptions, usage.filters.cacheStatus));
+  }
+  const activeMobileFilterCount = activeFilterChips.length;
+  const mobileFilterSummary =
+    activeFilterChips.length > 0
+      ? activeFilterChips.join(' · ')
+      : `${usage.resolvedGranularity} · ${t('common.all_filters', { defaultValue: 'All filters' })}`;
+  const renderPrimaryFilterSelects = () => (
+    <>
+      <Select
+        value={usage.filters.model}
+        options={modelOptions}
+        onChange={(model) => updateFilters({ model })}
+        ariaLabel={t('usage_analytics.filter_model')}
+        triggerClassName={styles.filterSelectTrigger}
+      />
+      <Select
+        value={usage.filters.apiKeyHash}
+        options={apiKeyOptions}
+        onChange={(apiKeyHash) => updateFilters({ apiKeyHash })}
+        ariaLabel={t('usage_analytics.filter_api_key')}
+        triggerClassName={styles.filterSelectTrigger}
+      />
+      <Select
+        value={usage.filters.provider}
+        options={providerOptions}
+        onChange={(provider) => updateFilters({ provider })}
+        ariaLabel={t('usage_analytics.filter_provider')}
+        triggerClassName={styles.filterSelectTrigger}
+      />
+      <Select
+        value={usage.filters.status}
+        options={statusOptions}
+        onChange={(status) => updateFilters({ status: status as UsageAnalyticsStatus })}
+        ariaLabel={t('usage_analytics.filter_status')}
+        triggerClassName={styles.filterSelectTrigger}
+      />
+    </>
+  );
+  const renderAdvancedFilterSelects = () => (
+    <>
+      <label className={styles.filterGroup}>
+        <Select
+          value={usage.filters.authFile}
+          options={authFileOptions}
+          onChange={(authFile) => updateFilters({ authFile })}
+          ariaLabel={t('usage_analytics.filter_auth_file')}
+        />
+      </label>
+      <label className={styles.filterGroup}>
+        <Select
+          value={usage.filters.minLatencyMs}
+          options={latencyOptions}
+          onChange={(minLatencyMs) =>
+            updateFilters({
+              minLatencyMs: minLatencyMs as UsageAnalyticsLatencyFilter,
+            })
+          }
+          ariaLabel={t('usage_analytics.filter_latency')}
+        />
+      </label>
+      <label className={styles.filterGroup}>
+        <Select
+          value={usage.filters.cacheStatus}
+          options={cacheStatusOptions}
+          onChange={(cacheStatus) =>
+            updateFilters({ cacheStatus: cacheStatus as UsageAnalyticsCacheStatus })
+          }
+          ariaLabel={t('usage_analytics.filter_cache_status')}
+        />
+      </label>
+    </>
+  );
   const noData = !usage.loading && !usage.error && !hasUsageData(usage.summary, usage.timeline);
   const rankRowLimit = 8;
   const credentialRankRowLimit = 10;
@@ -2715,7 +2927,9 @@ function UsageAnalyticsPageInner() {
       : t('usage_analytics.api_key_rank_context_total', {
           total: usage.apiKeyRows.length,
         });
-  const visibleModelRows = showAllModels ? usage.modelRows : usage.modelRows.slice(0, rankRowLimit);
+  const visibleModelRows = displayState.showAllModels
+    ? usage.modelRows
+    : usage.modelRows.slice(0, rankRowLimit);
   const visibleApiKeyRows = usage.apiKeyRows.slice(0, rankRowLimit);
   const visibleCredentialRows = usage.credentialRows.slice(0, credentialRankRowLimit);
   const selectedModelKeyDistribution = useMemo(
@@ -2728,10 +2942,14 @@ function UsageAnalyticsPageInner() {
   const abnormalCredentialCount = usage.credentialAnomalies.length;
   const visibleCredentialAnomalies = useMemo(
     () =>
-      credentialWarningsForSelectionOnly && usage.selectedCredential
+      displayState.credentialWarningsForSelectionOnly && usage.selectedCredential
         ? usage.credentialAnomalies.filter((row) => row.id === usage.selectedCredential?.id)
         : usage.credentialAnomalies,
-    [credentialWarningsForSelectionOnly, usage.credentialAnomalies, usage.selectedCredential]
+    [
+      displayState.credentialWarningsForSelectionOnly,
+      usage.credentialAnomalies,
+      usage.selectedCredential,
+    ]
   );
   const highRiskCredentialCount = useMemo(
     () => usage.credentialAnomalies.filter((row) => row.severity === 'high').length,
@@ -2784,8 +3002,8 @@ function UsageAnalyticsPageInner() {
   const trendSummaryCards = useMemo(
     () =>
       buildUsageTrendSummaryCards({
-        locale: i18n.language,
         pricingUnavailable,
+        locale: i18n.language,
         summaryDelta: usage.summaryDelta,
         timeline: usage.timeline,
         t,
@@ -2862,37 +3080,17 @@ function UsageAnalyticsPageInner() {
   );
   const toggleMetric = (key: UsageMetricKey) => {
     if (pricingUnavailable && key === 'estimatedCost') return;
-    setSelectedMetrics((current) =>
-      current.includes(key) ? current.filter((item) => item !== key) : [...current, key]
-    );
+    const current = displayStateRef.current.selectedMetrics;
+    if (current.includes(key)) {
+      const remainingSelectable = current.filter(
+        (item) => item !== key && !(pricingUnavailable && item === 'estimatedCost')
+      );
+      if (remainingSelectable.length === 0) return;
+      updateDisplayState({ selectedMetrics: current.filter((item) => item !== key) });
+      return;
+    }
+    updateDisplayState({ selectedMetrics: [...current, key] });
   };
-
-  const renderTrendMetricTabs = () => (
-    <div
-      className={`${styles.segmentedControl} ${styles.trendMetricTabs}`}
-      aria-label={t('usage_analytics.filter_metric')}
-    >
-      {trendMetricOptions.map((option) => {
-        const isPricingDisabled = pricingUnavailable && option.value === 'estimatedCost';
-        const isActive = !isPricingDisabled && usage.trendMetric === option.value;
-        return (
-          <button
-            key={option.value}
-            type="button"
-            aria-pressed={isActive}
-            disabled={isPricingDisabled}
-            title={isPricingDisabled ? t('usage_analytics.pricing_unavailable_short') : undefined}
-            className={`${styles.segmentButton} ${isActive ? styles.segmentButtonActive : ''}`}
-            onClick={() => {
-              if (!isPricingDisabled) usage.setTrendMetric(option.value);
-            }}
-          >
-            {t(option.labelKey)}
-          </button>
-        );
-      })}
-    </div>
-  );
 
   const applyCustomRange = () => {
     const startMs = parseDateTimeLocalValue(
@@ -2907,9 +3105,7 @@ function UsageAnalyticsPageInner() {
   };
   const openProviderDetails = (row: UsageProviderRow) => {
     const filterProvider = row.filterProvider?.trim().toLowerCase();
-    if (!filterProvider) {
-      return;
-    }
+    if (!filterProvider) return;
     if (!usage.bounds) {
       navigate(`/monitoring?provider=${encodeURIComponent(filterProvider)}`);
       return;
@@ -2925,8 +3121,8 @@ function UsageAnalyticsPageInner() {
   return (
     <PricingUnavailableContext.Provider value={pricingUnavailable}>
     <div className={styles.page}>
-      <section className={styles.controlsPanel}>
-        <div className={styles.controlsTabsRow}>
+      <PageControlBar
+        leading={
           <SegmentedTabs
             items={usageTabItems}
             activeTab={usage.activeTab}
@@ -2935,131 +3131,134 @@ function UsageAnalyticsPageInner() {
             idBase="usage-analytics-tab"
             className={styles.tabs}
           />
-        </div>
-
-        <div className={styles.controlsFilterSection}>
-          <div className={styles.controlBar}>
-            <div
-              className={styles.segmentedControl}
-              aria-label={t('usage_analytics.filter_time_range')}
+        }
+        actions={
+          <>
+            <span className={styles.filterMeta}>
+              {t('usage_analytics.resolved_granularity', {
+                granularity: usage.resolvedGranularity,
+              })}
+            </span>
+            <span className={styles.filterMeta}>
+              {usage.lastRefreshedAt
+                ? t('usage_analytics.updated_at', {
+                    time: usage.lastRefreshedAt.toLocaleTimeString(i18n.language),
+                  })
+                : t('usage_analytics.awaiting_refresh')}
+            </span>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={usage.refresh}
+              disabled={usage.loading}
             >
-              {USAGE_TIME_RANGES.map((range) => (
-                <button
-                  key={range}
+              <IconRefreshCw size={15} />
+              {t('common.refresh')}
+            </Button>
+          </>
+        }
+        toolbar={
+          <>
+          <div className={styles.controlsToolbar}>
+            <div className={styles.controlBar}>
+              <SegmentedTabs<UsageAnalyticsTimeRange>
+                variant="joined"
+                roleMode="group"
+                allowReselect
+                responsiveFullWidth={false}
+                ariaLabel={t('usage_analytics.filter_time_range')}
+                activeTab={usage.filters.timeRange}
+                onChange={(timeRange) => {
+                  updateFilters({ timeRange });
+                  if (timeRange === 'custom') {
+                    customStartInputRef.current?.focus();
+                  }
+                }}
+                className={styles.controlSegmented}
+                items={timeRangeItems}
+              />
+
+              <SegmentedTabs<UsageAnalyticsGranularity>
+                variant="joined"
+                roleMode="group"
+                allowReselect
+                responsiveFullWidth={false}
+                ariaLabel={t('usage_analytics.filter_granularity')}
+                activeTab={usage.filters.granularity}
+                onChange={(granularity) => updateFilters({ granularity })}
+                className={styles.controlSegmented}
+                items={granularityItems}
+              />
+
+              <div className={styles.refreshControls}>
+                <Button
                   type="button"
-                  className={`${styles.segmentButton} ${
-                    usage.filters.timeRange === range ? styles.segmentButtonActive : ''
-                  }`}
-                  onClick={() => updateFilters({ timeRange: range })}
+                  variant="secondary"
+                  size="sm"
+                  onClick={usage.resetFilters}
                 >
-                  {t(`usage_analytics.range_${range}`)}
-                </button>
-              ))}
+                  {t('usage_analytics.clear_all')}
+                </Button>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  onClick={() =>
+                    updateDisplayState({ advancedOpen: !displayStateRef.current.advancedOpen })
+                  }
+                >
+                  {displayState.advancedOpen
+                    ? t('usage_analytics.hide_advanced_filters')
+                    : t('usage_analytics.show_advanced_filters')}
+                </Button>
+              </div>
             </div>
 
-            <div
-              className={styles.segmentedControl}
-              aria-label={t('usage_analytics.filter_granularity')}
-            >
-              {(['auto', 'hour', 'day'] as UsageAnalyticsGranularity[]).map((granularity) => (
-                <button
-                  key={granularity}
+            <div className={styles.filterBar}>
+              <div className={styles.scopeSearchWrap}>
+                <Input
+                  value={usage.filters.searchQuery}
+                  onChange={(event) => updateFilters({ searchQuery: event.target.value })}
+                  aria-label={t('usage_analytics.filter_search')}
+                  placeholder={t('usage_analytics.filter_search_placeholder')}
+                  className={styles.scopeSearchInput}
+                  rightElement={
+                    usage.filters.searchQuery.trim() ? (
+                      <button
+                        type="button"
+                        className={styles.scopeSearchClear}
+                        onClick={() => updateFilters({ searchQuery: '' })}
+                        aria-label={t('usage_analytics.filter_search_clear')}
+                      >
+                        <IconX size={14} />
+                      </button>
+                    ) : (
+                      <IconSearch size={16} className={styles.searchIcon} />
+                    )
+                  }
+                />
+              </div>
+              <div className={styles.mobileFilterActions}>
+                <Button
                   type="button"
-                  className={`${styles.segmentButton} ${
-                    usage.filters.granularity === granularity ? styles.segmentButtonActive : ''
-                  }`}
-                  onClick={() => updateFilters({ granularity })}
+                  variant="secondary"
+                  size="sm"
+                  className={styles.mobileFilterButton}
+                  onClick={() => setMobileFiltersOpen(true)}
+                  aria-label={filtersButtonLabel}
                 >
-                  {t(`usage_analytics.granularity_${granularity}`)}
-                </button>
-              ))}
+                  <IconSlidersHorizontal size={15} />
+                  <span>{filtersButtonLabel}</span>
+                  {activeMobileFilterCount > 0 ? (
+                    <span className={styles.mobileFilterCount}>{activeMobileFilterCount}</span>
+                  ) : null}
+                </Button>
+                <span className={styles.mobileFilterSummary} title={mobileFilterSummary}>
+                  {mobileFilterSummary}
+                </span>
+              </div>
+              <div className={styles.filterGrid}>{renderPrimaryFilterSelects()}</div>
             </div>
-
-            <div className={styles.refreshControls}>
-              <span className={styles.filterMeta}>
-                {t('usage_analytics.resolved_granularity', {
-                  granularity: usage.resolvedGranularity,
-                })}
-              </span>
-              <button
-                type="button"
-                className={styles.filterActionButton}
-                onClick={usage.resetFilters}
-              >
-                {t('usage_analytics.clear_all')}
-              </button>
-              <button
-                type="button"
-                className={styles.filterActionButton}
-                onClick={() => setAdvancedOpen((open) => !open)}
-              >
-                {advancedOpen
-                  ? t('usage_analytics.hide_advanced_filters')
-                  : t('usage_analytics.show_advanced_filters')}
-              </button>
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={usage.refresh}
-                disabled={usage.loading}
-              >
-                <IconRefreshCw size={15} />
-                {t('common.refresh')}
-              </Button>
-            </div>
-          </div>
-
-          <div className={styles.filterBar}>
-            <div className={styles.scopeSearchBar}>
-              <IconSearch size={16} />
-              <input
-                value={usage.filters.searchQuery}
-                onChange={(event) => updateFilters({ searchQuery: event.target.value })}
-                aria-label={t('usage_analytics.filter_search')}
-                placeholder={t('usage_analytics.filter_search_placeholder')}
-              />
-              {usage.filters.searchQuery.trim() ? (
-                <button
-                  type="button"
-                  className={styles.scopeSearchClear}
-                  onClick={() => updateFilters({ searchQuery: '' })}
-                  aria-label={t('usage_analytics.filter_search_clear')}
-                >
-                  <IconX size={14} />
-                </button>
-              ) : null}
-            </div>
-            <div className={styles.filterGrid}>
-              <Select
-                value={usage.filters.model}
-                options={modelOptions}
-                onChange={(model) => updateFilters({ model })}
-                ariaLabel={t('usage_analytics.filter_model')}
-                triggerClassName={styles.filterSelectTrigger}
-              />
-              <Select
-                value={usage.filters.apiKeyHash}
-                options={apiKeyOptions}
-                onChange={(apiKeyHash) => updateFilters({ apiKeyHash })}
-                ariaLabel={t('usage_analytics.filter_api_key')}
-                triggerClassName={styles.filterSelectTrigger}
-              />
-              <Select
-                value={usage.filters.provider}
-                options={providerOptions}
-                onChange={(provider) => updateFilters({ provider })}
-                ariaLabel={t('usage_analytics.filter_provider')}
-                triggerClassName={styles.filterSelectTrigger}
-              />
-              <Select
-                value={usage.filters.status}
-                options={statusOptions}
-                onChange={(status) => updateFilters({ status: status as UsageAnalyticsStatus })}
-                ariaLabel={t('usage_analytics.filter_status')}
-                triggerClassName={styles.filterSelectTrigger}
-              />
-            </div>
-          </div>
 
           {usage.filters.timeRange === 'custom' ? (
             <div className={styles.customRangeRow}>
@@ -3083,44 +3282,61 @@ function UsageAnalyticsPageInner() {
             </div>
           ) : null}
 
-          {advancedOpen ? (
+          {displayState.advancedOpen ? (
             <div className={styles.advancedPanel}>
-              <div className={styles.advancedGrid}>
-                <label className={styles.filterGroup}>
-                  <Select
-                    value={usage.filters.authFile}
-                    options={authFileOptions}
-                    onChange={(authFile) => updateFilters({ authFile })}
-                    ariaLabel={t('usage_analytics.filter_auth_file')}
-                  />
-                </label>
-                <label className={styles.filterGroup}>
-                  <Select
-                    value={usage.filters.minLatencyMs}
-                    options={latencyOptions}
-                    onChange={(minLatencyMs) =>
-                      updateFilters({
-                        minLatencyMs: minLatencyMs as UsageAnalyticsLatencyFilter,
-                      })
-                    }
-                    ariaLabel={t('usage_analytics.filter_latency')}
-                  />
-                </label>
-                <label className={styles.filterGroup}>
-                  <Select
-                    value={usage.filters.cacheStatus}
-                    options={cacheStatusOptions}
-                    onChange={(cacheStatus) =>
-                      updateFilters({ cacheStatus: cacheStatus as UsageAnalyticsCacheStatus })
-                    }
-                    ariaLabel={t('usage_analytics.filter_cache_status')}
-                  />
-                </label>
-              </div>
+              <div className={styles.advancedGrid}>{renderAdvancedFilterSelects()}</div>
             </div>
           ) : null}
-        </div>
-      </section>
+          </div>
+          <MobileFilterSheet
+            open={mobileFiltersOpen}
+            title={filtersButtonLabel}
+            summary={mobileFilterSummary}
+            resetLabel={t('common.reset')}
+            confirmLabel={t('common.confirm')}
+            closeLabel={t('common.close')}
+            titleId="usage-analytics-mobile-filter-title"
+            onClose={() => setMobileFiltersOpen(false)}
+            onReset={() => {
+              usage.resetFilters();
+              setMobileFiltersOpen(false);
+            }}
+            resetDisabled={activeMobileFilterCount === 0 && !usage.filters.searchQuery.trim()}
+          >
+            <div className={styles.mobileFilterSheetStack}>
+              <SegmentedTabs<UsageAnalyticsGranularity>
+                variant="joined"
+                roleMode="group"
+                allowReselect
+                fullWidth
+                equalWidth
+                ariaLabel={t('usage_analytics.filter_granularity')}
+                activeTab={usage.filters.granularity}
+                onChange={(granularity) => updateFilters({ granularity })}
+                items={granularityItems}
+              />
+              {renderPrimaryFilterSelects()}
+              {renderAdvancedFilterSelects()}
+              <div className={styles.mobileFilterSheetMeta}>
+                <span>
+                  {t('usage_analytics.resolved_granularity', {
+                    granularity: usage.resolvedGranularity,
+                  })}
+                </span>
+                <span>
+                  {usage.lastRefreshedAt
+                    ? t('usage_analytics.updated_at', {
+                        time: usage.lastRefreshedAt.toLocaleTimeString(i18n.language),
+                      })
+                    : t('usage_analytics.awaiting_refresh')}
+                </span>
+              </div>
+            </div>
+          </MobileFilterSheet>
+          </>
+        }
+      />
+      {usage.unavailableReason === 'monitoring_disabled' ? <MonitoringPausedNotice /> : null}
 
       {usage.error ? (
         <section className={styles.alertPanel}>
@@ -3132,12 +3348,17 @@ function UsageAnalyticsPageInner() {
         </section>
       ) : null}
 
-      <UsageCoverageWarning coverage={usage.coverage} t={t} />
+      <UsageCoverageWarning
+        coverage={usage.coverage}
+        t={t}
+        storageKey="usageAnalytics.coverage_warning_dismissed"
+      />
 
       {noData ? (
         <EmptyState
+          variant="inline"
           title={t('usage_analytics.empty_title')}
-          body={t('usage_analytics.empty_body')}
+          description={t('usage_analytics.empty_body')}
         />
       ) : null}
 
@@ -3209,7 +3430,8 @@ function UsageAnalyticsPageInner() {
             <div className={styles.metricChips}>
               {themedUsageMetrics.map((metric) => {
                 const isPricingDisabled = pricingUnavailable && metric.key === 'estimatedCost';
-                const isActive = !isPricingDisabled && selectedMetrics.includes(metric.key);
+                const isActive =
+                  !isPricingDisabled && displayState.selectedMetrics.includes(metric.key);
                 return (
                   <button
                     key={metric.key}
@@ -3231,7 +3453,7 @@ function UsageAnalyticsPageInner() {
             <div className={styles.chartCanvas}>
               <UsageLineChart
                 timeline={usage.timeline}
-                selectedMetrics={selectedMetrics}
+                selectedMetrics={displayState.selectedMetrics}
                 selectedBucket={usage.selectedBucket}
                 onSelectBucket={usage.selectBucket}
               />
@@ -3319,7 +3541,16 @@ function UsageAnalyticsPageInner() {
           <section className={styles.panel}>
             <div className={`${styles.panelHeader} ${styles.trendEntityHeader}`}>
               <h2>{t('usage_analytics.trend_entity_compare_title')}</h2>
-              {renderTrendMetricTabs()}
+              <SegmentedTabs<UsageTrendMetricKey>
+                variant="joined"
+                roleMode="group"
+                responsiveFullWidth={false}
+                ariaLabel={t('usage_analytics.filter_metric')}
+                activeTab={effectiveTrendMetric}
+                onChange={handleTrendMetricChange}
+                className={styles.trendMetricTabs}
+                items={trendMetricItems}
+              />
             </div>
             <div className={styles.trendEntityGrid}>
               <div className={styles.trendEntityChart}>
@@ -3347,15 +3578,18 @@ function UsageAnalyticsPageInner() {
             <div className={styles.panelHeader}>
               <h2>{t('usage_analytics.model_rank_title')}</h2>
               {usage.modelRows.length > rankRowLimit ? (
-                <button
+                <Button
                   type="button"
-                  className={styles.filterActionButton}
-                  onClick={() => setShowAllModels((open) => !open)}
+                  variant="secondary"
+                  size="sm"
+                  onClick={() =>
+                    updateDisplayState({ showAllModels: !displayStateRef.current.showAllModels })
+                  }
                 >
-                  {showAllModels
+                  {displayState.showAllModels
                     ? t('usage_analytics.rank_collapse')
                     : t('usage_analytics.rank_show_all', { count: usage.modelRows.length })}
-                </button>
+                </Button>
               ) : null}
             </div>
             <RankTable
@@ -3372,7 +3606,16 @@ function UsageAnalyticsPageInner() {
                   <h2>{t('usage_analytics.model_compare_title')}</h2>
                   <p>{t('usage_analytics.entity_trend_hint')}</p>
                 </div>
-                {renderTrendMetricTabs()}
+                <SegmentedTabs<UsageTrendMetricKey>
+                  variant="joined"
+                  roleMode="group"
+                  responsiveFullWidth={false}
+                  ariaLabel={t('usage_analytics.filter_metric')}
+                  activeTab={effectiveTrendMetric}
+                  onChange={handleTrendMetricChange}
+                  className={styles.trendMetricTabs}
+                  items={trendMetricItems}
+                />
               </div>
               <EntityTrendChart
                 series={usage.modelTrendSeries}
@@ -3425,12 +3668,26 @@ function UsageAnalyticsPageInner() {
                   <h2>{t('usage_analytics.api_key_rank_title')}</h2>
                   <p>{apiKeyRankContext}</p>
                 </div>
-                <div className={styles.apiSearchBar}>
-                  <IconSearch size={16} />
-                  <input
+                <div className={styles.apiSearchWrap}>
+                  <Input
                     value={usage.filters.apiKeyKeyword}
                     onChange={(event) => updateFilters({ apiKeyKeyword: event.target.value })}
                     placeholder={t('usage_analytics.api_key_keyword_placeholder')}
+                    className={styles.scopeSearchInput}
+                    rightElement={
+                      usage.filters.apiKeyKeyword.trim() ? (
+                        <button
+                          type="button"
+                          className={styles.scopeSearchClear}
+                          onClick={() => updateFilters({ apiKeyKeyword: '' })}
+                          aria-label={t('usage_analytics.filter_search_clear')}
+                        >
+                          <IconX size={14} />
+                        </button>
+                      ) : (
+                        <IconSearch size={16} className={styles.searchIcon} />
+                      )
+                    }
                   />
                 </div>
               </div>
@@ -3450,7 +3707,16 @@ function UsageAnalyticsPageInner() {
             <div className={styles.panel}>
               <div className={`${styles.panelHeader} ${styles.trendEntityHeader}`}>
                 <h2>{t('usage_analytics.api_key_compare_title')}</h2>
-                {renderTrendMetricTabs()}
+                <SegmentedTabs<UsageTrendMetricKey>
+                  variant="joined"
+                  roleMode="group"
+                  responsiveFullWidth={false}
+                  ariaLabel={t('usage_analytics.filter_metric')}
+                  activeTab={effectiveTrendMetric}
+                  onChange={handleTrendMetricChange}
+                  className={styles.trendMetricTabs}
+                  items={trendMetricItems}
+                />
               </div>
               <EntityTrendChart
                 series={usage.selectedApiKeyTrendSeries}
@@ -3533,7 +3799,16 @@ function UsageAnalyticsPageInner() {
             <div className={styles.panel}>
               <div className={`${styles.panelHeader} ${styles.trendEntityHeader}`}>
                 <h2>{t('usage_analytics.selected_credential_trend_title')}</h2>
-                {renderTrendMetricTabs()}
+                <SegmentedTabs<UsageTrendMetricKey>
+                  variant="joined"
+                  roleMode="group"
+                  responsiveFullWidth={false}
+                  ariaLabel={t('usage_analytics.filter_metric')}
+                  activeTab={effectiveTrendMetric}
+                  onChange={handleTrendMetricChange}
+                  className={styles.trendMetricTabs}
+                  items={trendMetricItems}
+                />
               </div>
               <EntityTrendChart
                 series={usage.credentialTrendSeries}
@@ -3577,9 +3852,11 @@ function UsageAnalyticsPageInner() {
                 <label className={styles.toggleControl}>
                   <input
                     type="checkbox"
-                    checked={credentialWarningsForSelectionOnly}
+                    checked={displayState.credentialWarningsForSelectionOnly}
                     onChange={(event) =>
-                      setCredentialWarningsForSelectionOnly(event.target.checked)
+                      updateDisplayState({
+                        credentialWarningsForSelectionOnly: event.target.checked,
+                      })
                     }
                     disabled={!usage.selectedCredential}
                   />
@@ -3621,55 +3898,26 @@ function UsageAnalyticsPageInner() {
                 </p>
               </div>
               <div className={styles.heatmapToolbar}>
-                <div
-                  className={`${styles.segmentedControl} ${styles.heatmapSegmented}`}
-                  aria-label={t('usage_analytics.filter_metric')}
-                >
-                  {heatmapMetricOptions.map((option) => {
-                    const isPricingDisabled =
-                      pricingUnavailable && option.value === 'estimatedCost';
-                    const isActive = !isPricingDisabled && usage.heatmapMetric === option.value;
-                    return (
-                      <button
-                        key={option.value}
-                        type="button"
-                        aria-pressed={isActive}
-                        disabled={isPricingDisabled}
-                        title={
-                          isPricingDisabled
-                            ? t('usage_analytics.pricing_unavailable_short')
-                            : undefined
-                        }
-                        className={`${styles.segmentButton} ${
-                          isActive ? styles.segmentButtonActive : ''
-                        }`}
-                        onClick={() => {
-                          if (!isPricingDisabled) usage.setHeatmapMetric(option.value);
-                        }}
-                      >
-                        {t(option.labelKey)}
-                      </button>
-                    );
-                  })}
-                </div>
-                <div
-                  className={`${styles.segmentedControl} ${styles.heatmapSegmented}`}
-                  aria-label={t('usage_analytics.heatmap_scale_label')}
-                >
-                  {heatmapScaleOptions.map((option) => (
-                    <button
-                      key={option.value}
-                      type="button"
-                      aria-pressed={usage.heatmapScaleMode === option.value}
-                      className={`${styles.segmentButton} ${
-                        usage.heatmapScaleMode === option.value ? styles.segmentButtonActive : ''
-                      }`}
-                      onClick={() => usage.setHeatmapScaleMode(option.value)}
-                    >
-                      {t(option.labelKey)}
-                    </button>
-                  ))}
-                </div>
+                <SegmentedTabs<UsageHeatmapMetricKey>
+                  variant="joined"
+                  roleMode="group"
+                  responsiveFullWidth={false}
+                  ariaLabel={t('usage_analytics.filter_metric')}
+                  activeTab={effectiveHeatmapMetric}
+                  onChange={handleHeatmapMetricChange}
+                  className={styles.heatmapSegmented}
+                  items={heatmapMetricItems}
+                />
+                <SegmentedTabs<UsageHeatmapScaleMode>
+                  variant="joined"
+                  roleMode="group"
+                  responsiveFullWidth={false}
+                  ariaLabel={t('usage_analytics.heatmap_scale_label')}
+                  activeTab={usage.heatmapScaleMode}
+                  onChange={usage.setHeatmapScaleMode}
+                  className={styles.heatmapSegmented}
+                  items={heatmapScaleItems}
+                />
               </div>
             </div>
             <UsageHeatmapChart

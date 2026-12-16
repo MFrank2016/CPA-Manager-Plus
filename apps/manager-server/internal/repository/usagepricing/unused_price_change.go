@@ -43,14 +43,14 @@ func CheckAndAdvanceUnusedPriceStructureChangeTx(
 	changedKeys []string,
 	nowMS int64,
 ) error {
-	targetKeys := sortedUniqueStrings(changedKeys)
-	if len(targetKeys) == 0 || beforeRevision == afterRevision {
-		return nil
-	}
 	beforeFullRev := usageidentity.PricingStructureRevision(beforeRevision)
 	afterFullRev := usageidentity.PricingStructureRevision(afterRevision)
-	if beforeFullRev == afterFullRev {
+	if beforeRevision == afterRevision || beforeFullRev == afterFullRev {
 		return nil
+	}
+	targetKeys := sortedUniqueStrings(changedKeys)
+	if len(targetKeys) == 0 {
+		return VerifyRetainedPricingRebuildSourceTx(ctx, tx)
 	}
 	if nowMS <= 0 {
 		nowMS = time.Now().UnixMilli()
@@ -190,6 +190,9 @@ func canBypassIncompleteRetainedHistoryTx(
 	maxDeletedRefEventID, err := maxDeletedArchiveRefEventIDTx(ctx, tx, deletedRuns)
 	if err != nil {
 		return false, "", err
+	}
+	if maxDeletedRefEventID <= 0 {
+		return false, "deleted archive reference watermark is invalid", nil
 	}
 
 	// 1. Verify hourly_core readiness, revision, migration state, and coverage.

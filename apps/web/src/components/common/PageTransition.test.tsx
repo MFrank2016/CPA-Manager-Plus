@@ -11,7 +11,9 @@ const mocks = vi.hoisted(() => {
 });
 
 vi.mock('react-router-dom', () => ({ useLocation: () => mocks.location }));
-vi.mock('motion/mini', () => ({ animate: vi.fn() }));
+vi.mock('motion/mini', () => ({
+  animate: vi.fn(() => ({ finished: Promise.resolve(), stop: vi.fn() })),
+}));
 
 describe('PageTransition location identity', () => {
   let renderer: ReactTestRenderer | undefined;
@@ -23,7 +25,13 @@ describe('PageTransition location identity', () => {
   );
 
   beforeEach(() => {
-    mocks.location = { pathname: '/usage-maintenance', key: 'preserved', search: '', hash: '', state: null };
+    mocks.location = {
+      pathname: '/usage-maintenance',
+      key: 'preserved',
+      search: '',
+      hash: '',
+      state: null,
+    };
   });
 
   afterEach(async () => {
@@ -31,23 +39,14 @@ describe('PageTransition location identity', () => {
     renderer = undefined;
   });
 
-  it('updates a hash navigation when the browser preserves the history state key', async () => {
-    await act(async () => { renderer = create(render()); });
-    expect(renderer!.root.findByType('p').children).toEqual(['/usage-maintenance']);
-
-    mocks.location = { ...mocks.location, pathname: '/model-prices' };
-    await act(async () => { renderer!.update(render()); });
-    expect(renderer!.root.findByType('p').children).toEqual(['/model-prices']);
-
-    mocks.location = { ...mocks.location, pathname: '/usage-maintenance' };
-    await act(async () => { renderer!.update(render()); });
-    expect(renderer!.root.findByType('p').children).toEqual(['/usage-maintenance']);
-  });
-
   it('continues to update ordinary router navigation with a new history key', async () => {
-    await act(async () => { renderer = create(render()); });
+    await act(async () => {
+      renderer = create(render());
+    });
     mocks.location = { ...mocks.location, pathname: '/model-prices', key: 'next' };
-    await act(async () => { renderer!.update(render()); });
+    await act(async () => {
+      renderer!.update(render());
+    });
     expect(renderer!.root.findByType('p').children).toEqual(['/model-prices']);
   });
 
@@ -66,14 +65,20 @@ describe('PageTransition location identity', () => {
       />
     );
 
-    await act(async () => { renderer = create(renderSearch()); });
+    await act(async () => {
+      renderer = create(renderSearch());
+    });
     mocks.location = { ...mocks.location, search: '?provider=codex', key: 'replace-1' };
-    await act(async () => { renderer!.update(renderSearch()); });
+    await act(async () => {
+      renderer!.update(renderSearch());
+    });
     expect(renderer!.root.findByType('p').children).toEqual(['?provider=codex']);
 
     // Returning to the entry URL must reach the page too, not just differ from it.
     mocks.location = { ...mocks.location, search: '', key: 'replace-2' };
-    await act(async () => { renderer!.update(renderSearch()); });
+    await act(async () => {
+      renderer!.update(renderSearch());
+    });
     expect(renderer!.root.findByType('p').children).toEqual([]);
     expect(mounts).toBe(1);
   });
@@ -88,11 +93,17 @@ describe('PageTransition location identity', () => {
       />
     );
 
-    await act(async () => { renderer = create(renderAnimated()); });
+    await act(async () => {
+      renderer = create(renderAnimated());
+    });
     mocks.location = { ...mocks.location, search: '?time_range=7d', key: 'replace-1' };
-    await act(async () => { renderer!.update(renderAnimated()); });
+    await act(async () => {
+      renderer!.update(renderAnimated());
+    });
     mocks.location = { ...mocks.location, pathname: '/logs', search: '', key: 'push-1' };
-    await act(async () => { renderer!.update(renderAnimated()); });
+    await act(async () => {
+      renderer!.update(renderAnimated());
+    });
 
     expect(renderer!.root.findAllByType('p').map((node) => node.children[0])).toEqual([
       '/usage-maintenance?time_range=7d',

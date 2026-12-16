@@ -15,7 +15,9 @@ import (
 	"testing"
 	"time"
 
+	identityprojection "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/adapters/sqlite/identityprojection"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/coverageincomplete"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/datamigration"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageaggregate"
@@ -255,7 +257,7 @@ func TestRepositoryArchiveVerifyResumeAndBoundedDelete(t *testing.T) {
 		t.Fatalf("begin delete: %v", err)
 	}
 
-	firstDelete, err := repository.DeleteBatch(ctx, run.ID, 1, 10_010)
+	firstDelete, err := repository.DeleteBatch(ctx, run.ID, 1, 10_010, archiveTestFileVerifier)
 	if err != nil {
 		t.Fatalf("first delete batch: %v", err)
 	}
@@ -292,7 +294,7 @@ func TestRepositoryArchiveVerifyResumeAndBoundedDelete(t *testing.T) {
 	if _, err := repository.BeginDelete(ctx, run.ID, 10_012); err != nil {
 		t.Fatalf("resume delete: %v", err)
 	}
-	secondDelete, err := repository.DeleteBatch(ctx, run.ID, 1, 10_013)
+	secondDelete, err := repository.DeleteBatch(ctx, run.ID, 1, 10_013, archiveTestFileVerifier)
 	if err != nil {
 		t.Fatalf("second delete batch: %v", err)
 	}
@@ -561,7 +563,7 @@ func TestRepositoryCancelVerifiedRunIsRejectedAndCanDelete(t *testing.T) {
 	if err != nil || deleting.Status != StatusDeleting {
 		t.Fatalf("begin delete after rejected cancel: %v", err)
 	}
-	result, err := repository.DeleteBatch(ctx, run.ID, 10, 30_408)
+	result, err := repository.DeleteBatch(ctx, run.ID, 10, 30_408, archiveTestFileVerifier)
 	if err != nil || result.Deleted != 1 || result.Run.Status != StatusCompleted {
 		t.Fatalf("delete batch after rejected cancel: result=%#v err=%v", result, err)
 	}
@@ -1319,7 +1321,7 @@ func TestRepositoryDeleteRejectsRawRowsRemovedOutsideMaintenance(t *testing.T) {
 	if _, err := db.Exec(`delete from usage_events where id = 1`); err != nil {
 		t.Fatalf("remove archived raw event outside maintenance: %v", err)
 	}
-	if _, err := repository.DeleteBatch(ctx, run.ID, 10, 30_001); !errors.Is(err, ErrCoverageIncomplete) {
+	if _, err := repository.DeleteBatch(ctx, run.ID, 10, 30_001, archiveTestFileVerifier); !errors.Is(err, ErrCoverageIncomplete) {
 		t.Fatalf("delete missing raw error = %v, want coverage incomplete", err)
 	}
 	var rawCount, deletedCount, deletedRefCount int64
@@ -1349,7 +1351,7 @@ func TestRepositoryDeleteDoesNotRewriteHealthyRetainedProjection(t *testing.T) {
 	if _, err := repository.BeginDelete(ctx, run.ID, 69_000); err != nil {
 		t.Fatalf("begin delete: %v", err)
 	}
-	result, err := repository.DeleteBatch(ctx, run.ID, 1, 69_001)
+	result, err := repository.DeleteBatch(ctx, run.ID, 1, 69_001, archiveTestFileVerifier)
 	if err != nil {
 		t.Fatalf("delete healthy retained batch: %v", err)
 	}
@@ -1384,7 +1386,7 @@ func TestRepositoryDeleteRepairsMissingRetainedProjectionBeforeRawDelete(t *test
 	if _, err := repository.BeginDelete(ctx, run.ID, 70_000); err != nil {
 		t.Fatalf("begin delete with missing material projection: %v", err)
 	}
-	result, err := repository.DeleteBatch(ctx, run.ID, 1, 70_001)
+	result, err := repository.DeleteBatch(ctx, run.ID, 1, 70_001, archiveTestFileVerifier)
 	if err != nil {
 		t.Fatalf("delete batch after retained projection repair: %v", err)
 	}
@@ -1417,7 +1419,7 @@ func TestRepositoryDeleteRollsBackWhenRetainedProjectionHandoffFails(t *testing.
 	if _, err := repository.BeginDelete(ctx, run.ID, 71_000); err != nil {
 		t.Fatalf("begin delete: %v", err)
 	}
-	if _, err := repository.DeleteBatch(ctx, run.ID, 1, 71_001); err == nil {
+	if _, err := repository.DeleteBatch(ctx, run.ID, 1, 71_001, archiveTestFileVerifier); err == nil {
 		t.Fatal("delete batch succeeded despite retained projection handoff failure")
 	}
 	var rawCount, deletedCount, deletedRefCount int64
@@ -1440,7 +1442,7 @@ func TestRepositoryDeleteResumeRejectsMissingProjectionForDeletedEvent(t *testin
 	if _, err := repository.BeginDelete(ctx, run.ID, 72_000); err != nil {
 		t.Fatalf("begin delete: %v", err)
 	}
-	first, err := repository.DeleteBatch(ctx, run.ID, 1, 72_001)
+	first, err := repository.DeleteBatch(ctx, run.ID, 1, 72_001, archiveTestFileVerifier)
 	if err != nil || first.Deleted != 1 || first.Run.DeletedEventCount != 1 {
 		t.Fatalf("first delete batch = %#v err=%v", first, err)
 	}
@@ -1458,6 +1460,211 @@ func TestRepositoryDeleteResumeRejectsMissingProjectionForDeletedEvent(t *testin
 	}
 	if remainingRaw != 1 || deletedCount != 1 {
 		t.Fatalf("rejected resume changed delete state raw=%d deleted=%d", remainingRaw, deletedCount)
+	}
+}
+
+func TestRepositoryDeleteBatchRejectsLostRetainedEvidenceBetweenBatches(t *testing.T) {
+	for name, statement := range map[string]string{
+		"missing":            `delete from usage_monitoring_event_projection_v1 where event_id = 1`,
+		"timestamp mismatch": `update usage_monitoring_event_projection_v1 set timestamp_ms = timestamp_ms + 1 where event_id = 1`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			db, repo, run := prepareVerifiedArchiveRun(t, "batch-retained-loss")
+			ctx := context.Background()
+			if _, err := repo.BeginDelete(ctx, run.ID, 73_000); err != nil {
+				t.Fatal(err)
+			}
+			first, err := repo.DeleteBatch(ctx, run.ID, 1, 73_001, archiveTestFileVerifier)
+			if err != nil || first.Deleted != 1 {
+				t.Fatalf("first=%+v err=%v", first, err)
+			}
+			if _, err := db.Exec(statement); err != nil {
+				t.Fatal(err)
+			}
+			// The service loops directly into DeleteBatch without another BeginDelete.
+			if _, err := repo.DeleteBatch(ctx, run.ID, 1, 73_002, archiveTestFileVerifier); !errors.Is(err, ErrCoverageIncomplete) {
+				t.Fatalf("second batch error=%v, want coverage incomplete", err)
+			}
+			var rawCount, deletedCount, deletedRefs, lastDeletedID int64
+			var runStatus string
+			if err := db.QueryRow(`select
+				(select count(*) from usage_events where id = 2), deleted_event_count, last_deleted_event_id, status,
+				(select count(*) from usage_archive_event_refs where run_id = ? and raw_deleted_at_ms is not null)
+				from usage_archive_runs where id = ?`, run.ID, run.ID).Scan(&rawCount, &deletedCount, &lastDeletedID, &runStatus, &deletedRefs); err != nil {
+				t.Fatal(err)
+			}
+			if rawCount != 1 || deletedCount != 1 || deletedRefs != 1 || lastDeletedID != first.Run.LastDeletedEventID || runStatus != StatusDeleting {
+				t.Fatalf("rejected batch mutated state: raw=%d deletes=%d refs=%d last=%d status=%s", rawCount, deletedCount, deletedRefs, lastDeletedID, runStatus)
+			}
+		})
+	}
+}
+
+func TestRepositoryRetainedHandoffChecksPresenceAndTimestampOnly(t *testing.T) {
+	db, repo, run := prepareVerifiedArchiveRun(t, "retained-handoff-contract")
+	ctx := context.Background()
+	// Field integrity belongs to projection writers. This gate deliberately
+	// accepts an existing row with matching identity/time, even if tokens differ.
+	if _, err := db.Exec(`update usage_monitoring_event_projection_v1 set total_tokens = 999999 where event_id = 1`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.BeginDelete(ctx, run.ID, 74_000); err != nil {
+		t.Fatal(err)
+	}
+	result, err := repo.DeleteBatch(ctx, run.ID, 1, 74_001, archiveTestFileVerifier)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var totalTokens int64
+	if err := db.QueryRow(`select total_tokens from usage_monitoring_event_projection_v1 where event_id = 1`).Scan(&totalTokens); err != nil {
+		t.Fatal(err)
+	}
+	if result.Deleted != 1 || totalTokens != 999999 {
+		t.Fatalf("handoff unexpectedly validated/rewrote fields: deleted=%d tokens=%d", result.Deleted, totalTokens)
+	}
+}
+
+func TestRepositoryDeleteRevalidatesOwnershipAndEvidenceBetweenBatches(t *testing.T) {
+	mutations := map[string]struct {
+		statement string
+		want      error
+	}{
+		"run state":                  {`update usage_archive_runs set status = 'verified'`, ErrInvalidState},
+		"run schema":                 {`update usage_archive_runs set schema_version = 99`, ErrInvalidState},
+		"run mode":                   {`update usage_archive_runs set mode = 'unknown'`, ErrInvalidState},
+		"delete authorization":       {`update usage_archive_runs set requested_stage = 'archiving'`, ErrInvalidState},
+		"verification revoked":       {`update usage_archive_runs set verified_at_ms = null`, ErrCoverageIncomplete},
+		"lock missing":               {`delete from usage_maintenance_locks`, ErrMaintenanceLocked},
+		"lock owner":                 {`update usage_maintenance_locks set run_id = 'another-run'`, ErrMaintenanceLocked},
+		"lock operation":             {`update usage_maintenance_locks set operation = 'verifying'`, ErrMaintenanceLocked},
+		"manifest evidence":          {`update usage_archive_runs set manifest_sha256 = ''`, ErrCoverageIncomplete},
+		"manifest digest changed":    {`update usage_archive_runs set manifest_sha256 = 'another-valid-digest'`, ErrCoverageIncomplete},
+		"segment digest changed":     {`update usage_archive_segments set content_sha256 = 'another-valid-digest'`, ErrCoverageIncomplete},
+		"verified timestamp changed": {`update usage_archive_runs set verified_at_ms = verified_at_ms + 1`, ErrCoverageIncomplete},
+		"cutoff changed":             {`update usage_archive_runs set cutoff_timestamp_ms = cutoff_timestamp_ms + 1`, ErrCoverageIncomplete},
+		"segment verification":       {`update usage_archive_segments set status = 'published'`, ErrCoverageIncomplete},
+		"segment verification time":  {`update usage_archive_segments set verified_at_ms = null`, ErrCoverageIncomplete},
+		"segment count":              {`update usage_archive_segments set event_count = event_count + 1`, ErrCoverageIncomplete},
+		"deleted reference removed":  {`delete from usage_archive_event_refs where raw_deleted_at_ms is not null`, ErrCoverageIncomplete},
+		"retained ledger revision":   {`update usage_event_identity_ledger set aggregate_structure_revision = 'stale' where raw_event_id is null`, ErrCoverageIncomplete},
+		"retained ledger schema":     {`update usage_event_identity_ledger set aggregate_schema_version = 99 where raw_event_id is null`, ErrCoverageIncomplete},
+		"retained ledger timestamp":  {`update usage_event_identity_ledger set timestamp_ms = timestamp_ms + 1 where raw_event_id is null`, ErrCoverageIncomplete},
+		"retained ledger bucket":     {`update usage_event_identity_ledger set bucket_ms = bucket_ms + 1 where raw_event_id is null`, ErrCoverageIncomplete},
+		"deleted canonical evidence": {`delete from gateway_usage_identity_projection_v1 where usage_event_id = 1`, ErrCoverageIncomplete},
+		"deleted canonical hash":     {`update gateway_usage_identity_projection_v1 set event_hash = 'changed' where usage_event_id = 1`, ErrCoverageIncomplete},
+		"binding revision":           {`update gateway_source_binding_revision set revision = revision + 1`, ErrCoverageIncomplete},
+	}
+	for name, mutation := range mutations {
+		t.Run(name, func(t *testing.T) {
+			db, repository, run := prepareVerifiedArchiveRun(t, "batch-evidence")
+			ctx := context.Background()
+			if name == "lock owner" {
+				archiveTestExec(t, db, `insert into usage_archive_runs
+					(id, mode, schema_version, format, status, cutoff_timestamp_ms, target_event_id, event_count, created_at_ms, updated_at_ms)
+					select 'another-run', mode, schema_version, format, 'previewed', cutoff_timestamp_ms, target_event_id, event_count, created_at_ms, updated_at_ms
+					from usage_archive_runs where id = ?`, run.ID)
+			}
+			if _, err := repository.BeginDelete(ctx, run.ID, 60_000); err != nil {
+				t.Fatal(err)
+			}
+			first, err := repository.DeleteBatch(ctx, run.ID, 1, 60_001, archiveTestFileVerifier)
+			if err != nil || first.Completed || first.Deleted != 1 {
+				t.Fatalf("first batch=%#v err=%v", first, err)
+			}
+			if _, err := repository.DeleteBatch(ctx, run.ID, 1, 60_002, func(ctx context.Context, run Run, segments []Segment) (DeleteFileCheck, error) {
+				// This write occurs after the next batch's snapshot was read and
+				// before it can take the delete transaction's write lock.
+				archiveTestExec(t, db, mutation.statement)
+				return archiveTestFileVerifier(ctx, run, segments)
+			}); !errors.Is(err, mutation.want) {
+				t.Fatalf("next destructive batch after %s: err=%v, want %v", name, err, mutation.want)
+			}
+			var rawCount, deletedCount, lastDeletedID int64
+			if err := db.QueryRow(`select (select count(*) from usage_events), deleted_event_count, last_deleted_event_id from usage_archive_runs where id = ?`, run.ID).Scan(&rawCount, &deletedCount, &lastDeletedID); err != nil {
+				t.Fatal(err)
+			}
+			if rawCount != run.EventCount-1 || deletedCount != 1 || lastDeletedID != first.LastID {
+				t.Fatalf("rejected batch advanced raw deletion: raw=%d deleted=%d last=%d", rawCount, deletedCount, lastDeletedID)
+			}
+		})
+	}
+}
+
+func TestRepositoryDeleteFileVerificationDoesNotHoldWriteTransaction(t *testing.T) {
+	db, repository, run := prepareVerifiedArchiveRun(t, "short-delete-transaction")
+	ctx := context.Background()
+	writer, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	if _, err := writer.ExecContext(ctx, `pragma busy_timeout = 0`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.ExecContext(ctx, `create table delete_concurrent_write_test (id integer primary key)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.BeginDelete(ctx, run.ID, 60_000); err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	result, err := repository.DeleteBatch(ctx, run.ID, 1, 60_001, func(context.Context, Run, []Segment) (DeleteFileCheck, error) {
+		called = true
+		_, err := writer.ExecContext(ctx, `insert into delete_concurrent_write_test values (1)`)
+		return func(context.Context) error { return nil }, err
+	})
+	if !called || err != nil || result.Deleted != 1 {
+		t.Fatalf("archive verification must allow another SQLite writer: called=%v result=%#v err=%v", called, result, err)
+	}
+}
+
+func TestRepositoryDeleteRejectsMissingFileVersionCheck(t *testing.T) {
+	db, repository, run := prepareVerifiedArchiveRun(t, "missing-file-version-check")
+	ctx := context.Background()
+	if _, err := repository.BeginDelete(ctx, run.ID, 60_000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.DeleteBatch(ctx, run.ID, 1, 60_001, func(context.Context, Run, []Segment) (DeleteFileCheck, error) {
+		return nil, nil
+	}); !errors.Is(err, ErrCoverageIncomplete) {
+		t.Fatalf("unbound file evidence = %v, want coverage incomplete", err)
+	}
+	var count int64
+	if err := db.QueryRow(`select count(*) from usage_events`).Scan(&count); err != nil || count != run.EventCount {
+		t.Fatalf("missing file check deleted raw history: count=%d err=%v", count, err)
+	}
+}
+
+func TestRepositoryDeleteRequiresFileVerifierAndRollsBackItsFailure(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprint(fail), func(t *testing.T) {
+			db, repository, run := prepareVerifiedArchiveRun(t, "batch-file-verifier")
+			ctx := context.Background()
+			if _, err := repository.BeginDelete(ctx, run.ID, 60_000); err != nil {
+				t.Fatal(err)
+			}
+			var verifier DeleteFileVerifier
+			want := error(ErrCoverageIncomplete)
+			if fail {
+				want = errors.New("archive file changed")
+				verifier = func(_ context.Context, current Run, segments []Segment) (DeleteFileCheck, error) {
+					if current.ID != run.ID || current.Status != StatusDeleting || len(segments) != 1 {
+						t.Fatalf("verifier did not receive current archive snapshot: run=%#v segments=%#v", current, segments)
+					}
+					return nil, want
+				}
+			}
+			if _, err := repository.DeleteBatch(ctx, run.ID, 1, 60_001, verifier); !errors.Is(err, want) {
+				t.Fatalf("unverified batch error=%v want=%v", err, want)
+			}
+			var raw, deleted int64
+			if err := db.QueryRow(`select (select count(*) from usage_events), deleted_event_count from usage_archive_runs where id = ?`, run.ID).Scan(&raw, &deleted); err != nil {
+				t.Fatal(err)
+			}
+			if raw != run.EventCount || deleted != 0 {
+				t.Fatalf("unverified batch deleted raw: raw=%d deleted=%d", raw, deleted)
+			}
+		})
 	}
 }
 
@@ -1481,7 +1688,7 @@ func TestRepositoryDeleteDoesNotRequireLegacyDashboardCheckpoint(t *testing.T) {
 			if _, err := repository.BeginDelete(ctx, run.ID, 50_009); err != nil {
 				t.Fatalf("begin delete with %s legacy dashboard checkpoint: %v", checkpointState, err)
 			}
-			first, err := repository.DeleteBatch(ctx, run.ID, 1, 50_010)
+			first, err := repository.DeleteBatch(ctx, run.ID, 1, 50_010, archiveTestFileVerifier)
 			if err != nil {
 				t.Fatalf("first bounded delete: %v", err)
 			}
@@ -1491,7 +1698,7 @@ func TestRepositoryDeleteDoesNotRequireLegacyDashboardCheckpoint(t *testing.T) {
 			// Legacy state also remains irrelevant when a later batch rechecks readiness.
 			archiveTestExec(t, db, `delete from usage_rollup_checkpoints where name = ?`,
 				usagerollup.DashboardHourlyCheckpointName)
-			last, err := repository.DeleteBatch(ctx, run.ID, 1, 50_011)
+			last, err := repository.DeleteBatch(ctx, run.ID, 1, 50_011, archiveTestFileVerifier)
 			if err != nil {
 				t.Fatalf("last bounded delete: %v", err)
 			}
@@ -1511,6 +1718,53 @@ func TestRepositoryDeleteDoesNotRequireLegacyDashboardCheckpoint(t *testing.T) {
 				t.Fatalf("completed archive counts: raw=%d identities=%d deleted_refs=%d", rawCount, retainedIdentities, deletedReferences)
 			}
 		})
+	}
+}
+
+func TestRepositoryDeleteRequiresCanonicalIdentityCoverage(t *testing.T) {
+	mutations := map[string]string{
+		"checkpoint pending":      `update gateway_usage_identity_projection_state set status = 'pending'`,
+		"checkpoint incompatible": `update gateway_usage_identity_projection_state set schema_version = 99`,
+		"checkpoint behind":       `update gateway_usage_identity_projection_state set last_processed_event_id = 0`,
+		"binding revision stale":  `update gateway_usage_identity_projection_state set binding_revision = -1`,
+		"checkpoint missing":      `delete from gateway_usage_identity_projection_state`,
+		"row missing":             `delete from gateway_usage_identity_projection_v1 where usage_event_id = (select min(id) from usage_events)`,
+		"row event hash mismatch": `update gateway_usage_identity_projection_v1 set event_hash = 'wrong-event' where usage_event_id = (select min(id) from usage_events)`,
+		"row request ID mismatch": `update gateway_usage_identity_projection_v1 set request_id = 'wrong-request' where usage_event_id = (select min(id) from usage_events)`,
+		"row timestamp mismatch":  `update gateway_usage_identity_projection_v1 set evidence_timestamp_ms = 0 where usage_event_id = (select min(id) from usage_events)`,
+	}
+	for name, statement := range mutations {
+		for _, stage := range []string{"begin", "batch"} {
+			t.Run(name+"/"+stage, func(t *testing.T) {
+				db, repository, run := prepareVerifiedArchiveRun(t, "canonical-gate")
+				ctx := context.Background()
+				if stage == "batch" {
+					if _, err := repository.BeginDelete(ctx, run.ID, 60_000); err != nil {
+						t.Fatal(err)
+					}
+				}
+				archiveTestExec(t, db, statement)
+				var err error
+				if stage == "begin" {
+					_, err = repository.BeginDelete(ctx, run.ID, 60_001)
+				} else {
+					_, err = repository.DeleteBatch(ctx, run.ID, 100, 60_001, archiveTestFileVerifier)
+				}
+				if !errors.Is(err, ErrCoverageIncomplete) {
+					t.Fatalf("incomplete canonical coverage error=%v", err)
+				}
+				var rawCount, deletedCount int64
+				if err := db.QueryRow(`select count(*) from usage_events`).Scan(&rawCount); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.QueryRow(`select count(*) from usage_archive_event_refs where raw_deleted_at_ms is not null`).Scan(&deletedCount); err != nil {
+					t.Fatal(err)
+				}
+				if rawCount != run.EventCount || deletedCount != 0 {
+					t.Fatalf("rejected cleanup changed history: raw=%d want=%d deleted=%d", rawCount, run.EventCount, deletedCount)
+				}
+			})
+		}
 	}
 }
 
@@ -1792,19 +2046,29 @@ func TestRepositoryDeleteRequiresEveryCurrentDerivedCoverageGate(t *testing.T) {
 			if _, err := repository.BeginDelete(context.Background(), run.ID, 40_001); err != nil {
 				t.Fatalf("begin delete after restoring %s: %v", test.name, err)
 			}
-			restore = test.mutate(t, db, run)
-			if _, err := repository.DeleteBatch(context.Background(), run.ID, 100, 40_002); !errors.Is(err, ErrCoverageIncomplete) {
+			first, err := repository.DeleteBatch(context.Background(), run.ID, 1, 40_002, archiveTestFileVerifier)
+			if err != nil || first.Deleted != 1 || first.Completed {
+				t.Fatalf("first committed batch: result=%#v err=%v", first, err)
+			}
+			if _, err := repository.DeleteBatch(context.Background(), run.ID, 100, 40_002, func(ctx context.Context, current Run, segments []Segment) (DeleteFileCheck, error) {
+				restore = test.mutate(t, db, run)
+				return archiveTestFileVerifier(ctx, current, segments)
+			}); !errors.Is(err, ErrCoverageIncomplete) {
 				t.Fatalf("delete batch with broken %s error = %v, want coverage incomplete", test.name, err)
 			}
 			var rawCount int64
 			if err := db.QueryRow(`select count(*) from usage_events`).Scan(&rawCount); err != nil {
 				t.Fatalf("inspect raw events after rejected delete: %v", err)
 			}
-			if rawCount != run.EventCount {
-				t.Fatalf("rejected delete changed raw count: got %d, want %d", rawCount, run.EventCount)
+			if rawCount != run.EventCount-1 {
+				t.Fatalf("rejected delete changed raw count: got %d, want %d", rawCount, run.EventCount-1)
+			}
+			persisted, err := repository.Run(context.Background(), run.ID)
+			if err != nil || persisted.DeletedEventCount != 1 || persisted.LastDeletedEventID != first.LastID {
+				t.Fatalf("rejected later batch changed delete checkpoint: run=%#v err=%v", persisted, err)
 			}
 			restore()
-			result, err := repository.DeleteBatch(context.Background(), run.ID, 100, 40_003)
+			result, err := repository.DeleteBatch(context.Background(), run.ID, 100, 40_003, archiveTestFileVerifier)
 			if err != nil || !result.Completed || result.Run.DeletedEventCount != run.EventCount {
 				t.Fatalf("delete batch after restoring %s: result=%#v err=%v", test.name, result, err)
 			}
@@ -1885,7 +2149,7 @@ func TestRepositoryDeleteAllowsPricingSQLiteBusyAfterCommittedCoverage(t *testin
 	if _, err := repository.BeginDelete(ctx, run.ID, 60_001); err != nil {
 		t.Fatalf("begin delete after covered sqlite busy: %v", err)
 	}
-	result, err := repository.DeleteBatch(ctx, run.ID, 100, 60_002)
+	result, err := repository.DeleteBatch(ctx, run.ID, 100, 60_002, archiveTestFileVerifier)
 	if err != nil {
 		t.Fatalf("delete after covered sqlite busy: %v", err)
 	}
@@ -1932,6 +2196,12 @@ func TestRepositoryDeleteRejectsFailedPricingAfterNonTransientCatchUpError(t *te
 	if rawCount != 3 {
 		t.Fatalf("raw events after rejected delete = %d, want 3", rawCount)
 	}
+}
+
+// Repository fixtures exercise database gates without real filesystem contents.
+// Service tests use the production verifier and its per-batch file-version checks.
+func archiveTestFileVerifier(context.Context, Run, []Segment) (DeleteFileCheck, error) {
+	return func(context.Context) error { return nil }, nil
 }
 
 func prepareVerifiedArchiveRun(t *testing.T, runID string) (*sql.DB, *Repository, Run) {
@@ -2006,6 +2276,19 @@ func catchUpHourlyAggregate(t *testing.T, ctx context.Context, db *sql.DB, nowMS
 
 func catchUpDeleteReadiness(t *testing.T, ctx context.Context, db *sql.DB, nowMS int64) {
 	t.Helper()
+	canonical := identityprojection.New(db)
+	for attempt := 0; attempt < 10; attempt++ {
+		result, err := canonical.CatchUp(ctx, 100, nowMS+int64(attempt))
+		if err != nil {
+			t.Fatalf("catch up canonical identity: %v", err)
+		}
+		if !result.Pending {
+			break
+		}
+		if attempt == 9 {
+			t.Fatal("canonical identity catch-up remained pending")
+		}
+	}
 	pricing := usagepricing.New(db)
 	for attempt := 0; attempt < 10; attempt++ {
 		result, err := pricing.CatchUp(ctx, 100, nowMS+int64(attempt))
@@ -2067,6 +2350,67 @@ func catchUpDeleteReadiness(t *testing.T, ctx context.Context, db *sql.DB, nowMS
 		if !completed {
 			t.Fatalf("%s catch-up remained pending", catchUp.name)
 		}
+	}
+}
+
+// TestRawCoverageReportsThePermanentlyIncompleteDays proves the read path never
+// presents a marked day as complete: the counts still describe what the store
+// holds, and the mark is reported beside them.
+func TestRawCoverageReportsThePermanentlyIncompleteDays(t *testing.T) {
+	db := openArchiveTestDB(t)
+	ctx := context.Background()
+	repository := New(db)
+	dayMS := int64(24 * 60 * 60 * 1000)
+	markedDay := int64(2) // 1970-01-03
+	cleanDay := int64(3)  // 1970-01-04
+	for _, day := range []int64{markedDay, cleanDay} {
+		if _, err := db.ExecContext(ctx, `insert into usage_archive_deleted_coverage_daily (
+			utc_day, deleted_event_count, min_timestamp_ms, max_timestamp_ms
+		) values (?, 4, ?, ?)`, day, day*dayMS, day*dayMS); err != nil {
+			t.Fatalf("seed coverage day %d: %v", day, err)
+		}
+	}
+	from, to := dayMS, dayMS*5
+	clean, err := repository.RawCoverage(ctx, from, to)
+	if err != nil {
+		t.Fatalf("read coverage before a mark: %v", err)
+	}
+	if clean.Incomplete || len(clean.IncompleteDays) != 0 {
+		t.Fatalf("coverage before a mark = %#v, want no incomplete report", clean)
+	}
+	if clean.RawDeletedEventCount != 8 {
+		t.Fatalf("deleted count = %d, want the seeded 8", clean.RawDeletedEventCount)
+	}
+
+	if _, err := coverageincomplete.New(db).Mark(ctx, []coverageincomplete.Day{
+		{Day: "1970-01-03", Reason: coverageincomplete.ReasonReconcileMismatch},
+	}, 1); err != nil {
+		t.Fatalf("mark the day: %v", err)
+	}
+	reported, err := repository.RawCoverage(ctx, from, to)
+	if err != nil {
+		t.Fatalf("read coverage after a mark: %v", err)
+	}
+	if !reported.Incomplete || len(reported.IncompleteDays) != 1 {
+		t.Fatalf("coverage after a mark = %#v, want one incomplete day", reported)
+	}
+	if reported.IncompleteDays[0].Day != "1970-01-03" ||
+		reported.IncompleteDays[0].Reason != coverageincomplete.ReasonReconcileMismatch {
+		t.Fatalf("incomplete day = %#v, want 1970-01-03 with its reason", reported.IncompleteDays[0])
+	}
+	// The mark is evidence beside the numbers, not a correction of them.
+	if reported.RawDeletedEventCount != clean.RawDeletedEventCount ||
+		reported.MinDeletedTimestampMS != clean.MinDeletedTimestampMS ||
+		reported.MaxDeletedTimestampMS != clean.MaxDeletedTimestampMS {
+		t.Fatalf("counts changed with the mark: %#v vs %#v", reported, clean)
+	}
+	// A range that excludes the marked day stays complete.
+	narrow, err := repository.RawCoverage(ctx, dayMS*4, dayMS*5)
+	if err != nil {
+		t.Fatalf("read the unmarked range: %v", err)
+	}
+	if narrow.Incomplete || len(narrow.IncompleteDays) != 0 {
+		t.Fatalf("unmarked range = %#v, want no incomplete report", narrow)
 	}
 }
 
@@ -2661,7 +3005,7 @@ func TestRepositoryPartialArchiveVerifyAndDeleteAcceptsCompletedCacheAccountingR
 			if _, err := repo.BeginDelete(ctx, run.ID, 50_106); err != nil {
 				t.Fatalf("BeginDelete with completed cache-accounting-v2 revision failed: %v", err)
 			}
-			deleted, err := repo.DeleteBatch(ctx, run.ID, 10, 50_107)
+			deleted, err := repo.DeleteBatch(ctx, run.ID, 10, 50_107, archiveTestFileVerifier)
 			if err != nil {
 				t.Fatalf("DeleteBatch with completed cache-accounting-v2 revision failed: %v", err)
 			}
@@ -2958,7 +3302,7 @@ func TestRepositoryPartialArchiveSurvivesNoOpSemanticsRediscoveryAfterCacheAccou
 		if _, err := repo.BeginDelete(ctx, run.ID, 60_106); err != nil {
 			t.Fatalf("BeginDelete after no-op rediscovery failed: %v", err)
 		}
-		deleted, err := repo.DeleteBatch(ctx, run.ID, 10, 60_107)
+		deleted, err := repo.DeleteBatch(ctx, run.ID, 10, 60_107, archiveTestFileVerifier)
 		if err != nil {
 			t.Fatalf("DeleteBatch after no-op rediscovery failed: %v", err)
 		}
@@ -3172,18 +3516,18 @@ func TestRepositoryDeleteBatchQueriesUseRefDeletedIndexWithoutTempBTree(t *testi
 
 	assertPerBatchPlans := func(phase string) {
 		t.Helper()
-		candidatesPlan := archiveTestQueryPlan(t, ctx, db, deleteBatchCandidatesQuery, run.ID, int64(0), 1000)
+		candidatesPlan := archiveTestQueryPlan(t, ctx, db, deleteCandidatesSQL, run.ID, int64(0), 1000)
 		if !strings.Contains(candidatesPlan, "idx_usage_archive_event_refs_run_deleted") {
-			t.Fatalf("%s: deleteBatchCandidatesQuery plan missing idx_usage_archive_event_refs_run_deleted:\n%s", phase, candidatesPlan)
+			t.Fatalf("%s: deleteCandidatesSQL plan missing idx_usage_archive_event_refs_run_deleted:\n%s", phase, candidatesPlan)
 		}
 		if strings.Contains(candidatesPlan, "TEMP B-TREE") {
-			t.Fatalf("%s: deleteBatchCandidatesQuery plan uses TEMP B-TREE:\n%s", phase, candidatesPlan)
+			t.Fatalf("%s: deleteCandidatesSQL plan uses TEMP B-TREE:\n%s", phase, candidatesPlan)
 		}
 		if strings.Contains(candidatesPlan, "SCAN archived") || strings.Contains(candidatesPlan, "SCAN usage_archive_event_refs") {
-			t.Fatalf("%s: deleteBatchCandidatesQuery plan scans archive refs:\n%s", phase, candidatesPlan)
+			t.Fatalf("%s: deleteCandidatesSQL plan scans archive refs:\n%s", phase, candidatesPlan)
 		}
 		if !strings.Contains(candidatesPlan, "INTEGER PRIMARY KEY") {
-			t.Fatalf("%s: deleteBatchCandidatesQuery plan missing INTEGER PRIMARY KEY lookup on usage_events:\n%s", phase, candidatesPlan)
+			t.Fatalf("%s: deleteCandidatesSQL plan missing INTEGER PRIMARY KEY lookup on usage_events:\n%s", phase, candidatesPlan)
 		}
 
 		watermarkPlan := archiveTestQueryPlan(t, ctx, db, deleteBatchWatermarkCheckQuery, run.ID, int64(1))
@@ -3226,7 +3570,7 @@ func TestRepositoryDeleteBatchQueriesUseRefDeletedIndexWithoutTempBTree(t *testi
 	if _, err := repo.BeginDelete(ctx, run.ID, 60_000); err != nil {
 		t.Fatalf("begin delete: %v", err)
 	}
-	if _, err := repo.DeleteBatch(ctx, run.ID, 1, 60_001); err != nil {
+	if _, err := repo.DeleteBatch(ctx, run.ID, 1, 60_001, archiveTestFileVerifier); err != nil {
 		t.Fatalf("first delete batch: %v", err)
 	}
 	archiveTestExec(t, db, `analyze`)
@@ -3270,7 +3614,7 @@ func TestRepositoryDeleteBatchRejectsMidRunRawGapWithoutAdvancingPastGap(t *test
 		if _, err := repo.BeginDelete(ctx, run.ID, 61_000); err != nil {
 			t.Fatalf("begin delete: %v", err)
 		}
-		first, err := repo.DeleteBatch(ctx, run.ID, 1, 61_001)
+		first, err := repo.DeleteBatch(ctx, run.ID, 1, 61_001, archiveTestFileVerifier)
 		if err != nil {
 			t.Fatalf("first delete batch: %v", err)
 		}
@@ -3281,7 +3625,7 @@ func TestRepositoryDeleteBatchRejectsMidRunRawGapWithoutAdvancingPastGap(t *test
 		// Externally remove raw row id=2 while id=3 remains live.
 		archiveTestExec(t, db, `delete from usage_events where id = 2`)
 
-		if _, err := repo.DeleteBatch(ctx, run.ID, 1, 61_002); !errors.Is(err, ErrCoverageIncomplete) {
+		if _, err := repo.DeleteBatch(ctx, run.ID, 1, 61_002, archiveTestFileVerifier); !errors.Is(err, ErrCoverageIncomplete) {
 			t.Fatalf("batch 2 error = %v, want ErrCoverageIncomplete", err)
 		}
 
@@ -3316,13 +3660,13 @@ func TestRepositoryDeleteBatchRejectsMidRunRawGapWithoutAdvancingPastGap(t *test
 		if _, err := repo.BeginDelete(ctx, run.ID, 61_100); err != nil {
 			t.Fatalf("begin delete: %v", err)
 		}
-		if _, err := repo.DeleteBatch(ctx, run.ID, 1, 61_101); err != nil {
+		if _, err := repo.DeleteBatch(ctx, run.ID, 1, 61_101, archiveTestFileVerifier); err != nil {
 			t.Fatalf("first delete batch: %v", err)
 		}
 
 		archiveTestExec(t, db, `update usage_events set timestamp_ms = timestamp_ms + 1 where id = 2`)
 
-		if _, err := repo.DeleteBatch(ctx, run.ID, 2, 61_102); !errors.Is(err, ErrCoverageIncomplete) {
+		if _, err := repo.DeleteBatch(ctx, run.ID, 2, 61_102, archiveTestFileVerifier); !errors.Is(err, ErrCoverageIncomplete) {
 			t.Fatalf("batch 2 timestamp mismatch error = %v, want ErrCoverageIncomplete", err)
 		}
 
@@ -3343,6 +3687,41 @@ func TestRepositoryDeleteBatchRejectsMidRunRawGapWithoutAdvancingPastGap(t *test
 			t.Fatalf("post-mismatch state run=%+v totalRaw=%d deletedRefs=%d", persisted, totalRaw, deletedRefs)
 		}
 	})
+
+	t.Run("event_hash mismatch on raw row in next batch window", func(t *testing.T) {
+		db, repo, run := prepareVerifiedArchiveRunWithEvents(t, "mid-run-raw-hash-mismatch", archiveTestEvents(), 4_000)
+		ctx := context.Background()
+		if _, err := repo.BeginDelete(ctx, run.ID, 61_200); err != nil {
+			t.Fatalf("begin delete: %v", err)
+		}
+		if _, err := repo.DeleteBatch(ctx, run.ID, 1, 61_201, archiveTestFileVerifier); err != nil {
+			t.Fatalf("first delete batch: %v", err)
+		}
+
+		archiveTestExec(t, db, `update usage_events set event_hash = ? where id = 2`, canonicalArchiveTestHash("mutated-event-2"))
+
+		if _, err := repo.DeleteBatch(ctx, run.ID, 2, 61_202, archiveTestFileVerifier); !errors.Is(err, ErrCoverageIncomplete) {
+			t.Fatalf("batch 2 event_hash mismatch error = %v, want ErrCoverageIncomplete", err)
+		}
+
+		persisted, err := repo.Run(ctx, run.ID)
+		if err != nil {
+			t.Fatalf("reload run: %v", err)
+		}
+		var row3Present, totalRaw, deletedRefs int64
+		if err := db.QueryRowContext(ctx, `select
+			(select count(*) from usage_events where id = 3),
+			(select count(*) from usage_events),
+			(select count(*) from usage_archive_event_refs where run_id = ? and raw_deleted_at_ms is not null)`,
+			run.ID,
+		).Scan(&row3Present, &totalRaw, &deletedRefs); err != nil {
+			t.Fatalf("inspect state after event_hash mismatch: %v", err)
+		}
+		if persisted.Status != StatusDeleting || persisted.DeletedEventCount != 1 || persisted.LastDeletedEventID != 1 ||
+			row3Present != 1 || totalRaw != 2 || deletedRefs != 1 {
+			t.Fatalf("post-hash-mismatch state run=%+v row3=%d totalRaw=%d deletedRefs=%d", persisted, row3Present, totalRaw, deletedRefs)
+		}
+	})
 }
 
 func TestRepositoryBeginDeleteRejectsRawLossBeyondNextBatchWindow(t *testing.T) {
@@ -3352,7 +3731,7 @@ func TestRepositoryBeginDeleteRejectsRawLossBeyondNextBatchWindow(t *testing.T) 
 		if _, err := repo.BeginDelete(ctx, run.ID, 62_000); err != nil {
 			t.Fatalf("initial begin delete: %v", err)
 		}
-		first, err := repo.DeleteBatch(ctx, run.ID, 1, 62_001)
+		first, err := repo.DeleteBatch(ctx, run.ID, 1, 62_001, archiveTestFileVerifier)
 		if err != nil || first.Deleted != 1 || first.Run.DeletedEventCount != 1 || first.Run.Status != StatusDeleting {
 			t.Fatalf("first delete batch = %#v err=%v", first, err)
 		}
@@ -3383,7 +3762,7 @@ func TestRepositoryBeginDeleteRejectsRawLossBeyondNextBatchWindow(t *testing.T) 
 		if _, err := repo.BeginDelete(ctx, run.ID, 62_100); err != nil {
 			t.Fatalf("initial begin delete: %v", err)
 		}
-		if _, err := repo.DeleteBatch(ctx, run.ID, 1, 62_101); err != nil {
+		if _, err := repo.DeleteBatch(ctx, run.ID, 1, 62_101, archiveTestFileVerifier); err != nil {
 			t.Fatalf("first delete batch: %v", err)
 		}
 		failed, err := repo.RecordFailure(ctx, run.ID, StatusDeleting, errors.New("simulated restart"), 62_102)
@@ -3436,6 +3815,73 @@ func TestRepositoryBeginDeleteRejectsRawLossBeyondNextBatchWindow(t *testing.T) 
 			t.Fatalf("run after rejected verified BeginDelete = status:%q locked:%v, want verified/false", persisted.Status, locked)
 		}
 	})
+
+	for _, tc := range []struct {
+		name      string
+		statement string
+		args      []any
+	}{
+		{
+			name:      "event_hash mismatch",
+			statement: `update usage_events set event_hash = ? where id = 3`,
+			args:      []any{canonicalArchiveTestHash("mutated-later-event-3")},
+		},
+		{
+			name:      "timestamp_ms mismatch",
+			statement: `update usage_events set timestamp_ms = timestamp_ms + 1 where id = 3`,
+		},
+	} {
+		t.Run("resuming deleting run with "+tc.name+" beyond next batch window", func(t *testing.T) {
+			db, repo, run := prepareVerifiedArchiveRunWithEvents(t, "resume-later-"+strings.ReplaceAll(tc.name, " ", "-"), archiveTestEvents(), 4_000)
+			ctx := context.Background()
+			if _, err := repo.BeginDelete(ctx, run.ID, 62_300); err != nil {
+				t.Fatalf("initial begin delete: %v", err)
+			}
+			first, err := repo.DeleteBatch(ctx, run.ID, 1, 62_301, archiveTestFileVerifier)
+			if err != nil || first.Deleted != 1 || first.Run.DeletedEventCount != 1 || first.Run.Status != StatusDeleting {
+				t.Fatalf("first delete batch = %#v err=%v", first, err)
+			}
+
+			archiveTestExec(t, db, tc.statement, tc.args...)
+
+			if _, err := repo.BeginDelete(ctx, run.ID, 62_302); !errors.Is(err, ErrCoverageIncomplete) {
+				t.Fatalf("resume BeginDelete (%s) error = %v, want ErrCoverageIncomplete", tc.name, err)
+			}
+			persisted, err := repo.Run(ctx, run.ID)
+			if err != nil {
+				t.Fatalf("reload run: %v", err)
+			}
+			var row2Present int64
+			if err := db.QueryRowContext(ctx, `select count(*) from usage_events where id = 2`).Scan(&row2Present); err != nil {
+				t.Fatalf("count row 2: %v", err)
+			}
+			if persisted.Status != StatusDeleting || persisted.DeletedEventCount != 1 || persisted.LastDeletedEventID != 1 || row2Present != 1 {
+				t.Fatalf("state after rejected resume (%s) run=%+v row2Present=%d", tc.name, persisted, row2Present)
+			}
+		})
+
+		t.Run("starting verified run with "+tc.name+" beyond next batch window", func(t *testing.T) {
+			db, repo, run := prepareVerifiedArchiveRunWithEvents(t, "start-later-"+strings.ReplaceAll(tc.name, " ", "-"), archiveTestEvents(), 4_000)
+			ctx := context.Background()
+
+			archiveTestExec(t, db, tc.statement, tc.args...)
+
+			if _, err := repo.BeginDelete(ctx, run.ID, 62_400); !errors.Is(err, ErrCoverageIncomplete) {
+				t.Fatalf("BeginDelete (%s) error = %v, want ErrCoverageIncomplete", tc.name, err)
+			}
+			persisted, err := repo.Run(ctx, run.ID)
+			if err != nil {
+				t.Fatalf("reload run: %v", err)
+			}
+			_, locked, err := repo.MaintenanceLock(ctx)
+			if err != nil {
+				t.Fatalf("read maintenance lock: %v", err)
+			}
+			if persisted.Status != StatusVerified || locked {
+				t.Fatalf("run after rejected verified BeginDelete (%s) = status:%q locked:%v, want verified/false", tc.name, persisted.Status, locked)
+			}
+		})
+	}
 }
 
 func TestRepositoryDeleteBatchRejectsWatermarkCorruption(t *testing.T) {
@@ -3445,7 +3891,7 @@ func TestRepositoryDeleteBatchRejectsWatermarkCorruption(t *testing.T) {
 		if _, err := repo.BeginDelete(ctx, run.ID, 63_000); err != nil {
 			t.Fatalf("begin delete: %v", err)
 		}
-		first, err := repo.DeleteBatch(ctx, run.ID, 1, 63_001)
+		first, err := repo.DeleteBatch(ctx, run.ID, 1, 63_001, archiveTestFileVerifier)
 		if err != nil || first.Run.LastDeletedEventID != 1 || first.Run.DeletedEventCount != 1 {
 			t.Fatalf("first delete batch = %#v err=%v", first, err)
 		}
@@ -3453,7 +3899,7 @@ func TestRepositoryDeleteBatchRejectsWatermarkCorruption(t *testing.T) {
 		// Corrupt ref below/at watermark by clearing raw_deleted_at_ms on raw_event_id=1.
 		archiveTestExec(t, db, `update usage_archive_event_refs set raw_deleted_at_ms = null where run_id = ? and raw_event_id = 1`, run.ID)
 
-		if _, err := repo.DeleteBatch(ctx, run.ID, 1, 63_002); !errors.Is(err, ErrCoverageIncomplete) {
+		if _, err := repo.DeleteBatch(ctx, run.ID, 1, 63_002, archiveTestFileVerifier); !errors.Is(err, ErrCoverageIncomplete) {
 			t.Fatalf("DeleteBatch with corrupted watermark ref error = %v, want ErrCoverageIncomplete", err)
 		}
 
@@ -3478,7 +3924,7 @@ func TestRepositoryDeleteBatchRejectsWatermarkCorruption(t *testing.T) {
 		}
 		archiveTestExec(t, db, `update usage_archive_runs set last_deleted_event_id = 2 where id = ?`, run.ID)
 
-		if _, err := repo.DeleteBatch(ctx, run.ID, 1, 63_101); !errors.Is(err, ErrCoverageIncomplete) {
+		if _, err := repo.DeleteBatch(ctx, run.ID, 1, 63_101, archiveTestFileVerifier); !errors.Is(err, ErrCoverageIncomplete) {
 			t.Fatalf("DeleteBatch with watermark ahead of undeleted ref error = %v, want ErrCoverageIncomplete", err)
 		}
 		if _, err := repo.BeginDelete(ctx, run.ID, 63_102); !errors.Is(err, ErrCoverageIncomplete) {
@@ -3550,7 +3996,7 @@ func TestRepositoryDeleteBatchRejectsStaleLedgerAndInvalidWindowRowsAtomically(t
 			}
 			tc.mutate(t, db, run)
 
-			if _, err := repo.DeleteBatch(ctx, run.ID, 3, 64_001); !errors.Is(err, ErrCoverageIncomplete) {
+			if _, err := repo.DeleteBatch(ctx, run.ID, 3, 64_001, archiveTestFileVerifier); !errors.Is(err, ErrCoverageIncomplete) {
 				t.Fatalf("DeleteBatch (%s) error = %v, want ErrCoverageIncomplete", tc.name, err)
 			}
 
@@ -3657,6 +4103,15 @@ func TestRepositoryDeleteBatchScaleLinearTenThousandRows(t *testing.T) {
 	if err != nil {
 		t.Fatalf("prepare insertProjection: %v", err)
 	}
+	insertCanonicalIdentity, err := tx.PrepareContext(ctx, `insert into gateway_usage_identity_projection_v1 (
+		usage_event_id, event_hash, request_id, evidence_timestamp_ms,
+		api_key_state, api_key_id, api_key_source_hash,
+		credential_state, credential_id, credential_source_auth_id,
+		schema_version, projected_at_ms
+	) values (?, ?, '', ?, 'unknown', null, '', 'unknown', null, '', 1, ?)`)
+	if err != nil {
+		t.Fatalf("prepare insertCanonicalIdentity: %v", err)
+	}
 
 	for i := int64(1); i <= totalRows; i++ {
 		hash := fmt.Sprintf("%064x", i)
@@ -3674,8 +4129,11 @@ func TestRepositoryDeleteBatchScaleLinearTenThousandRows(t *testing.T) {
 		if _, err := insertProjection.ExecContext(ctx, i, ts, nowMS-5); err != nil {
 			t.Fatalf("insert projection %d: %v", i, err)
 		}
+		if _, err := insertCanonicalIdentity.ExecContext(ctx, i, hash, ts, nowMS-5); err != nil {
+			t.Fatalf("insert canonical identity %d: %v", i, err)
+		}
 	}
-	for _, stmt := range []*sql.Stmt{insertEvent, insertLedger, insertRef, insertProjection} {
+	for _, stmt := range []*sql.Stmt{insertEvent, insertLedger, insertRef, insertProjection, insertCanonicalIdentity} {
 		if err := stmt.Close(); err != nil {
 			t.Fatalf("close prepared stmt: %v", err)
 		}
@@ -3687,11 +4145,15 @@ func TestRepositoryDeleteBatchScaleLinearTenThousandRows(t *testing.T) {
 		`update usage_monitoring_rollup_state set coverage_event_id = ?`,
 		`update usage_rollup_checkpoints set last_event_id = ? where name = '` + usagerollup.AccountHistoryCheckpointName + `'`,
 		`update usage_data_migrations set status = '` + datamigration.StatusCompleted + `', last_event_id = ?, target_event_id = ? where name = '` + datamigration.UsageCacheAccountingMigrationName + `'`,
+		`update gateway_usage_identity_projection_state set last_processed_event_id = ?, target_event_id = ?, processed_events = ? where state_name = 'canonical_identity_v1'`,
 	} {
 		var args []any
-		if strings.Count(stmt, "?") == 2 {
+		switch strings.Count(stmt, "?") {
+		case 3:
+			args = []any{totalRows, totalRows, totalRows}
+		case 2:
 			args = []any{totalRows, totalRows}
-		} else {
+		default:
 			args = []any{totalRows}
 		}
 		if _, err := tx.ExecContext(ctx, stmt, args...); err != nil {
@@ -3712,7 +4174,7 @@ func TestRepositoryDeleteBatchScaleLinearTenThousandRows(t *testing.T) {
 	batches := 0
 	for {
 		batches++
-		res, err := repo.DeleteBatch(ctx, runID, batchSize, nowMS+int64(batches))
+		res, err := repo.DeleteBatch(ctx, runID, batchSize, nowMS+int64(batches), archiveTestFileVerifier)
 		if err != nil {
 			t.Fatalf("DeleteBatch %d: %v", batches, err)
 		}

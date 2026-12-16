@@ -7,11 +7,7 @@ import type {
   CodexQuotaWindow,
   CodexRateLimitResetCredit,
   CredentialScopedQuotaState,
-  DevinQuotaData,
-  DevinQuotaState,
   KimiQuotaState,
-  MetaQuotaData,
-  MetaQuotaState,
   XaiBillingSummary,
   XaiQuotaState,
 } from '@/types';
@@ -24,7 +20,6 @@ import type {
   ClaudeQuotaData,
   CodexQuotaData,
   KimiQuotaData,
-  QuotaFetchContext,
 } from '@/utils/quota';
 import {
   buildCodexQuotaWindows,
@@ -33,20 +28,19 @@ import {
   fetchClaudeQuota,
   fetchCodexQuota,
   fetchCodexQuotaSummary,
-  fetchDevinQuota,
   fetchKimiQuota,
-  fetchMetaQuota,
   fetchXaiQuota,
   filterFreshCodexQuotaWindows,
   findCodexProviderWindowMatch,
   isCodexMainQuotaWindow,
   isCodexMainQuotaModelScope,
   isValidQuotaResetAtMs,
-  parseCodexResetCreditTimestampMs,
-  resolveCodexUsageQuotaScope,
-  resolveCodexPlanType,
-  shouldClearInheritedCodexQuotaProgress,
   mergeCodexResetCreditsEvidence,
+  normalizeStringValue,
+  parseCodexResetCreditTimestampMs,
+  resolveCodexPlanType,
+  resolveCodexUsageQuotaScope,
+  shouldClearInheritedCodexQuotaProgress,
 } from '@/utils/quota';
 import {
   buildObservedCodexQuotaFromHeaderSnapshot,
@@ -64,9 +58,11 @@ import {
   scopeQuotaStateToCredential,
 } from '@/utils/quota/credentialScope';
 
-type QuotaType = 'antigravity' | 'claude' | 'codex' | 'kimi' | 'xai' | 'devin' | 'meta';
+type QuotaType = 'antigravity' | 'claude' | 'codex' | 'kimi' | 'xai';
 
-export type { QuotaFetchContext };
+export interface QuotaFetchContext {
+  isCurrent: () => boolean;
+}
 
 export interface QuotaConfig<TState, TData> {
   type: QuotaType;
@@ -602,46 +598,73 @@ export type CodexResetCreditExpiryInfo = {
   id: string;
   expiresAt: string;
   expiresAtMs: number;
+  grantedAt: string | null;
   grantedAtMs: number | null;
-  title?: string | null;
-  description?: string | null;
+  title: string | null;
+  description: string | null;
 };
 
 export const getSortedCodexResetCreditExpiries = (
   credits: CodexRateLimitResetCredit[] | undefined,
   nowMs = Date.now()
-): CodexResetCreditExpiryInfo[] =>
-  (credits ?? [])
-    .map((credit) => {
-      const id = typeof credit.id === 'string' ? credit.id.trim() : '';
-      if (!id) return null;
-      const resetType =
-        typeof credit.resetType === 'string' ? credit.resetType.trim().toLowerCase() : '';
-      if (resetType && resetType !== 'codex_rate_limits') return null;
-      const status = typeof credit.status === 'string' ? credit.status.trim().toLowerCase() : '';
-      if (status && status !== 'available') return null;
-      const expiresAt = typeof credit.expiresAt === 'string' ? credit.expiresAt.trim() : '';
-      const expiresAtMs = parseCodexResetCreditTimestampMs(expiresAt);
-      if (expiresAtMs === null || expiresAtMs <= nowMs) return null;
-      const rawGrantedAt = typeof credit.grantedAt === 'string' ? credit.grantedAt.trim() : '';
-      let grantedAtMs: number | null = null;
-      if (rawGrantedAt) {
-        grantedAtMs = parseCodexResetCreditTimestampMs(rawGrantedAt);
-        if (grantedAtMs === null) return null;
-      }
-      const info: CodexResetCreditExpiryInfo = {
-        id,
-        expiresAt,
-        expiresAtMs,
-        grantedAtMs,
-      };
-      if (credit.title !== undefined) info.title = credit.title;
-      if (credit.description !== undefined) info.description = credit.description;
-      return info;
-    })
-    .filter((credit): credit is CodexResetCreditExpiryInfo => Boolean(credit))
-    .sort(compareConsumableCodexResetCredits);
+): CodexResetCreditExpiryInfo[] => {
+  const byId = new Map<string, CodexResetCreditExpiryInfo>();
+  const conflictingIds = new Set<string>();
 
+  for (const credit of credits ?? []) {
+    const id = normalizeStringValue(credit.id);
+    if (!id) continue;
+    if (credit.resetType && credit.resetType.trim().toLowerCase() !== 'codex_rate_limits') {
+      continue;
+    }
+    if (credit.status && credit.status.trim().toLowerCase() !== 'available') {
+      continue;
+    }
+    const expiresAt = normalizeStringValue(credit.expiresAt);
+    const expiresAtMs = expiresAt ? parseCodexResetCreditTimestampMs(expiresAt) : null;
+    if (!expiresAt || expiresAtMs === null || expiresAtMs <= nowMs) {
+      continue;
+    }
+    const grantedAt = normalizeStringValue(credit.grantedAt);
+    let grantedAtMs: number | null = null;
+    if (grantedAt !== null) {
+      grantedAtMs = parseCodexResetCreditTimestampMs(grantedAt);
+      if (grantedAtMs === null) {
+        continue;
+      }
+    }
+
+    const entry: CodexResetCreditExpiryInfo = {
+      id,
+      expiresAt,
+      expiresAtMs,
+      grantedAt,
+      grantedAtMs,
+      title: normalizeStringValue(credit.title),
+      description: normalizeStringValue(credit.description),
+    };
+
+    if (conflictingIds.has(id)) {
+      continue;
+    }
+    const existing = byId.get(id);
+    if (existing) {
+      const same =
+        existing.expiresAtMs === entry.expiresAtMs &&
+        existing.grantedAtMs === entry.grantedAtMs &&
+        existing.title === entry.title &&
+        existing.description === entry.description;
+      if (!same) {
+        byId.delete(id);
+        conflictingIds.add(id);
+      }
+      continue;
+    }
+    byId.set(id, entry);
+  }
+
+  return Array.from(byId.values()).sort(compareConsumableCodexResetCredits);
+};
 export const CLAUDE_CONFIG: QuotaConfig<ClaudeQuotaState, ClaudeQuotaData> = {
   type: 'claude',
   i18nPrefix: 'claude_quota',
@@ -656,6 +679,7 @@ export const CLAUDE_CONFIG: QuotaConfig<ClaudeQuotaState, ClaudeQuotaData> = {
     status: 'success',
     windows: data.windows,
     quotaInventoryObserved: data.quotaInventoryObserved,
+    resetStatus: data.resetStatus,
     extraUsage: data.extraUsage,
     planType: data.planType,
     ...buildQuotaCredentialIdentity(file),
@@ -879,82 +903,3 @@ export const XAI_CONFIG: QuotaConfig<XaiQuotaState, XaiBillingSummary> = {
   }),
   scopeState: scopeCredentialQuotaState,
 };
-
-export const DEVIN_CONFIG: QuotaConfig<DevinQuotaState, DevinQuotaData> = {
-  type: 'devin',
-  i18nPrefix: 'devin_quota',
-  fetchQuota: fetchDevinQuota,
-  getStoreKey: getQuotaCredentialStoreKey,
-  buildLoadingState: (file) => ({
-    status: 'loading',
-    windows: [],
-    observedAtMs: null,
-    plan: null,
-    planStartMs: null,
-    planEndMs: null,
-    ...buildQuotaCredentialIdentity(file),
-  }),
-  buildSuccessState: (data, file) => ({
-    status: 'success',
-    windows: data.windows,
-    observedAtMs: data.observedAtMs,
-    plan: data.plan,
-    planStartMs: data.planStartMs,
-    planEndMs: data.planEndMs,
-    ...buildQuotaCredentialIdentity(file),
-    fetchedAtMs: data.observedAtMs ?? Date.now(),
-  }),
-  buildErrorState: (message, status, file) => ({
-    status: 'error',
-    windows: [],
-    observedAtMs: null,
-    plan: null,
-    planStartMs: null,
-    planEndMs: null,
-    error: message,
-    errorStatus: status,
-    ...buildQuotaCredentialIdentity(file),
-    failedAtMs: Date.now(),
-  }),
-  scopeState: scopeCredentialQuotaState,
-};
-
-export const META_CONFIG: QuotaConfig<MetaQuotaState, MetaQuotaData> = {
-  type: 'meta',
-  i18nPrefix: 'meta_quota',
-  fetchQuota: fetchMetaQuota,
-  getStoreKey: getQuotaCredentialStoreKey,
-  buildLoadingState: (file) => ({
-    status: 'loading',
-    windows: [],
-    observedAtMs: Date.now(),
-    plan: null,
-    isSubscriptionActive: null,
-    quotaInventoryObserved: false,
-    ...buildQuotaCredentialIdentity(file),
-  }),
-  buildSuccessState: (data, file) => ({
-    status: 'success',
-    windows: data.windows,
-    observedAtMs: data.observedAtMs,
-    plan: data.plan,
-    isSubscriptionActive: data.isSubscriptionActive,
-    quotaInventoryObserved: data.quotaInventoryObserved,
-    ...buildQuotaCredentialIdentity(file),
-    fetchedAtMs: data.observedAtMs ?? Date.now(),
-  }),
-  buildErrorState: (message, status, file) => ({
-    status: 'error',
-    windows: [],
-    observedAtMs: Date.now(),
-    plan: null,
-    isSubscriptionActive: null,
-    quotaInventoryObserved: false,
-    error: message,
-    errorStatus: status,
-    ...buildQuotaCredentialIdentity(file),
-    failedAtMs: Date.now(),
-  }),
-  scopeState: scopeCredentialQuotaState,
-};
-

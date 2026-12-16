@@ -24,7 +24,7 @@ const IOS_EXIT_TO_X_PERCENT_FORWARD = -30;
 const IOS_EXIT_TO_X_PERCENT_BACKWARD = 100;
 const IOS_ENTER_FROM_X_PERCENT_BACKWARD = -30;
 const IOS_EXIT_DIM_OPACITY = 0.72;
-const IOS_SHADOW_VALUE = '-14px 0 24px rgba(0, 0, 0, 0.16)';
+const IOS_SHADOW_VALUE = 'var(--floating-shadow-drawer)';
 
 const easePower2Out = (progress: number) => 1 - (1 - progress) ** 3;
 const easeCircOut = (progress: number) => Math.sqrt(1 - (progress - 1) ** 2);
@@ -56,9 +56,6 @@ export function PageTransition({
   scrollContainerRef,
 }: PageTransitionProps) {
   const location = useLocation();
-  // Address-bar/hash navigation can preserve history.state.key. Include the
-  // route so a different page cannot be mistaken for the current layer.
-  const locationLayerKey = `${location.key}:${location.pathname}`;
   const currentLayerRef = useRef<HTMLDivElement>(null);
   const exitingLayerRef = useRef<HTMLDivElement>(null);
   const transitionDirectionRef = useRef<TransitionDirection>('forward');
@@ -71,14 +68,14 @@ export function PageTransition({
   const [isAnimating, setIsAnimating] = useState(false);
   const [layers, setLayers] = useState<Layer[]>(() => [
     {
-      key: locationLayerKey,
+      key: location.key,
       location,
       status: 'current',
     },
   ]);
   const currentLayer =
     layers.find((layer) => layer.status === 'current') ?? layers[layers.length - 1];
-  const currentLayerKey = currentLayer?.key ?? locationLayerKey;
+  const currentLayerKey = currentLayer?.key ?? location.key;
   const currentLayerPathname = currentLayer?.location.pathname;
 
   // Same-page navigation (search, hash or a replaced history entry) keeps the
@@ -102,14 +99,14 @@ export function PageTransition({
 
   useLayoutEffect(() => {
     if (isAnimating) return;
-    if (locationLayerKey === currentLayerKey) return;
+    if (location.key === currentLayerKey) return;
     if (currentLayerPathname === location.pathname) return;
     const scrollContainer = resolveScrollContainer();
     const exitScrollOffset = scrollContainer?.scrollTop ?? 0;
     exitScrollOffsetRef.current = exitScrollOffset;
     scrollPositionsRef.current.set(currentLayerKey, exitScrollOffset);
 
-    enterScrollOffsetRef.current = scrollPositionsRef.current.get(locationLayerKey) ?? 0;
+    enterScrollOffsetRef.current = scrollPositionsRef.current.get(location.key) ?? 0;
     const enterScrollOffset = enterScrollOffsetRef.current;
     const resolveOrderIndex = (pathname?: string) => {
       if (!getRouteOrder || !pathname) return null;
@@ -123,7 +120,7 @@ export function PageTransition({
       : 'vertical';
 
     if (nextVariant === 'none') {
-      const nextCurrent: Layer = { key: locationLayerKey, location, status: 'current' };
+      const nextCurrent: Layer = { key: location.key, location, status: 'current' };
       nextLayersRef.current = null;
       let cancelled = false;
       queueMicrotask(() => {
@@ -151,7 +148,7 @@ export function PageTransition({
 
     // When using iOS-style stacking, history POP within the same "section" can have equal route order.
     // In that case, prefer treating navigation to an existing layer as a backward (pop) transition.
-    if (nextVariant === 'ios' && layers.some((layer) => layer.key === locationLayerKey)) {
+    if (nextVariant === 'ios' && layers.some((layer) => layer.key === location.key)) {
       nextDirection = 'backward';
     }
 
@@ -182,7 +179,7 @@ export function PageTransition({
         .filter((_, idx) => idx !== resolvedCurrentIndex)
         .map((layer): Layer => ({ ...layer, status: 'stacked' }));
 
-      const nextCurrent: Layer = { key: locationLayerKey, location, status: 'current' };
+      const nextCurrent: Layer = { key: location.key, location, status: 'current' };
 
       if (!previousCurrent) {
         nextLayersRef.current = [nextCurrent];
@@ -198,7 +195,7 @@ export function PageTransition({
           return [...previousStack, exitingLayer, nextCurrent];
         }
 
-        const targetIndex = prev.findIndex((layer) => layer.key === locationLayerKey);
+        const targetIndex = prev.findIndex((layer) => layer.key === location.key);
         if (targetIndex !== -1) {
           const targetStack: Layer[] = prev.slice(0, targetIndex + 1).map((layer, idx): Layer => {
             const isTarget = idx === targetIndex;
@@ -234,7 +231,6 @@ export function PageTransition({
   }, [
     isAnimating,
     location,
-    locationLayerKey,
     currentLayerKey,
     currentLayerPathname,
     getRouteOrder,
@@ -394,52 +390,61 @@ export function PageTransition({
     };
   }, [isAnimating, resolveScrollContainer]);
 
-  return (
-    <div className={`page-transition${isAnimating ? ' page-transition--animating' : ''}`}>
-      {(() => {
-        const currentIndex = layers.findIndex((layer) => layer.status === 'current');
-        const resolvedCurrentIndex = currentIndex === -1 ? layers.length - 1 : currentIndex;
-        const keepStackedIndex = layers
-          .slice(0, resolvedCurrentIndex)
-          .map((layer, index) => ({ layer, index }))
-          .reverse()
-          .find(({ layer }) => layer.status === 'stacked')?.index;
+  const currentIndex = layers.findIndex((layer) => layer.status === 'current');
+  const resolvedCurrentIndex = currentIndex === -1 ? layers.length - 1 : currentIndex;
+  const keepStackedIndex = layers
+    .slice(0, resolvedCurrentIndex)
+    .map((layer, index) => ({ layer, index }))
+    .reverse()
+    .find(({ layer }) => layer.status === 'stacked')?.index;
 
-        return layers.map((layer, index) => {
-          const shouldKeepStacked = layer.status === 'stacked' && index === keepStackedIndex;
-          return (
-            <div
-              key={layer.key}
-              className={[
-                'page-transition__layer',
-                layer.status === 'exiting' ? 'page-transition__layer--exit' : '',
-                layer.status === 'stacked' ? 'page-transition__layer--stacked' : '',
-                shouldKeepStacked ? 'page-transition__layer--stacked-keep' : '',
-              ]
-                .filter(Boolean)
-                .join(' ')}
-              aria-hidden={layer.status !== 'current'}
-              inert={layer.status !== 'current'}
-              ref={
-                layer.status === 'exiting'
-                  ? exitingLayerRef
-                  : layer.status === 'current'
-                    ? currentLayerRef
-                    : undefined
-              }
-            >
-              <PageTransitionLayerContext.Provider
-                value={{
-                  ...PAGE_TRANSITION_LAYER_CONTEXT_VALUES[layer.status],
-                  isAnimating,
-                }}
-              >
-                {render(layer.location)}
-              </PageTransitionLayerContext.Provider>
-            </div>
-          );
-        });
-      })()}
+  const renderedLayers = layers.map((layer, index) => ({
+    layer,
+    index,
+    shouldKeepStacked: layer.status === 'stacked' && index === keepStackedIndex,
+    content: render(layer.location),
+  }));
+  const allLayersEmpty = renderedLayers.every(
+    ({ content }) => content === null || content === undefined || content === false
+  );
+
+  return (
+    <div
+      className={`page-transition${isAnimating ? ' page-transition--animating' : ''}${
+        allLayersEmpty ? ' page-transition--empty' : ''
+      }`}
+    >
+      {renderedLayers.map(({ layer, shouldKeepStacked, content }) => (
+        <div
+          key={layer.key}
+          className={[
+            'page-transition__layer',
+            layer.status === 'exiting' ? 'page-transition__layer--exit' : '',
+            layer.status === 'stacked' ? 'page-transition__layer--stacked' : '',
+            shouldKeepStacked ? 'page-transition__layer--stacked-keep' : '',
+          ]
+            .filter(Boolean)
+            .join(' ')}
+          aria-hidden={layer.status !== 'current'}
+          inert={layer.status !== 'current'}
+          ref={
+            layer.status === 'exiting'
+              ? exitingLayerRef
+              : layer.status === 'current'
+                ? currentLayerRef
+                : undefined
+          }
+        >
+          <PageTransitionLayerContext.Provider
+            value={{
+              ...PAGE_TRANSITION_LAYER_CONTEXT_VALUES[layer.status],
+              isAnimating,
+            }}
+          >
+            {content}
+          </PageTransitionLayerContext.Provider>
+        </div>
+      ))}
     </div>
   );
 }
