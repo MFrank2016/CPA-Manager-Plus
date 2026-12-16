@@ -44,6 +44,16 @@ import {
 import { blockerOf, type ExternalBlocker } from './externalState';
 import { copyToClipboard } from '../utils/clipboard';
 import { FreshExternalBlocker } from './FreshExternalBlocker';
+import {
+  DEFAULT_FRESH_API_KEYS_UI_STATE,
+  FRESH_API_KEYS_PAGE_SIZE_OPTIONS,
+  readFreshApiKeysUiState,
+  writeFreshApiKeysUiState,
+  type FreshApiKeysSortKey,
+  type FreshApiKeysUiState,
+  type FreshApiKeysUsageWindow,
+  type FreshApiKeysViewMode,
+} from './freshApiKeysUiState';
 
 function extractErrorKey(err: PublicApiError, expectedRequestId?: string): Key | null {
   const raw = err.key;
@@ -131,7 +141,7 @@ function isExternalOrSourceBlocker(code?: string): boolean {
   ].includes(code);
 }
 
-type KeySortKey = 'created' | 'recent' | 'calls24h' | 'cost' | 'tokens' | 'name';
+type KeySortKey = FreshApiKeysSortKey;
 
 const KEY_SORT_DEFAULT_DIRECTIONS: Record<KeySortKey, SortDirection> = {
   created: 'desc',
@@ -153,7 +163,7 @@ function usageSummaryResourceForWindow(
   return `api-keys/usage-summary?from_ms=${fromMs}&to_ms=${toMs}`;
 }
 
-const KEY_PAGE_SIZE_OPTIONS = [10, 20, 50] as const;
+const KEY_PAGE_SIZE_OPTIONS = FRESH_API_KEYS_PAGE_SIZE_OPTIONS;
 const AUTO_REFRESH_COOLDOWN_MS = 5_000;
 
 export function FreshApiKeys({
@@ -228,16 +238,17 @@ export function FreshApiKeys({
   } | null>(null);
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<'all' | 'saved' | 'replaced'>('saved');
-  const { effectiveMode: viewMode, setMode: setViewMode } = usePersistedViewMode<
-    'table' | 'cards'
-  >({
-    defaultMode: 'table',
-    validModes: ['table', 'cards'],
-  });
+  const [initialUiState] = useState<FreshApiKeysUiState>(() => readFreshApiKeysUiState());
+  const [storedViewMode, setStoredViewMode] = useState<FreshApiKeysViewMode>(
+    initialUiState.viewMode
+  );
+  const [storedPageSize, setStoredPageSize] = useState<number>(initialUiState.pageSize);
   const [workspaceTab, setWorkspaceTab] = useState<'keys' | 'access'>('keys');
   const [runtimeFilter, setRuntimeFilter] = useState<'all' | 'effective' | 'attention'>('all');
-  const [usageWindow, setUsageWindow] = useState<'24h' | '7d' | '30d'>('24h');
-  const usageWindowRef = useRef<'24h' | '7d' | '30d'>('24h');
+  const [usageWindow, setUsageWindow] = useState<FreshApiKeysUsageWindow>(
+    initialUiState.usageWindow
+  );
+  const usageWindowRef = useRef<FreshApiKeysUsageWindow>(initialUiState.usageWindow);
   usageWindowRef.current = usageWindow;
   const usageReqSeq = useRef(0);
   const latestServerToMsRef = useRef(0);
@@ -246,9 +257,49 @@ export function FreshApiKeys({
   const startupRetryWasVisibleRef = useRef(visible);
   const [usageStartupTick, setUsageStartupTick] = useState(0);
   const [usageReadsInFlight, setUsageReadsInFlight] = useState(0);
-  const [sortBy, setSortBy] = useState<{ key: KeySortKey; direction: SortDirection }>({
-    key: 'created',
-    direction: 'desc',
+  const [sortBy, setSortBy] = useState<FreshApiKeysUiState['sortBy']>(
+    initialUiState.sortBy
+  );
+  const uiStateRef = useRef<FreshApiKeysUiState>(initialUiState);
+  uiStateRef.current = {
+    viewMode: storedViewMode,
+    pageSize: storedPageSize,
+    sortBy,
+    usageWindow,
+  };
+  function persistUiState(patch: Partial<FreshApiKeysUiState>) {
+    const next: FreshApiKeysUiState = {
+      ...uiStateRef.current,
+      ...patch,
+    };
+    uiStateRef.current = next;
+    writeFreshApiKeysUiState(next);
+  }
+  function resetSortByToDefault() {
+    const defaultSortBy = DEFAULT_FRESH_API_KEYS_UI_STATE.sortBy;
+    const nextSortBy: FreshApiKeysUiState['sortBy'] = {
+      key: defaultSortBy.key,
+      direction: defaultSortBy.direction,
+    };
+    setSortBy(nextSortBy);
+    if (
+      uiStateRef.current.sortBy.key !== nextSortBy.key ||
+      uiStateRef.current.sortBy.direction !== nextSortBy.direction
+    ) {
+      persistUiState({ sortBy: nextSortBy });
+    }
+  }
+  const { effectiveMode: viewMode, setMode: setViewMode } = usePersistedViewMode<
+    FreshApiKeysViewMode
+  >({
+    defaultMode: DEFAULT_FRESH_API_KEYS_UI_STATE.viewMode,
+    validModes: ['table', 'cards'],
+    value: storedViewMode,
+    onChange: (nextMode) => {
+      if (nextMode === uiStateRef.current.viewMode) return;
+      setStoredViewMode(nextMode);
+      persistUiState({ viewMode: nextMode });
+    },
   });
   const [detailPending, setDetailPending] = useState(false);
   const detailPendingRef = useRef(false);
@@ -654,8 +705,6 @@ export function FreshApiKeys({
       setRevocationOpen(false);
       setRevocationPreset(null);
       setLatestOperationResult(null);
-      setUsageWindow('24h');
-      usageWindowRef.current = '24h';
       ++usageReqSeq.current;
       latestServerToMsRef.current = 0;
       setUsageReadsInFlight(0);
@@ -2081,7 +2130,17 @@ export function FreshApiKeys({
     endItem,
     pageItems: pagedKeys,
   } = useClientPagination(visibleKeys, {
-    initialPageSize: 20,
+    pageSize: storedPageSize,
+    onPageSizeChange: (nextPageSize) => {
+      if (
+        !(FRESH_API_KEYS_PAGE_SIZE_OPTIONS as readonly number[]).includes(nextPageSize) ||
+        nextPageSize === uiStateRef.current.pageSize
+      ) {
+        return;
+      }
+      setStoredPageSize(nextPageSize);
+      persistUiState({ pageSize: nextPageSize });
+    },
     resetDeps: [search, filter, runtimeFilter, sortBy.key, sortBy.direction],
   });
   const locked =
@@ -2270,18 +2329,29 @@ export function FreshApiKeys({
                     value={sortBy.key}
                     direction={sortBy.direction}
                     onChangeValue={(nextKey) => {
-                      setSortBy((prev) => ({
-                        key: nextKey,
-                        direction:
-                          prev.key === nextKey ? prev.direction : KEY_SORT_DEFAULT_DIRECTIONS[nextKey],
-                      }));
+                      const prev = uiStateRef.current.sortBy;
+                      const nextDirection =
+                        prev.key === nextKey
+                          ? prev.direction
+                          : KEY_SORT_DEFAULT_DIRECTIONS[nextKey];
+                      if (prev.key !== nextKey || prev.direction !== nextDirection) {
+                        const nextSortBy: FreshApiKeysUiState['sortBy'] = {
+                          key: nextKey,
+                          direction: nextDirection,
+                        };
+                        setSortBy(nextSortBy);
+                        persistUiState({ sortBy: nextSortBy });
+                      }
                       setPage(1);
                     }}
                     onToggleDirection={() => {
-                      setSortBy((prev) => ({
+                      const prev = uiStateRef.current.sortBy;
+                      const nextSortBy: FreshApiKeysUiState['sortBy'] = {
                         key: prev.key,
                         direction: prev.direction === 'asc' ? 'desc' : 'asc',
-                      }));
+                      };
+                      setSortBy(nextSortBy);
+                      persistUiState({ sortBy: nextSortBy });
                       setPage(1);
                     }}
                     ariaLabel={`${k('sortLabel')}: ${selectedSortLabel}`}
@@ -2317,7 +2387,7 @@ export function FreshApiKeys({
                         setSearch('');
                         setFilter('saved');
                         setRuntimeFilter('all');
-                        setSortBy({ key: 'created', direction: 'desc' });
+                        resetSortByToDefault();
                         setPage(1);
                       }}
                     >
@@ -2833,6 +2903,7 @@ export function FreshApiKeys({
                 clearUsageStartupRetry(true);
                 usageWindowRef.current = nextWin;
                 setUsageWindow(nextWin);
+                persistUiState({ usageWindow: nextWin });
                 setUsage(null);
                 void refreshUsageSummarySilently(
                   ownerEpoch.current,
@@ -2996,7 +3067,7 @@ export function FreshApiKeys({
                     setSearch('');
                     setFilter(savedCount > 0 ? 'saved' : 'all');
                     setRuntimeFilter('all');
-                    setSortBy({ key: 'created', direction: 'desc' });
+                    resetSortByToDefault();
                     setPage(1);
                   }}
                 >
@@ -3093,7 +3164,7 @@ export function FreshApiKeys({
           key={selected}
           id={selected}
           initialTab={detailIntent?.tab}
-          initialWindow={detailIntent?.window}
+          initialWindow={detailIntent?.window ?? usageWindow}
           initialAction={detailIntent?.action}
           client={client}
           gatewayPending={gatewayPending}
