@@ -120,7 +120,6 @@ interface MonitoringEventsPageState {
 export type MonitoringPresentationSnapshot = Pick<
   UseMonitoringDataReturn,
   | 'summary'
-  | 'coverage'
   | 'timeline'
   | 'timelineGranularity'
   | 'hourlyDistribution'
@@ -139,6 +138,7 @@ export type MonitoringPresentationSnapshot = Pick<
   | 'eventsRetentionLimited'
   | 'eventsTotalCount'
   | 'eventsLoadedCount'
+  | 'coverage'
   | 'lastRefreshedAt'
 >;
 
@@ -218,20 +218,6 @@ export const mergeMonitoringEventsPageItems = (
     0,
     MONITORING_EVENTS_RETENTION_LIMIT
   );
-};
-
-export const resetMonitoringEventsPageCursor = (
-  state: MonitoringEventsPageState
-): MonitoringEventsPageState => {
-  if (state.beforeMs === null && state.beforeId === null && !state.loadingMore) {
-    return state;
-  }
-  return {
-    ...state,
-    beforeMs: null,
-    beforeId: null,
-    loadingMore: false,
-  };
 };
 
 export const withoutMonitoringSnapshotEvents = (
@@ -335,7 +321,9 @@ export function useMonitoringData({
   searchQuery,
   searchApiKeyHash,
   scopeFilters,
-  activeDataTab = 'accounts',
+  activeDataTab = 'realtime',
+  language,
+  suspendAnalytics = false,
 }: UseMonitoringDataParams): UseMonitoringDataReturn {
   const connectionScopeKeyRef = useRef<string | null>(connectionScopeKey ?? null);
   const authFilesLoadedRef = useRef(false);
@@ -390,6 +378,8 @@ export function useMonitoringData({
         return null;
       }
 
+      // A refresh that has not loaded one side yet must not blank the rows an
+      // earlier successful response already provides.
       const replaceAuthFiles = payload.authFilesLoaded || !authFilesLoadedRef.current;
       const replaceChannels = payload.channelsLoaded || !channelsLoadedRef.current;
       if (replaceAuthFiles) setAuthFiles(payload.authFiles);
@@ -471,6 +461,7 @@ export function useMonitoringData({
     () =>
       buildSourceInfoMap({
         geminiApiKeys: config?.geminiApiKeys || [],
+        interactionsApiKeys: config?.interactionsApiKeys || [],
         claudeApiKeys: config?.claudeApiKeys || [],
         codexApiKeys: config?.codexApiKeys || [],
         xaiApiKeys: config?.xaiApiKeys || [],
@@ -492,8 +483,8 @@ export function useMonitoringData({
   }, [channels]);
 
   const apiKeyDisplayMap = useMemo(() => {
-    return buildApiKeyDisplayMap(config?.apiKeys || [], apiKeyAliases || []);
-  }, [apiKeyAliases, config?.apiKeys]);
+    return buildApiKeyDisplayMap(config?.apiKeys || [], apiKeyAliases || [], language);
+  }, [apiKeyAliases, config?.apiKeys, language]);
 
   const analyticsFilters = useMemo(
     () => buildAnalyticsFilters(scopeFilters, authMetaMap, channels),
@@ -555,8 +546,8 @@ export function useMonitoringData({
   );
 
   const analytics = useMonitoringAnalytics({
-    fromMs: analyticsBounds?.startMs,
-    toMs: analyticsBounds?.endMs,
+    fromMs: suspendAnalytics ? undefined : analyticsBounds?.startMs,
+    toMs: suspendAnalytics ? undefined : analyticsBounds?.endMs,
     nowMs: analyticsNowMs,
     dataScopeKey: analyticsScopeKey,
     searchQuery,
@@ -577,8 +568,8 @@ export function useMonitoringData({
     [analyticsBounds, searchApiKeyHash, searchQuery, timeRange]
   );
   const filterSelectorsAnalytics = useMonitoringAnalytics({
-    fromMs: analyticsBounds?.startMs,
-    toMs: analyticsBounds?.endMs,
+    fromMs: suspendAnalytics ? undefined : analyticsBounds?.startMs,
+    toMs: suspendAnalytics ? undefined : analyticsBounds?.endMs,
     nowMs: analyticsNowMs,
     dataScopeKey: filterSelectorsScopeKey,
     searchQuery,
@@ -672,19 +663,6 @@ export function useMonitoringData({
       };
     }
   }, [analytics.error]);
-
-  useEffect(() => {
-    if (activeDataTab !== 'realtime') {
-      let cancelled = false;
-      queueMicrotask(() => {
-        if (cancelled) return;
-        setEventsPageState((previous) => resetMonitoringEventsPageCursor(previous));
-      });
-      return () => {
-        cancelled = true;
-      };
-    }
-  }, [activeDataTab]);
 
   const loadMoreEvents = useCallback(() => {
     if (
@@ -843,10 +821,19 @@ export function useMonitoringData({
             authMetaMap,
             authFileMap,
             sourceInfoMap,
-            channelByAuthIndex
+            channelByAuthIndex,
+            apiKeyDisplayMap
           )
         : buildFailureRows(statsRows),
-    [currentAnalyticsData, authFileMap, authMetaMap, channelByAuthIndex, sourceInfoMap, statsRows]
+    [
+      apiKeyDisplayMap,
+      authFileMap,
+      authMetaMap,
+      channelByAuthIndex,
+      currentAnalyticsData,
+      sourceInfoMap,
+      statsRows,
+    ]
   );
   const accountRows = useMemo(
     () =>
@@ -903,7 +890,9 @@ export function useMonitoringData({
       channels: uniqueOptionValues(rangeFilteredRows.map((row) => row.channel)),
       headerTraceIds: uniqueOptionValues(rangeFilteredRows.map((row) => row.headerTraceId)),
     };
-  }, [apiKeyDisplayMap, rangeFilteredRows]);
+  },
+    [apiKeyDisplayMap, rangeFilteredRows]
+  );
   const analyticsFilterOptions =
     currentFilterSelectorsData?.filter_options ?? currentAnalyticsData?.filter_options;
   const filterOptions = useMemo(() => {
@@ -968,7 +957,6 @@ export function useMonitoringData({
   const computedPresentationSnapshot = useMemo<MonitoringPresentationSnapshot>(
     () => ({
       summary,
-      coverage: currentAnalyticsData?.coverage,
       timeline: timelineData.points,
       timelineGranularity: timelineData.granularity,
       hourlyDistribution,
@@ -987,6 +975,7 @@ export function useMonitoringData({
       eventsRetentionLimited,
       eventsTotalCount: displayEventsTotalCount,
       eventsLoadedCount,
+      coverage: currentAnalyticsData?.coverage,
       lastRefreshedAt: analytics.lastRefreshedAt,
     }),
     [
@@ -1096,7 +1085,6 @@ export function useMonitoringData({
     channels,
     channelsLoaded,
     summary: presentationSnapshot.summary,
-    coverage: presentationSnapshot.coverage,
     metadata,
     statusChips,
     timeline: presentationSnapshot.timeline,
@@ -1110,6 +1098,7 @@ export function useMonitoringData({
     recentFailures: presentationSnapshot.recentFailures,
     accountRows: presentationSnapshot.accountRows,
     apiKeyRows: presentationSnapshot.apiKeyRows,
+    apiKeyDisplayMap,
     filterOptions: presentationSnapshot.filterOptions,
     filteredRows: presentationSnapshot.filteredRows,
     eventsHasMore: presentationSnapshot.eventsHasMore,
@@ -1117,6 +1106,7 @@ export function useMonitoringData({
     eventsRetentionLimited: presentationSnapshot.eventsRetentionLimited,
     eventsTotalCount: presentationSnapshot.eventsTotalCount,
     eventsLoadedCount: presentationSnapshot.eventsLoadedCount,
+    coverage: presentationSnapshot.coverage,
     lastRefreshedAt: presentationSnapshot.lastRefreshedAt,
     isTransitioningScope: analytics.dataStale,
     hasPresentationSnapshot: presentationResolution.hasPresentationSnapshot,

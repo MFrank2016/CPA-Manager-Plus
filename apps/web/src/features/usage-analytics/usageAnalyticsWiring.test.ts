@@ -1,12 +1,13 @@
+import type { TFunction } from 'i18next';
 import { describe, expect, it } from 'vitest';
 import en from '@/i18n/locales/en.json';
 import ru from '@/i18n/locales/ru.json';
 import zhCN from '@/i18n/locales/zh-CN.json';
 import zhTW from '@/i18n/locales/zh-TW.json';
 import layoutSource from '@/components/layout/MainLayout.tsx?raw';
+import { buildCanonicalNavModel, type NavSidebarIconSet } from '@/components/layout/navRegistry';
 import routesSource from '@/router/MainRoutes.tsx?raw';
 import pageSource from './UsageAnalyticsPage.tsx?raw';
-
 const getPath = (value: unknown, keyPath: string) =>
   keyPath.split('.').reduce<unknown>((current, key) => {
     if (!current || typeof current !== 'object') return undefined;
@@ -307,6 +308,8 @@ const usageAnalyticsKeys = [
   'usage_analytics.weekday_thu',
   'usage_analytics.weekday_fri',
   'usage_analytics.weekday_sat',
+  'usage_analytics.monitoring_paused_title',
+  'usage_analytics.monitoring_paused_body',
 ];
 
 const usageAnalyticsPageImport = `import { UsageAnalyticsPage } from '${[
@@ -325,43 +328,92 @@ describe('usage analytics app wiring', () => {
     );
 
     expect(usageRouteIndex).toBeGreaterThanOrEqual(0);
-    expect(usageRouteSource).toContain('<FeatureGate feature="requestMonitoring">');
+    expect(usageRouteSource).toContain('<MonitoringGate>');
     expect(usageRouteSource).toContain('<UsageAnalyticsPage />');
     expect(routesSource.indexOf("path: '/usage-analytics'")).toBeLessThan(
       routesSource.indexOf("path: '/monitoring'")
     );
   });
 
-  it('places Usage Analytics in the top-level sidebar between dashboard and monitoring when monitoring is available', () => {
-    const dashboardIndex = layoutSource.indexOf('const dashboardNavItem: NavItem = {');
-    const usageIndex = layoutSource.indexOf(
-      '...(usageAnalyticsNavItem ? [usageAnalyticsNavItem] : [])'
+  it('places Usage Analytics with request monitoring in the monitoring and analytics group', () => {
+    const stubIcons: NavSidebarIconSet = {
+      dashboard: null,
+      resources: null,
+      clients: null,
+      observe: null,
+      aiProviders: null,
+      authFiles: null,
+      oauth: null,
+      usageAnalytics: null,
+      monitoring: null,
+      plugins: null,
+      config: null,
+      logs: null,
+      system: null,
+      pinned: null,
+    };
+    const stubT = ((key: string) => key) as unknown as TFunction;
+
+    const enabled = buildCanonicalNavModel({
+      t: stubT,
+      icons: stubIcons,
+      featureAvailability: { requestMonitoringAvailable: true, modelPricesAvailable: true },
+      hasHostRoutes: true,
+      pluginControlMenuVisible: false,
+      pluginResources: [],
+      apiBase: '',
+      renderPluginIcon: () => null,
+    });
+    const observe = enabled.canonicalSections.find((section) => section.id === 'observe');
+    expect(observe).toBeDefined();
+    const observePaths = observe!.items.map((item) => item.path);
+    expect(observePaths.indexOf('/monitoring')).toBeGreaterThanOrEqual(0);
+    expect(observePaths.indexOf('/usage-analytics')).toBeGreaterThan(
+      observePaths.indexOf('/monitoring')
     );
-    const monitoringIndex = layoutSource.indexOf(
-      '...(monitoringNavItem ? [monitoringNavItem] : [])'
+    expect(observe!.items.find((item) => item.path === '/usage-analytics')?.label).toBe(
+      'nav.usage_analytics'
     );
 
-    expect(layoutSource).toContain(
-      'const usageAnalyticsNavItem = featureAvailability.requestMonitoringAvailable'
-    );
-    expect(layoutSource).toContain("path: '/usage-analytics'");
-    expect(layoutSource).toContain("label: t('nav.usage_analytics')");
-    expect(dashboardIndex).toBeGreaterThanOrEqual(0);
-    expect(usageIndex).toBeGreaterThan(dashboardIndex);
-    expect(monitoringIndex).toBeGreaterThan(usageIndex);
+    const paused = buildCanonicalNavModel({
+      t: stubT,
+      icons: stubIcons,
+      featureAvailability: {
+        requestMonitoringAvailable: false,
+        modelPricesAvailable: true,
+        reason: 'monitoring_disabled',
+      },
+      hasHostRoutes: true,
+      pluginControlMenuVisible: false,
+      pluginResources: [],
+      apiBase: '',
+      renderPluginIcon: () => null,
+    });
+    expect(paused.canonicalItems.map((item) => item.path)).toContain('/monitoring');
+    expect(paused.canonicalItems.map((item) => item.path)).toContain('/usage-analytics');
+
+    const disabled = buildCanonicalNavModel({
+      t: stubT,
+      icons: stubIcons,
+      featureAvailability: { requestMonitoringAvailable: false, modelPricesAvailable: false },
+      hasHostRoutes: true,
+      pluginControlMenuVisible: false,
+      pluginResources: [],
+      apiBase: '',
+      renderPluginIcon: () => null,
+    });
+    expect(disabled.canonicalItems.map((item) => item.path)).not.toContain('/usage-analytics');
   });
 
   it('renders full sidebar labels when the sidebar is expanded', () => {
-    expect(layoutSource).toContain(
-      '{showSidebarLabels && <span className="nav-label">{item.label}</span>}'
-    );
+    expect(layoutSource).toContain('(showSidebarLabels || inFlyout)');
     expect(layoutSource).not.toContain('item.shortLabel ?? item.label');
   });
 
   it('keeps long English sidebar labels concise', () => {
-    expect(en.nav.monitoring_center).toBe('Request Monitor');
+    expect(en.nav.monitoring_center).toBe('Live Monitor');
     expect(en.nav.plugins).toBe('Plugins');
-    expect(en.nav.accounts).toBe('Credential Management');
+    expect(en.nav.accounts).toBe('Credentials');
     expect(en.nav).not.toHaveProperty('codex_inspection');
   });
 

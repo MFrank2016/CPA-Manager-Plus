@@ -19,9 +19,15 @@ vi.mock('./client', () => ({
     headers: { Authorization: `Bearer ${scope.managementKey}` },
     cpampScopedRequest: true,
   }),
+  createScopedV8ApiRequestConfig: (scope: { apiBase: string; managementKey: string }) => ({
+    baseURL: `${scope.apiBase.replace(/\/+$/, '')}/v8/management`,
+    headers: { Authorization: `Bearer ${scope.managementKey}` },
+    cpampScopedRequest: true,
+    cpampV8Namespace: true,
+  }),
 }));
 
-import { oauthApi } from './oauth';
+import { captureSiwcBindingApi, oauthApi } from './oauth';
 
 beforeEach(() => {
   mocks.get.mockReset();
@@ -87,52 +93,103 @@ describe('oauthApi', () => {
     );
   });
 
-  it('starts Devin OAuth with is_webui flag', async () => {
-    mocks.get.mockResolvedValue({ url: 'https://auth.example/devin', state: 'state-devin-1' });
+  it('passes is_webui=true for devin and omits it for kimi-ai and meta', async () => {
+    mocks.get.mockResolvedValue({ url: 'https://auth.example/provider', state: 'st' });
 
     await oauthApi.startAuth('devin');
+    await oauthApi.startAuth('kimi-ai');
+    await oauthApi.startAuth('meta');
 
-    expect(mocks.get).toHaveBeenCalledWith('/devin-auth-url', {
+    expect(mocks.get).toHaveBeenNthCalledWith(1, '/devin-auth-url', {
       params: { is_webui: true },
     });
-  });
-
-  it('cancels an active OAuth session using DELETE /oauth-session with captured scope', async () => {
-    const requestScope = {
-      apiBase: 'http://cpa.example:8317',
-      managementKey: 'cpa-key-1',
-    };
-    const scopedConfig = {
-      baseURL: 'http://cpa.example:8317/v0/management',
-      headers: { Authorization: 'Bearer cpa-key-1' },
-      cpampScopedRequest: true,
-    };
-    mocks.delete.mockResolvedValue({ status: 'ok', cancelled: true });
-
-    const result = await oauthApi.cancelSession('state-devin-1', requestScope);
-
-    expect(mocks.delete).toHaveBeenCalledWith('/oauth-session', {
-      ...scopedConfig,
-      params: { state: 'state-devin-1' },
-    });
-    expect(result).toEqual({ status: 'ok', cancelled: true });
-  });
-
-  it('starts Meta OAuth without is_webui flag and preserves device flow fields', async () => {
-    const metaResponse = {
-      url: 'https://auth.example/device',
-      state: 'state-meta-1',
-      user_code: 'ABCD-EFGH',
-      flow: 'device',
-      expires_in: 600,
-    };
-    mocks.get.mockResolvedValue(metaResponse);
-
-    const result = await oauthApi.startAuth('meta');
-
-    expect(mocks.get).toHaveBeenCalledWith('/meta-auth-url', {
+    expect(mocks.get).toHaveBeenNthCalledWith(2, '/kimi-ai-auth-url', {
       params: undefined,
     });
-    expect(result).toEqual(metaResponse);
+    expect(mocks.get).toHaveBeenNthCalledWith(3, '/meta-auth-url', {
+      params: undefined,
+    });
+  });
+
+  it('forwards AbortSignal and cancels an active OAuth session', async () => {
+    const requestScope = {
+      apiBase: 'http://old-cpa.local:8317',
+      managementKey: 'old-cpa-key',
+    };
+    const controller = new AbortController();
+    mocks.delete.mockResolvedValue({ status: 'ok', cancelled: true });
+
+    await oauthApi.cancelSession('state-9', requestScope, controller.signal);
+
+    expect(mocks.delete).toHaveBeenCalledWith('/oauth-session', {
+      baseURL: 'http://old-cpa.local:8317/v0/management',
+      headers: { Authorization: 'Bearer old-cpa-key' },
+      cpampScopedRequest: true,
+      params: { state: 'state-9' },
+      signal: controller.signal,
+    });
+  });
+
+  it('routes v8 SIWC bind, status, callback, and cancel calls through v8 namespace and captured scope', async () => {
+    const controller = new AbortController();
+    const scope = {
+      apiBase: 'http://cpa-v8.local:8317',
+      managementKey: 'v8-secret',
+    };
+
+    mocks.post.mockResolvedValueOnce({ url: 'https://auth.openai.com/siwc', state: 'st_siwc_1', flow: 'siwc_bind', expires_in: 300 });
+    mocks.get.mockResolvedValueOnce({ status: 'wait' });
+    mocks.post.mockResolvedValueOnce({ status: 'ok' });
+    mocks.delete.mockResolvedValueOnce({ status: 'ok', cancelled: true });
+
+    const scopedApi = captureSiwcBindingApi(scope);
+    await scopedApi.start('codex-alice.json', controller.signal);
+    await scopedApi.getStatus('st_siwc_1', controller.signal);
+    await scopedApi.submitCallback(
+      'codex',
+      'http://127.0.0.1:1455/auth/callback?state=st_siwc_1&code=abc&client_id=cid',
+      controller.signal
+    );
+    await scopedApi.cancelSession('st_siwc_1', controller.signal);
+
+    const expectedScoped = {
+      baseURL: 'http://cpa-v8.local:8317/v8/management',
+      headers: { Authorization: 'Bearer v8-secret' },
+      cpampScopedRequest: true,
+      cpampV8Namespace: true,
+      signal: controller.signal,
+    };
+    expect(mocks.post).toHaveBeenNthCalledWith(
+      1,
+      '/oauth/siwc/bind',
+      { name: 'codex-alice.json' },
+      expectedScoped
+    );
+    expect(mocks.get).toHaveBeenCalledWith('/oauth/status', {
+      ...expectedScoped,
+      params: { state: 'st_siwc_1' },
+    });
+    expect(mocks.post).toHaveBeenNthCalledWith(
+      2,
+      '/oauth/callback',
+      {
+        provider: 'codex',
+        redirect_url: 'http://127.0.0.1:1455/auth/callback?state=st_siwc_1&code=abc&client_id=cid',
+      },
+      expectedScoped
+    );
+    expect(mocks.delete).toHaveBeenCalledWith('/oauth/session', {
+      ...expectedScoped,
+      params: { state: 'st_siwc_1' },
+    });
+
+    // Unscoped calls use cpampV8Namespace without scoped headers
+    mocks.post.mockResolvedValueOnce({ url: 'https://auth.openai.com/siwc', state: 'st_siwc_2' });
+    await oauthApi.startSiwcBind('codex-bob.json');
+    expect(mocks.post).toHaveBeenLastCalledWith(
+      '/oauth/siwc/bind',
+      { name: 'codex-bob.json' },
+      { cpampV8Namespace: true }
+    );
   });
 });

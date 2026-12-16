@@ -24,6 +24,7 @@ export interface PluginMetadata {
   githubRepository: string;
   logo: string;
   configFields: PluginConfigField[];
+  credentialProvider?: string;
 }
 
 export interface PluginMenu {
@@ -32,9 +33,22 @@ export interface PluginMenu {
   description: string;
 }
 
+export interface PluginOAuthProviderEntry {
+  identifier: string;
+  name?: string;
+  logo?: string;
+  credentialProvider?: string;
+}
+
 export interface PluginListEntry {
   id: string;
   oauthProvider?: string;
+  oauthProviders?: string[];
+  oauthProviderEntries?: PluginOAuthProviderEntry[];
+  oauthProviderExplicitlyEmpty?: boolean;
+  credentialProvider?: string;
+  credentialProviders?: string[];
+  quotaProvider?: string;
   path: string;
   configured: boolean;
   registered: boolean;

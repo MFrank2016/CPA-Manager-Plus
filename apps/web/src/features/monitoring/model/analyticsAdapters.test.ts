@@ -4,8 +4,12 @@ import type {
   MonitoringAnalyticsEventRow,
 } from '@/services/api/usageService';
 import { buildSourceInfoMap } from '@/utils/sourceResolver';
+import { sha256Hex } from '@/utils/apiKeyHash';
+import { resolveAccountDisplayText } from '../accountOverviewState';
 import {
   buildAnalyticsFilters,
+  buildAccountRowsFromAnalytics,
+  buildApiKeyRowsFromAnalytics,
   buildMonitoringAccountFilterValue,
   buildChannelRowsFromAnalytics,
   buildFailureRowsFromAnalytics,
@@ -81,20 +85,15 @@ describe('buildUsageDetailsFromAnalyticsEvents', () => {
     });
   });
 
-  it('maps request metadata fields including response_model, session_id, parent_session_id, access_token_sha256, generate, and stream', () => {
+  it('maps response model into realtime usage details', () => {
     const events: MonitoringAnalyticsEventRow[] = [
       {
-        event_hash: 'event-metadata',
-        timestamp_ms: 1714000000000,
-        model: 'gpt-4o',
-        requested_model: 'gpt-4o',
-        resolved_model: 'gpt-4o-2024-08-06',
-        response_model: 'gpt-4o-mini',
-        session_id: 'sess-123',
-        parent_session_id: 'parent-sess-456',
-        access_token_sha256: 'sha256-token-abc',
-        generate: true,
-        stream: false,
+        event_hash: 'event-response-model',
+        timestamp_ms: Date.UTC(2026, 11, 12, 1, 2, 3),
+        model: 'gemini-4-neon-high',
+        requested_model: 'gemini-4-neon-high',
+        resolved_model: 'gemini-4-neon-high',
+        response_model: 'gemini-4-neon',
         endpoint: 'POST /v1/chat/completions',
         method: 'POST',
         path: '/v1/chat/completions',
@@ -104,32 +103,23 @@ describe('buildUsageDetailsFromAnalyticsEvents', () => {
         api_key_hash: '',
         account_snapshot: '',
         auth_label_snapshot: '',
-        auth_provider_snapshot: '',
-        input_tokens: 10,
-        output_tokens: 5,
+        auth_provider_snapshot: 'antigravity',
+        reasoning_effort: 'high',
+        input_tokens: 1,
+        output_tokens: 1,
         cached_tokens: 0,
         cache_read_tokens: 0,
         cache_creation_tokens: 0,
         reasoning_tokens: 0,
-        total_tokens: 15,
-        latency_ms: 100,
-        ttft_ms: 50,
+        total_tokens: 2,
+        latency_ms: null,
         failed: false,
-        fail_status_code: 0,
-        fail_summary: '',
       },
     ];
 
-    const details = buildUsageDetailsFromAnalyticsEvents(events);
-
-    expect(details[0]).toMatchObject({
-      __responseModel: 'gpt-4o-mini',
-      response_model: 'gpt-4o-mini',
-      session_id: 'sess-123',
-      parent_session_id: 'parent-sess-456',
-      access_token_sha256: 'sha256-token-abc',
-      generate: true,
-      stream: false,
+    expect(buildUsageDetailsFromAnalyticsEvents(events)[0]).toMatchObject({
+      __responseModel: 'gemini-4-neon',
+      response_model: 'gemini-4-neon',
     });
   });
 
@@ -300,47 +290,74 @@ describe('buildAnalyticsFilters', () => {
     });
   });
 
-  it('passes scopeFilters.provider directly without expanding through authMetaMap', () => {
-    const sharedAuthMetaMap = new Map([
-      [
-        'shared-auth',
-        {
-          authIndex: 'shared-auth',
-          label: 'Shared Auth',
-          account: 'shared@example.com',
-          provider: 'codex',
-          status: 'active',
-          disabled: false,
-          unavailable: false,
-          runtimeOnly: false,
-          planType: 'pro',
-          updatedAt: '',
-        },
-      ],
-    ]);
+  it('maps provider filters directly to backend providers without auth-metadata expansion', () => {
+    const filters = buildAnalyticsFilters(
+      {
+        provider: 'legacy-provider',
+      },
+      new Map([
+        [
+          'auth-stale',
+          {
+            authIndex: 'auth-stale',
+            provider: 'legacy-provider',
+            label: 'Stale Auth',
+            account: 'stale@example.com',
+            status: 'active',
+            disabled: false,
+            unavailable: false,
+            runtimeOnly: false,
+            planType: 'pro',
+            updatedAt: '',
+          },
+        ],
+      ]),
+      []
+    );
 
+    expect(filters).toEqual({
+      providers: ['legacy-provider'],
+    });
+  });
+
+  it('intersects provider and unresolved channel filters case-insensitively instead of appending', () => {
     expect(
       buildAnalyticsFilters(
         {
-          provider: 'legacy-provider',
+          provider: 'codex',
+          channel: 'Codex',
         },
         new Map(),
         []
       )
     ).toEqual({
-      providers: ['legacy-provider'],
+      providers: ['codex'],
+    });
+
+    expect(
+      buildAnalyticsFilters(
+        {
+          provider: 'Codex',
+          channel: 'codex',
+        },
+        new Map(),
+        []
+      )
+    ).toEqual({
+      providers: ['Codex'],
     });
 
     expect(
       buildAnalyticsFilters(
         {
           provider: 'codex',
+          channel: 'antigravity',
         },
-        sharedAuthMetaMap,
+        new Map(),
         []
       )
     ).toEqual({
-      providers: ['codex'],
+      providers: ['__no_matching_filter_value__'],
     });
   });
 
@@ -486,28 +503,6 @@ describe('buildAnalyticsFilters', () => {
       )
     ).toEqual({
       accounts: ['same@example.com'],
-      providers: ['__no_matching_filter_value__'],
-    });
-  });
-
-  it('intersects provider with unresolved channel case-insensitively without widening or duplicating', () => {
-    expect(
-      buildAnalyticsFilters(
-        { provider: 'Codex', channel: 'codex' },
-        new Map(),
-        []
-      )
-    ).toEqual({
-      providers: ['Codex'],
-    });
-
-    expect(
-      buildAnalyticsFilters(
-        { provider: 'Codex', channel: 'antigravity' },
-        new Map(),
-        []
-      )
-    ).toEqual({
       providers: ['__no_matching_filter_value__'],
     });
   });
@@ -1024,5 +1019,320 @@ describe('analytics failure source display', () => {
     expect(rows[0].label).toBe('Team Auth');
     expect(rows[0].channel).toBe('Production Relay');
     expect(rows[0].label).not.toBe('source-hash');
+  });
+  it('preserves v2 displayName and revoked state in analytics apiKeyRows without setting copyValue', () => {
+    const displayMap = new Map([
+      [
+        'hash-old',
+        {
+          label: 'Production',
+          masked: 'cpamp_sk_…old1',
+          displayName: 'Production (cpamp_sk_…old1) · Revoked',
+          apiKeyId: 'key_prod',
+          maskedPreview: 'cpamp_sk_…old1',
+          lifecycle: 'superseded',
+          isRevoked: true,
+        },
+      ],
+    ]);
+    const options = buildFilterOptionsFromAnalytics(
+      { api_key_hashes: ['hash-old'] },
+      new Map(),
+      new Map(),
+      buildSourceInfoMap({}),
+      new Map(),
+      displayMap
+    );
+    expect(options.apiKeyRows[0]).toMatchObject({
+      apiKeyHash: 'hash-old',
+      apiKeyLabel: 'Production',
+      apiKeyMasked: 'cpamp_sk_…old1',
+      apiKeyDisplayName: 'Production (cpamp_sk_…old1) · Revoked',
+      apiKeyIsRevoked: true,
+      apiKeyCopyValue: undefined,
+    });
+  });
+
+  it('propagates rotated and missing lifecycles in buildApiKeyRowsFromAnalytics and buildFilterOptionsFromAnalytics', () => {
+    const displayMap = new Map([
+      [
+        'hash-rot',
+        {
+          label: 'Production',
+          masked: 'cpamp_sk_…old2',
+          displayName: 'Production (cpamp_sk_…old2) · Rotated',
+          apiKeyId: 'key_prod',
+          maskedPreview: 'cpamp_sk_…old2',
+          lifecycle: 'rotated',
+          isRotated: true,
+        },
+      ],
+      [
+        'hash-miss',
+        {
+          label: 'Staged Only',
+          masked: 'cpamp_sk_…stgd',
+          displayName: 'Staged Only (cpamp_sk_…stgd)',
+          apiKeyId: 'key_staged',
+          maskedPreview: 'cpamp_sk_…stgd',
+          lifecycle: 'missing',
+        },
+      ],
+    ]);
+    const summaryRows = buildApiKeyRowsFromAnalytics(
+      [
+        {
+          id: 'hash-rot',
+          api_key_hash: 'hash-rot',
+          calls: 5,
+          success_calls: 5,
+          failure_calls: 0,
+          success_rate: 1,
+          input_tokens: 10,
+          output_tokens: 10,
+          cached_tokens: 0,
+          cache_read_tokens: 0,
+          cache_creation_tokens: 0,
+          total_tokens: 20,
+          cost: 0.1,
+          average_latency_ms: null,
+          last_seen_ms: 200,
+        },
+        {
+          id: 'hash-miss',
+          api_key_hash: 'hash-miss',
+          calls: 1,
+          success_calls: 1,
+          failure_calls: 0,
+          success_rate: 1,
+          input_tokens: 2,
+          output_tokens: 2,
+          cached_tokens: 0,
+          cache_read_tokens: 0,
+          cache_creation_tokens: 0,
+          total_tokens: 4,
+          cost: 0.01,
+          average_latency_ms: null,
+          last_seen_ms: 100,
+        },
+      ],
+      new Map(),
+      new Map(),
+      buildSourceInfoMap({}),
+      new Map(),
+      displayMap
+    );
+    expect(summaryRows[0]).toMatchObject({
+      apiKeyHash: 'hash-rot',
+      apiKeyIsRotated: true,
+      apiKeyLifecycle: 'rotated',
+    });
+    expect(summaryRows[1]).toMatchObject({
+      apiKeyHash: 'hash-miss',
+      apiKeyLifecycle: 'missing',
+    });
+
+    const filterOptions = buildFilterOptionsFromAnalytics(
+      { api_key_hashes: ['hash-rot', 'hash-miss'] },
+      new Map(),
+      new Map(),
+      buildSourceInfoMap({}),
+      new Map(),
+      displayMap
+    );
+    expect(filterOptions.apiKeyRows.find((r) => r.apiKeyHash === 'hash-rot')).toMatchObject({
+      apiKeyIsRotated: true,
+      apiKeyLifecycle: 'rotated',
+    });
+    expect(filterOptions.apiKeyRows.find((r) => r.apiKeyHash === 'hash-miss')).toMatchObject({
+      apiKeyLifecycle: 'missing',
+    });
+  });
+
+  it('resolves analytics account rows with h:<sha256> sources to final display text without opaque snapshot shadowing (#781)', () => {
+    const singleApiKey = 'sk-proj-analytics-codex-pool-key-1234567890';
+    const singleHashedKey = sha256Hex(singleApiKey);
+    const multiKeyOne = 'sk-proj-analytics-multi-one-11111111aaaa';
+    const multiKeyTwo = 'sk-proj-analytics-multi-two-22222222bbbb';
+    const multiHashedKeyOne = sha256Hex(multiKeyOne);
+    const unconfiguredHash = `h:${'fedcba9876543210'.repeat(4)}`;
+
+    const sourceInfoMap = buildSourceInfoMap({
+      codexApiKeys: [
+        {
+          name: 'Codex Primary Relay',
+          prefix: 'shared-codex',
+          apiKey: singleApiKey,
+          baseUrl: 'https://relay.example.com/v1',
+          authIndex: 'live-single-idx',
+        },
+        {
+          apiKey: multiKeyOne,
+          baseUrl: 'https://multi-pool.example/v1',
+          authIndex: 'live-multi-1',
+        },
+        {
+          apiKey: multiKeyTwo,
+          baseUrl: 'https://multi-pool.example/v1',
+          authIndex: 'live-multi-2',
+        },
+      ],
+    });
+
+    const rows = buildAccountRowsFromAnalytics(
+      [
+        {
+          id: 'configured-opaque-snapshot',
+          account_snapshot: `h:${'0123456789abcdef'.repeat(4)}`,
+          auth_label_snapshot: 'k:0123456789abcdef',
+          auth_provider_snapshot: 'codex',
+          auth_indices: ['stale-auth-idx'],
+          sources: [`h:${singleHashedKey}`],
+          source_hashes: [singleHashedKey],
+          calls: 5,
+          success_calls: 5,
+          failure_calls: 0,
+          success_rate: 1,
+          input_tokens: 100,
+          output_tokens: 50,
+          cached_tokens: 0,
+          cache_read_tokens: 0,
+          cache_creation_tokens: 0,
+          total_tokens: 150,
+          cost: 0.05,
+          average_latency_ms: 100,
+          last_seen_ms: 500,
+          models: [],
+        },
+        {
+          id: 'multi-key-opaque-snapshot',
+          account_snapshot: 'm:sk-p...aaaa',
+          auth_label_snapshot: 'm:sk-p...aaaa',
+          auth_provider_snapshot: 'codex',
+          auth_indices: [],
+          sources: [`h:${multiHashedKeyOne}`],
+          source_hashes: [multiHashedKeyOne],
+          calls: 4,
+          success_calls: 4,
+          failure_calls: 0,
+          success_rate: 1,
+          input_tokens: 80,
+          output_tokens: 40,
+          cached_tokens: 0,
+          cache_read_tokens: 0,
+          cache_creation_tokens: 0,
+          total_tokens: 120,
+          cost: 0.04,
+          average_latency_ms: 90,
+          last_seen_ms: 400,
+          models: [],
+        },
+        {
+          id: 'unconfigured-with-channel',
+          account_snapshot: '',
+          auth_label_snapshot: '',
+          auth_provider_snapshot: 'codex',
+          auth_indices: ['auth-1'],
+          sources: [unconfiguredHash],
+          source_hashes: ['fedcba9876543210'.repeat(4)],
+          calls: 3,
+          success_calls: 3,
+          failure_calls: 0,
+          success_rate: 1,
+          input_tokens: 60,
+          output_tokens: 30,
+          cached_tokens: 0,
+          cache_read_tokens: 0,
+          cache_creation_tokens: 0,
+          total_tokens: 90,
+          cost: 0.03,
+          average_latency_ms: 80,
+          last_seen_ms: 300,
+          models: [],
+        },
+        {
+          id: 'unconfigured-provider-only',
+          account_snapshot: '',
+          auth_label_snapshot: '',
+          auth_provider_snapshot: 'codex',
+          auth_indices: [],
+          sources: [unconfiguredHash],
+          source_hashes: ['fedcba9876543210'.repeat(4)],
+          calls: 2,
+          success_calls: 2,
+          failure_calls: 0,
+          success_rate: 1,
+          input_tokens: 40,
+          output_tokens: 20,
+          cached_tokens: 0,
+          cache_read_tokens: 0,
+          cache_creation_tokens: 0,
+          total_tokens: 60,
+          cost: 0.02,
+          average_latency_ms: 70,
+          last_seen_ms: 200,
+          models: [],
+        },
+        {
+          id: 'rotated-human-snapshot',
+          account_snapshot: 'Legacy Dedicated Relay',
+          auth_label_snapshot: 'Legacy Dedicated Relay',
+          auth_provider_snapshot: 'codex',
+          auth_indices: ['rotated-idx'],
+          sources: ['t:shared-codex'],
+          source_hashes: [],
+          calls: 1,
+          success_calls: 1,
+          failure_calls: 0,
+          success_rate: 1,
+          input_tokens: 20,
+          output_tokens: 10,
+          cached_tokens: 0,
+          cache_read_tokens: 0,
+          cache_creation_tokens: 0,
+          total_tokens: 30,
+          cost: 0.01,
+          average_latency_ms: 60,
+          last_seen_ms: 100,
+          models: [],
+        },
+      ],
+      new Map(),
+      new Map(),
+      sourceInfoMap,
+      channelByAuthIndex
+    );
+
+    const byId = new Map(rows.map((row) => [row.id, row]));
+
+    expect(resolveAccountDisplayText(byId.get('configured-opaque-snapshot')!, 'masked')).toMatchObject({
+      primary: 'Codex Primary Relay',
+      secondary: 'codex',
+      fullAccount: 'Codex Primary Relay',
+    });
+    expect(resolveAccountDisplayText(byId.get('configured-opaque-snapshot')!, 'full')).toMatchObject({
+      primary: 'Codex Primary Relay',
+      secondary: 'codex',
+    });
+
+    expect(resolveAccountDisplayText(byId.get('multi-key-opaque-snapshot')!, 'masked')).toMatchObject({
+      primary: 'multi-pool.example #1',
+      secondary: 'codex',
+    });
+
+    expect(resolveAccountDisplayText(byId.get('unconfigured-with-channel')!, 'masked')).toMatchObject({
+      primary: 'Production Relay',
+      secondary: unconfiguredHash,
+    });
+
+    expect(resolveAccountDisplayText(byId.get('unconfigured-provider-only')!, 'masked')).toMatchObject({
+      primary: 'codex',
+      secondary: unconfiguredHash,
+    });
+
+    expect(resolveAccountDisplayText(byId.get('rotated-human-snapshot')!, 'masked')).toMatchObject({
+      primary: 'Legacy Dedicated Relay',
+      secondary: 'codex',
+    });
   });
 });

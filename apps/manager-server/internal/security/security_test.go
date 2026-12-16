@@ -4,8 +4,11 @@ import (
 	"encoding/base64"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 )
 
 func TestAdminCredentialVerifiesOnlyAdminKey(t *testing.T) {
@@ -35,6 +38,49 @@ func TestAdminCredentialStillAcceptsLegacyAdminKeyPrefix(t *testing.T) {
 	}
 	if !VerifyAdminKey(credential, adminKey) {
 		t.Fatal("legacy admin key did not verify")
+	}
+}
+
+func TestAdminCredentialStructureMatchesAuthentication(t *testing.T) {
+	const key = "cpamp_structure_test"
+	current, err := NewAdminCredential(key, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name   string
+		change func(*model.AdminCredential)
+		valid  bool
+	}{
+		{"current", func(*model.AdminCredential) {}, true},
+		{"legacy zero iterations", func(c *model.AdminCredential) { c.Iterations = 0 }, true},
+		{"legacy negative iterations", func(c *model.AdminCredential) { c.Iterations = -1 }, true},
+		{"legacy PBKDF2", func(c *model.AdminCredential) {
+			c.Iterations = 1000
+			salt, _ := base64.RawStdEncoding.DecodeString(c.Salt)
+			digest, err := hashAdminKey(key, salt, c.Iterations)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.KeyHash = base64.RawStdEncoding.EncodeToString(digest)
+		}, true},
+		{"unsupported version", func(c *model.AdminCredential) { c.Version = 2 }, false},
+		{"missing version", func(c *model.AdminCredential) { c.Version = 0 }, false},
+		{"empty salt", func(c *model.AdminCredential) { c.Salt = "" }, false},
+		{"invalid salt", func(c *model.AdminCredential) { c.Salt = "secret!" }, false},
+		{"whitespace salt", func(c *model.AdminCredential) { c.Salt = " " + c.Salt }, false},
+		{"short digest", func(c *model.AdminCredential) { c.KeyHash = "a2V5" }, false},
+		{"long digest", func(c *model.AdminCredential) { c.KeyHash = base64.RawStdEncoding.EncodeToString(make([]byte, 33)) }, false},
+		{"invalid digest", func(c *model.AdminCredential) { c.KeyHash = "secret!" }, false},
+		{"whitespace digest", func(c *model.AdminCredential) { c.KeyHash += " " }, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			credential := current
+			test.change(&credential)
+			if IsValidAdminCredential(credential) != test.valid || VerifyAdminKey(credential, key) != test.valid {
+				t.Fatalf("structural/real authentication disagreement; want valid=%v", test.valid)
+			}
+		})
 	}
 }
 
@@ -278,7 +324,7 @@ func TestLoadOrCreateDataKeyCreatesStableRestrictedFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat data key: %v", err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Fatalf("data key permissions = %o, want 600", info.Mode().Perm())
 	}
 
@@ -288,6 +334,47 @@ func TestLoadOrCreateDataKeyCreatesStableRestrictedFile(t *testing.T) {
 	}
 	if created || string(second) != string(first) {
 		t.Fatalf("second created=%v key stable=%v", created, string(second) == string(first))
+	}
+}
+
+func TestLoadOrCreateDataKeyTightensExistingPermissiveFile(t *testing.T) {
+	keyPath := filepath.Join(t.TempDir(), "data.key")
+	rawKey := []byte("0123456789abcdef0123456789abcdef")
+	encoded := base64.RawStdEncoding.EncodeToString(rawKey) + "\n"
+	if err := os.WriteFile(keyPath, []byte(encoded), 0o644); err != nil {
+		t.Fatalf("seed permissive data.key: %v", err)
+	}
+	if err := os.Chmod(keyPath, 0o644); err != nil {
+		t.Fatalf("chmod 0644 data.key: %v", err)
+	}
+
+	// Read-only LoadExistingDataKey must not mutate permissions.
+	if _, err := LoadExistingDataKey("", keyPath); err != nil {
+		t.Fatalf("LoadExistingDataKey: %v", err)
+	}
+	infoBefore, err := os.Stat(keyPath)
+	if err != nil {
+		t.Fatalf("stat data key after LoadExistingDataKey: %v", err)
+	}
+	if runtime.GOOS != "windows" && infoBefore.Mode().Perm() != 0o644 {
+		t.Fatalf("mode after LoadExistingDataKey = %#04o, want 0644", infoBefore.Mode().Perm())
+	}
+
+	loaded, created, err := LoadOrCreateDataKey("", keyPath)
+	if err != nil {
+		t.Fatalf("LoadOrCreateDataKey on existing 0644 file: %v", err)
+	}
+	if created || string(loaded) != string(rawKey) {
+		t.Fatalf("created=%v loaded=%x, want false / %x", created, loaded, rawKey)
+	}
+	infoAfter, err := os.Stat(keyPath)
+	if err != nil {
+		t.Fatalf("stat tightened data.key: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		if got := infoAfter.Mode().Perm(); got != 0o600 {
+			t.Fatalf("tightened data.key mode = %#04o, want 0600", got)
+		}
 	}
 }
 

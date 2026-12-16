@@ -5,16 +5,16 @@
   <img src="logo.svg" alt="CPAMP" width="480">
 </picture>
 
-[![Release](https://img.shields.io/github/v/release/seakee/CPA-Manager-Plus?style=flat-square)](https://github.com/seakee/CPA-Manager-Plus/releases/latest)
-[![License](https://img.shields.io/github/license/seakee/CPA-Manager-Plus?style=flat-square&color=blue)](https://github.com/seakee/CPA-Manager-Plus/blob/main/LICENSE)
-[![Docker Pulls](https://img.shields.io/docker/pulls/seakee/cpa-manager-plus?style=flat-square)](https://hub.docker.com/r/seakee/cpa-manager-plus)
-[![Stars](https://img.shields.io/github/stars/seakee/CPA-Manager-Plus?style=flat-square&label=stars)](https://github.com/seakee/CPA-Manager-Plus/stargazers)
+[![Release](https://img.shields.io/github/v/release/cpamp-hq/cpamp?style=flat-square)](https://github.com/cpamp-hq/cpamp/releases/latest)
+[![License](https://img.shields.io/github/license/cpamp-hq/cpamp?style=flat-square&color=blue)](https://github.com/cpamp-hq/cpamp/blob/main/LICENSE)
+[![Docker Pulls](https://img.shields.io/docker/pulls/seakee/cpamp?style=flat-square)](https://hub.docker.com/r/seakee/cpamp)
+[![Stars](https://img.shields.io/github/stars/cpamp-hq/cpamp?style=flat-square&label=stars)](https://github.com/cpamp-hq/cpamp/stargazers)
 
 面向 CPA / CLIProxyAPI 的自托管管理面板与 AI Gateway 可观测性仪表盘，覆盖请求、用量、成本、配额、失败诊断和账号健康。
 
 在一个本地面板中管理 Provider、认证文件、OAuth、插件和配置，并持久化请求历史、成本分析与账号自动化状态。
 
-[English](README.md) ｜ [在线演示](https://cpamp-demo.seakee.dev/) ｜ [在线文档](https://cpamp-docs.seakee.dev/) ｜ [项目主页](https://cpamp.seakee.dev/) ｜ [快速安装](#快速开始)
+[官网](https://cpamp.seakee.dev/) ｜ [English](README.md) ｜ [日本語](README_JA.md) ｜ [1.x 在线演示](https://cpamp-demo.seakee.dev/) ｜ [1.x 文档](https://cpamp-docs.seakee.dev/) ｜ v2 Beta [文档](https://cpamp-docs.seakee.dev/next/) ｜ [快速安装](#快速开始)
 
 </div>
 
@@ -56,18 +56,8 @@
       <img src="img/usage-analytics-zh.png" alt="CPA 按模型和账号拆解用量与成本" width="420">
     </td>
     <td align="center">
-      <strong>凭证列表</strong><br>
-      <img src="img/credential-table-zh.png" alt="CPA 凭证列表、可用状态、用量、配额和操作" width="420">
-    </td>
-  </tr>
-  <tr>
-    <td align="center">
-      <strong>凭证卡片</strong><br>
-      <img src="img/credential-card-zh.png" alt="CPA 凭证卡片、健康状态、用量、配额和操作" width="420">
-    </td>
-    <td align="center">
-      <strong>凭证详情</strong><br>
-      <img src="img/credential-detail-zh.png" alt="CPA 凭证详情、可用状态、配额、状态和请求活动" width="420">
+      <strong>凭证管理</strong><br>
+      <img src="img/credential-zh.png" alt="CPA 凭证管理列表、可用状态、用量、配额和操作" width="420">
     </td>
   </tr>
   <tr>
@@ -77,7 +67,7 @@
     </td>
     <td align="center">
       <strong>凭证配额</strong><br>
-      <img src="img/credential-quota-zh.png" alt="CPA 凭证配额窗口、用量、预测和重置证据" width="420">
+      <img src="img/credential-quota-zh.png" alt="CPA 凭证配额用量、当前窗口和预测" width="420">
     </td>
   </tr>
 </table>
@@ -90,17 +80,25 @@ CPA / CLIProxyAPI 可以在 `:8317` 直接托管官方 Management Center，也�
 | -------------------------------------------------------------------------------------------------------- | ---------------------------------------- | --------------------------------------- |
 | 官方 [CLI Proxy API Management Center](https://github.com/router-for-me/Cli-Proxy-API-Management-Center) | 希望继续使用 CPA 项目维护的上游原生 UI   | CPA `:8317/management.html`             |
 | CPAMP 轻量面板                                                                                           | 只替换界面，不增加额外服务或数据库       | CPA `:8317/management.html`             |
-| CPAMP 完整模式                                                                                           | 需要请求历史、成本分析、账号巡检和自动化 | Manager Server `:18317/management.html` |
+| CPAMP 完整模式（v2 Beta）                                                                                | 需要请求历史、成本分析、账号巡检和自动化 | 安装时配置的独立管理前缀 |
+| CPAMP 完整模式（1.x Stable）                                                                             | 需要请求历史、成本分析、账号巡检和自动化 | Manager Server `:18317/management.html` |
 
-详细区别见 [如何选择 CPA 面板](https://cpamp-docs.seakee.dev/guide/choosing-a-panel.html)，也可以直接查看 [CPAMP 轻量面板安装指南](https://cpamp-docs.seakee.dev/deployment/cpa-panel.html)。
+详细区别见 [如何选择 CPA 面板](https://cpamp-docs.seakee.dev/next/guide/choosing-a-panel.html)，也可以直接查看 [CPAMP 轻量面板安装指南](https://cpamp-docs.seakee.dev/next/deployment/cpa-panel.html)。
 
 ## 核心能力
 
 ### CPA 网关管理
 
-- 管理 CPA Provider 配置，包括 Gemini、Codex、Claude、Vertex、xAI、Devin、Muse / Meta 和 OpenAI-compatible Provider。
-- 维护认证文件、OAuth 登录、API Key、模型别名、优先级、插件、日志和系统配置。Muse / Meta 的 Device Flow 凭证与 `meta-api-key` 推理 Provider 分离管理。
+- 管理 CPA Provider 配置，包括 Gemini、Codex、Claude、Vertex、xAI 和 OpenAI-compatible Provider。
+- 维护认证文件、OAuth 登录、API Key、模型别名、优先级、插件、日志和系统配置。
 - 导入官方 Sub2API OpenAI OAuth 导出，并把多账号拆分为独立的 CPA Codex 认证文件。
+
+### v2 接入与客户端 Key
+
+- v2 当前支持 CPA v8，内置运行时固定为 v8.1.12。Managed 升级来源也须先满足该版本边界；旧版 CPA 应被拒绝，不作为替代运行时或正向导入路径；本版本不承诺未来主版本的资格。
+- 首次安装、首次升级分别配置管理前缀和推理前缀；二者各自生成安全随机默认值，只有明确选择时才共享前缀。已有 v2 安装若只缺推理前缀，可一次性补齐，不改变已提交的管理入口。
+- 普通 Client Key 保存时加密持久化并应用到 CPA。工作区区分已观察到生效、待处理和结果未知；未知操作不要盲目重复提交。不再设置人为 Key 总量上限，但保留空 Key 集与最后一把 Key 的保护。
+- 从完成页或 Key 工作区复制对应客户端的协议地址。Managed 推理使用已提交的推理前缀；External 客户端直接使用外部 CPA 地址。详见[客户端接入](https://cpamp-docs.seakee.dev/next/gateway/clients.html)。
 
 ### 请求监控与失败诊断
 
@@ -125,23 +123,23 @@ CPA / CLIProxyAPI 可以在 `:8317` 直接托管官方 Management Center，也�
 
 ### 生产运维
 
-- 使用单 Docker 容器，或 Linux、macOS、Windows 的 amd64/arm64 原生包运行；完整栈可以与 CPA 一起部署。
+- CPAMP 完整模式可通过单个 Docker 容器（`linux/amd64`、`linux/arm64`）运行，v2 Beta 也提供覆盖 Linux、macOS 和 Windows（`amd64`、`arm64`）的 6 平台原生安装包；在线槽位自更新与受管 CPA 在线升级仅支持 Linux，macOS 与 Windows 通过替换完整原生包手动升级，详见 [v2 原生包部署](https://cpamp-docs.seakee.dev/next/deployment/native.html)。
 - 请求历史、Manager 配置、账号自动化和模型价格都保存在本地文件，不需要注册账号，也不包含遥测 SDK。
 - 备份 SQLite 时同时保存 `data.key`，才能恢复加密后的 CPA Management Key。
-- 如果用只读根文件系统或非 root 用户加固运行环境，需要给 SQLite 提供可写的临时目录和可写的数据库文件；参见[只读根文件系统](https://cpamp-docs.seakee.dev/deployment/docker.html)。
+- 如果用只读根文件系统或非 root 用户加固运行环境，需要给 SQLite 提供可写的临时目录和可写的数据库文件；参见[只读根文件系统](https://cpamp-docs.seakee.dev/next/deployment/docker.html)。
 
 想先了解界面？可以打开[在线演示](https://cpamp-demo.seakee.dev/)。演示站只使用虚构数据，不是部署或运行模式，不能连接、管理或监控真实 CPA。
 
-CPAMP 管理和观测经过 CPA / CLIProxyAPI 的流量，本身不是模型代理，也不会独立转发模型请求。
+CPAMP 管理和观测 CPA / CLIProxyAPI。Managed Ingress 将带前缀的推理请求转交 CPA，由 CPA 执行模型 Provider 请求；External 客户端直接连接其 CPA 地址。
 
 ## 快速开始
 
-### 安装脚本
+### 安装脚本（1.x Stable）
 
-按向导执行完整安装或仅安装 CPAMP：
+按向导部署 1.x 完整栈或仅部署 CPAMP：
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/seakee/CPA-Manager-Plus/main/bin/install-cpamp.sh
+curl -fsSLO https://raw.githubusercontent.com/cpamp-hq/cpamp/main/bin/install-cpamp.sh
 bash install-cpamp.sh
 ```
 
@@ -151,68 +149,39 @@ bash install-cpamp.sh
 CPAMP_DRY_RUN=1 bash install-cpamp.sh
 ```
 
-升级、修复和管理员密钥恢复行为见 [一键安装脚本](https://cpamp-docs.seakee.dev/deployment/installer.html)。
+升级、修复和管理员密钥恢复说明见 [1.x 安装脚本指南](https://cpamp-docs.seakee.dev/deployment/installer.html)。该脚本仍使用 1.x 镜像和服务名。
 
-### CPA + CPAMP 一起部署
+### Docker（v2 Beta）
 
-```yaml
-services:
-  cli-proxy-api:
-    image: eceasy/cli-proxy-api:latest
-    restart: unless-stopped
-    ports:
-      - '8317:8317'
-    volumes:
-      - cpa-data:/app/data
-
-  cpa-manager-plus:
-    image: seakee/cpa-manager-plus:latest
-    restart: unless-stopped
-    ports:
-      - '18317:18317'
-    volumes:
-      - cpa-manager-plus-data:/data
-
-volumes:
-  cpa-data:
-  cpa-manager-plus-data:
-```
-
-```bash
-docker compose up -d
-```
-
-打开 `http://<host>:18317/management.html`，从 Manager Server 日志取得 CPAMP 管理员密钥，然后在 setup 填写 CPA 地址和 CPA Management Key。
-
-### 仅部署 CPAMP
-
-CPA 已经在运行时：
+将 `CPAMP_VERSION` 设为已发布的 v2 Beta Docker 标签（去掉开头的 `v`），并将 `CPAMP_PUBLIC_ORIGIN` 设为外部可访问的 HTTP(S) 源地址（必要时带端口）。`-full` 镜像内置 CPA；不带 `-full` 的镜像可连接已有的 CPA v8 实例。也可以从 `ghcr.io/cpamp-hq/cpamp` 获取镜像。
 
 ```bash
 docker run -d \
-  --name cpa-manager-plus \
+  --name cpamp \
   --restart unless-stopped \
   -p 18317:18317 \
-  -v cpa-manager-plus-data:/data \
-  seakee/cpa-manager-plus:latest
+  -v cpamp-data:/data \
+  -e CPAMP_PUBLIC_ORIGIN="$CPAMP_PUBLIC_ORIGIN" \
+  seakee/cpamp:"${CPAMP_VERSION}-full"
+docker exec -u 10002:10002 cpamp cpamp initialize
 ```
 
-推荐 CPA 版本：`v7.3.4+`，以完整支持 Muse / Meta；HTTP usage queue 至少需要 `v6.10.8+`。
+打开 `cpamp initialize` 输出的短时有效 Handoff 链接，并使用向导给出的管理入口和客户端地址。管理和推理使用不同前缀，`/management.html` 不是 Full Web 的入口。Compose 部署和连接已有 CPA 实例的说明见 [v2 Docker 指南](https://cpamp-docs.seakee.dev/next/deployment/docker.html)。
 
 ## 文档
 
 | 任务                                  | 文档                                                                                                                                                                                                                                                    |
 | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 选择面板和部署模式                    | [如何选择 CPA 面板](https://cpamp-docs.seakee.dev/guide/choosing-a-panel.html)                                                                                                                                                         |
-| 不部署额外服务，直接替换官方 UI       | [CPAMP 轻量面板](https://cpamp-docs.seakee.dev/deployment/cpa-panel.html)                                                                                                                                                              |
-| 安装并完成首次配置                    | [快速开始](https://cpamp-docs.seakee.dev/guide/getting-started.html)                                                                                                                                                                   |
-| 查看功能、Provider 和模式边界         | [能力矩阵](https://cpamp-docs.seakee.dev/reference/capability-matrix.html)                                                                                                                                                             |
-| 了解运行端口、密钥和请求流向          | [运行模型](https://cpamp-docs.seakee.dev/guide/runtime-model.html)                                                                                                                                                                     |
-| 配置 Provider、凭证、配额和插件       | [AI Provider](https://cpamp-docs.seakee.dev/manual/ai-providers.html)、[凭证管理](https://cpamp-docs.seakee.dev/manual/accounts.html)、[插件管理](https://cpamp-docs.seakee.dev/manual/plugins.html) |
-| 运维 Manager Server、备份、升级与迁移 | [Manager Server 指南](https://cpamp-docs.seakee.dev/operations/manager-server.html)                                                                                                                                                    |
-| 备份数据或恢复丢失的管理员密钥        | [备份与恢复](https://cpamp-docs.seakee.dev/operations/backup.html)、[重置管理员密钥](https://cpamp-docs.seakee.dev/operations/reset-admin-key.html)                                                                   |
-| 从旧版 CPA-Manager 迁移               | [CPA-Manager 迁移指南](https://cpamp-docs.seakee.dev/migration/from-cpa-manager.html)                                                                                                                                                  |
-| 排查监控为空或队列问题                | [请求监控排障](https://cpamp-docs.seakee.dev/troubleshooting/request-monitoring.html)                                                                                                                                                  |
+| 选择面板和部署模式                    | [如何选择 CPA 面板](https://cpamp-docs.seakee.dev/next/guide/choosing-a-panel.html)                                                                                                                                                         |
+| 不部署额外服务，直接替换官方 UI       | [CPAMP 轻量面板](https://cpamp-docs.seakee.dev/next/deployment/cpa-panel.html)                                                                                                                                                              |
+| 安装并完成首次配置                    | [快速开始](https://cpamp-docs.seakee.dev/next/guide/getting-started.html)                                                                                                                                                                   |
+| 查看功能、Provider 和模式边界         | [能力矩阵](https://cpamp-docs.seakee.dev/next/reference/capability-matrix.html)                                                                                                                                                             |
+| 了解运行端口、密钥和请求流向          | [运行模型](https://cpamp-docs.seakee.dev/next/guide/runtime-model.html)                                                                                                                                                                     |
+| 配置 Provider、凭证、配额和插件       | [AI Provider](https://cpamp-docs.seakee.dev/next/manual/ai-providers.html)、[凭证管理](https://cpamp-docs.seakee.dev/next/manual/accounts.html)、[插件管理](https://cpamp-docs.seakee.dev/next/manual/plugins.html) |
+| 运维 Manager Server、备份、升级与迁移 | [Manager Server 指南](https://cpamp-docs.seakee.dev/next/operations/manager-server.html)                                                                                                                                                    |
+| 备份数据或恢复丢失的管理员密钥        | [备份与恢复](https://cpamp-docs.seakee.dev/next/operations/backup.html)、[重置管理员密钥](https://cpamp-docs.seakee.dev/next/operations/reset-admin-key.html)                                                                   |
+| 从旧版 CPA-Manager 迁移               | [CPA-Manager 迁移指南](https://cpamp-docs.seakee.dev/next/migration/from-cpa-manager.html)                                                                                                                                                  |
+| 排查监控为空或队列问题                | [请求监控排障](https://cpamp-docs.seakee.dev/next/troubleshooting/request-monitoring.html)                                                                                                                                                  |
 
 ## 数据、隐私与安全
 
@@ -222,7 +191,7 @@ docker run -d \
 - CPA Management Key 入库前会加密；备份需要同时保存 SQLite 文件和 `data.key`。
 - 普通 API 和 JSONL 导出只暴露脱敏失败摘要，不返回原始失败体或保存的原始 JSON。
 - CPAMP 只应用于你有权管理的流量和凭证。
-- 发现疑似安全漏洞？请通过 [GitHub 私密报告](https://github.com/seakee/CPA-Manager-Plus/security/advisories/new) 提交，并参阅[安全政策](SECURITY.md)；不要在公开 Issue 中披露未修复漏洞的利用细节。
+- 发现疑似安全漏洞？请通过 [GitHub 私密报告](https://github.com/cpamp-hq/cpamp/security/advisories/new) 提交，并参阅[安全政策](SECURITY.md)；不要在公开 Issue 中披露未修复漏洞的利用细节。
 
 ## 开发
 
@@ -235,8 +204,7 @@ npm run test
 npm run build
 ```
 
-文档站位于 [`cpamp-hq/docs`](https://github.com/cpamp-hq/docs)（1.x 用 `main`，
-v2 Beta 用 `next`），在那边用 `npm install && npm run docs:build` 构建。
+用户文档位于 [cpamp-hq/docs](https://github.com/cpamp-hq/docs)（1.x 在 `main`，v2 在 `next`）；在那边构建。
 
 Manager Server：
 
@@ -251,12 +219,13 @@ go run ./cmd/cpa-manager-plus
 本地构建 Docker stack：
 
 ```bash
+export SOURCE_COMMIT="$(git rev-parse HEAD)"   # 必需；缺少时构建会 fail closed
 docker compose -f docker-compose.manager.yml up --build
 ```
 
 ## 发布
 
-- `npm run build` 生成单文件 `apps/web/dist/index.html`。
+- `npm run build` 生成单文件 Panel Lite `apps/web/dist/panel/management.html`，以及多资源 Full Web `apps/web/dist/fullweb/index.html` 和 hashed assets。
 - `bin/release/package-native.sh` 将面板内置到原生包。
 - 发布说明按 `release/<version> -> dev -> main` 流程合入，并从已验证的
   `main` promotion merge 推送严格的 `vX.Y.Z` 或预发布 tag。
@@ -298,4 +267,4 @@ docker compose -f docker-compose.manager.yml up --build
 
 ## 许可证
 
-[MIT](https://github.com/seakee/CPA-Manager-Plus/blob/main/LICENSE) — Copyright 2026 Seakee。
+[MIT](https://github.com/cpamp-hq/cpamp/blob/main/LICENSE) — Copyright 2026 Seakee。

@@ -30,6 +30,10 @@ const (
 	SyncSourceOpenRouter = "openrouter"
 	SyncSourceMulti      = "multi"
 
+	DefaultModelsDevSyncURL  = "https://models.dev/catalog.json"
+	DefaultLiteLLMSyncURL    = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
+	DefaultOpenRouterSyncURL = "https://openrouter.ai/api/v1/models"
+
 	// SyncSource is kept for existing tests and callers that still refer to the
 	// original single-source LiteLLM sync constant.
 	SyncSource = SyncSourceLiteLLM
@@ -66,6 +70,13 @@ type SyncResult struct {
 	Prices                     map[string]store.ModelPrice `json:"prices"`
 	RuntimeModelCount          int                         `json:"runtimeModelCount,omitempty"`
 	RuntimeModelDiscoveryError string                      `json:"runtimeModelDiscoveryError,omitempty"`
+}
+
+type RuntimeModelPricingStatus struct {
+	Models         []string `json:"models"`
+	UnpricedModels []string `json:"unpricedModels"`
+	Count          int      `json:"count"`
+	UnpricedCount  int      `json:"unpricedCount"`
 }
 
 type SyncSourceResult struct {
@@ -384,6 +395,12 @@ func (s *Service) Replace(ctx context.Context, prices map[string]store.ModelPric
 	return s.store.LoadModelPrices(ctx)
 }
 
+func isExternalCredentialGateError(err error) bool {
+	return errors.Is(err, cpa.ErrManagementRejected) ||
+		errors.Is(err, cpa.ErrExternalTargetMoved) ||
+		errors.Is(err, cpa.ErrExternalRejectionUnavailable)
+}
+
 func (s *Service) Sync(ctx context.Context, req SyncRequest) (SyncResult, error) {
 	effectiveModels := req.Models
 	runtimeModelCount := 0
@@ -400,6 +417,9 @@ func (s *Service) Sync(ctx context.Context, req SyncRequest) (SyncResult, error)
 		cancel()
 
 		if err != nil {
+			if isExternalCredentialGateError(err) {
+				return SyncResult{}, err
+			}
 			runtimeDiscoveryErr = err
 			effectiveModels = knownModels
 		} else {
@@ -480,13 +500,6 @@ func (s *Service) Sync(ctx context.Context, req SyncRequest) (SyncResult, error)
 	}, nil
 }
 
-type RuntimeModelPricingStatus struct {
-	Models         []string `json:"models"`
-	UnpricedModels []string `json:"unpricedModels"`
-	Count          int      `json:"count"`
-	UnpricedCount  int      `json:"unpricedCount"`
-}
-
 func (s *Service) RuntimeModelPricingStatus(ctx context.Context) (RuntimeModelPricingStatus, error) {
 	discoveryTimeout := s.runtimeModelDiscoveryTimeout
 	if discoveryTimeout <= 0 {
@@ -530,31 +543,45 @@ func (s *Service) RuntimeModelPricingStatus(ctx context.Context) (RuntimeModelPr
 }
 
 func (s *Service) DiscoverRuntimeModels(ctx context.Context) ([]string, error) {
-	if s.setupResolver == nil {
-		return nil, errors.New("runtime model discovery failed: missing setup resolver")
-	}
-	setup, ok, err := s.setupResolver.ResolveSetup(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("runtime model discovery failed: %w", err)
-	}
-	if !ok {
-		return nil, errors.New("runtime model discovery failed: setup not configured")
-	}
-	upstreamURL := strings.TrimSpace(setup.CPAUpstreamURL)
-	managementKey := strings.TrimSpace(setup.ManagementKey)
-	if upstreamURL == "" || managementKey == "" {
-		return nil, errors.New("runtime model discovery failed: CPA upstream URL or management key is missing")
-	}
-
-	apiKeys, err := cpa.FetchAPIKeys(ctx, upstreamURL, managementKey)
-	if err != nil {
-		return nil, fmt.Errorf("runtime model discovery failed: %w", err)
+	var (
+		upstreamURL string
+		apiKeys     []string
+		err         error
+	)
+	if cpa.HasExternalSavedCredentialGate(ctx) {
+		upstreamURL, apiKeys, err = cpa.FetchAPIKeysWithResolvedBaseURL(ctx, "", "")
+		if err != nil {
+			return nil, fmt.Errorf("runtime model discovery failed: %w", err)
+		}
+		if upstreamURL == "" {
+			return nil, errors.New("runtime model discovery failed: CPA upstream URL is missing")
+		}
+	} else {
+		if s.setupResolver == nil {
+			return nil, errors.New("runtime model discovery failed: missing setup resolver")
+		}
+		setup, ok, resolveErr := s.setupResolver.ResolveSetup(ctx)
+		if resolveErr != nil {
+			return nil, fmt.Errorf("runtime model discovery failed: %w", resolveErr)
+		}
+		if !ok {
+			return nil, errors.New("runtime model discovery failed: setup not configured")
+		}
+		upstreamURL = strings.TrimSpace(setup.CPAUpstreamURL)
+		managementKey := strings.TrimSpace(setup.ManagementKey)
+		if upstreamURL == "" || managementKey == "" {
+			return nil, errors.New("runtime model discovery failed: CPA upstream URL or management key is missing")
+		}
+		apiKeys, err = cpa.FetchAPIKeys(ctx, upstreamURL, managementKey)
+		if err != nil {
+			return nil, fmt.Errorf("runtime model discovery failed: %w", err)
+		}
 	}
 
 	apiKey := ""
 	for _, key := range apiKeys {
-		if strings.TrimSpace(key) != "" {
-			apiKey = strings.TrimSpace(key)
+		if trimmed := strings.TrimSpace(key); trimmed != "" {
+			apiKey = trimmed
 			break
 		}
 	}
@@ -723,8 +750,11 @@ func (s *Service) syncHTTPClient(ctx context.Context) (*http.Client, bool, error
 	if s.syncProxyTimeout > 0 {
 		proxyCtx, cancel = context.WithTimeout(ctx, s.syncProxyTimeout)
 	}
-	proxyURL := s.resolveCPAProxyURL(proxyCtx)
+	proxyURL, err := s.resolveCPAProxyURL(proxyCtx)
 	cancel()
+	if err != nil {
+		return nil, false, err
+	}
 	if proxyURL == "" {
 		return defaultSyncHTTPClient(), false, nil
 	}
@@ -737,19 +767,29 @@ func (s *Service) syncHTTPClient(ctx context.Context) (*http.Client, bool, error
 	return &http.Client{Timeout: 30 * time.Second, Transport: transport}, true, nil
 }
 
-func (s *Service) resolveCPAProxyURL(ctx context.Context) string {
+func (s *Service) resolveCPAProxyURL(ctx context.Context) (string, error) {
 	if s.setupResolver == nil {
-		return ""
+		return "", nil
+	}
+	if cpa.HasExternalSavedCredentialGate(ctx) {
+		cfg, err := cpa.FetchManagementConfig(ctx, "", "")
+		if err != nil {
+			if isExternalCredentialGateError(err) {
+				return "", err
+			}
+			return "", nil
+		}
+		return strings.TrimSpace(cfg.ProxyURL), nil
 	}
 	setup, ok, err := s.setupResolver.ResolveSetup(ctx)
 	if err != nil || !ok || setup.CPAUpstreamURL == "" || setup.ManagementKey == "" {
-		return ""
+		return "", nil
 	}
 	cfg, err := cpa.FetchManagementConfig(ctx, setup.CPAUpstreamURL, setup.ManagementKey)
 	if err != nil {
-		return ""
+		return "", nil
 	}
-	return strings.TrimSpace(cfg.ProxyURL)
+	return strings.TrimSpace(cfg.ProxyURL), nil
 }
 
 func defaultSyncHTTPClient() *http.Client {

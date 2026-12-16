@@ -12,6 +12,13 @@ import {
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { IconX } from './icons';
+import {
+  acquireOverlayScrollLock,
+  getOverlayFocusableElements,
+  hasOpenModal,
+  isTopmostDrawer,
+  registerOpenDrawer,
+} from './overlayEscapeStack';
 import styles from './Drawer.module.scss';
 
 interface DrawerProps {
@@ -26,32 +33,13 @@ interface DrawerProps {
   className?: string;
   /** 可选的正文滚动容器引用，供需要在内容切换时归零滚动位置的调用方使用。 */
   bodyRef?: Ref<HTMLDivElement>;
+  closeLabel?: string;
+  closeDisabled?: boolean;
 }
 
+type DrawerPhase = 'closed' | 'entering' | 'closing';
+
 const CLOSE_ANIMATION_DURATION = 280;
-
-let activeDrawerCount = 0;
-const drawerScrollSnapshot = { bodyOverflow: '', htmlOverflow: '' };
-
-const lockScroll = () => {
-  if (typeof document === 'undefined') return;
-  if (activeDrawerCount === 0) {
-    drawerScrollSnapshot.bodyOverflow = document.body.style.overflow;
-    drawerScrollSnapshot.htmlOverflow = document.documentElement.style.overflow;
-    document.body.style.overflow = 'hidden';
-    document.documentElement.style.overflow = 'hidden';
-  }
-  activeDrawerCount += 1;
-};
-
-const unlockScroll = () => {
-  if (typeof document === 'undefined') return;
-  activeDrawerCount = Math.max(0, activeDrawerCount - 1);
-  if (activeDrawerCount === 0) {
-    document.body.style.overflow = drawerScrollSnapshot.bodyOverflow;
-    document.documentElement.style.overflow = drawerScrollSnapshot.htmlOverflow;
-  }
-};
 
 export function Drawer({
   open,
@@ -62,35 +50,49 @@ export function Drawer({
   width = 420,
   className,
   bodyRef,
+  closeLabel,
+  closeDisabled = false,
   children,
 }: PropsWithChildren<DrawerProps>) {
   const { t } = useTranslation();
   const titleId = useId();
-  const [isVisible, setIsVisible] = useState(false);
-  const [isClosing, setIsClosing] = useState(false);
+  const resolvedCloseLabel = closeLabel || t('common.close');
+  const [phase, setPhase] = useState<DrawerPhase>('closed');
+  const phaseRef = useRef<DrawerPhase>(phase);
+  phaseRef.current = phase;
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const closeRequestPendingRef = useRef(false);
   const closeRequestTokenRef = useRef(0);
+  const internalCloseCompletedRef = useRef(false);
   const previousOpenRef = useRef(open);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const onBeforeCloseRef = useRef(onBeforeClose);
+  onBeforeCloseRef.current = onBeforeClose;
   const panelRef = useRef<HTMLDivElement | null>(null);
   const previouslyFocusedRef = useRef<HTMLElement | null>(null);
   const overlayPointerIdsRef = useRef<Set<number>>(new Set());
 
-  const startClose = useCallback(
-    (notifyParent: boolean) => {
-      if (closeTimerRef.current !== null) return;
-      setIsClosing(true);
-      closeTimerRef.current = globalThis.setTimeout(() => {
-        setIsVisible(false);
-        setIsClosing(false);
-        closeTimerRef.current = null;
-        if (notifyParent) {
-          onClose();
-        }
-      }, CLOSE_ANIMATION_DURATION);
-    },
-    [onClose]
-  );
+  const getFocusableElements = useCallback(() => getOverlayFocusableElements(panelRef.current), []);
+
+  const startClose = useCallback((notifyParent: boolean) => {
+    if (closeTimerRef.current !== null || phaseRef.current === 'closed') return;
+    setPhase('closing');
+    closeTimerRef.current = globalThis.setTimeout(() => {
+      closeTimerRef.current = null;
+      if (notifyParent && openRef.current) {
+        // Keep closing state until parent flips `open` to false so async `onClose`
+        // (such as URL search-param updates) never flashes the drawer back open.
+        internalCloseCompletedRef.current = true;
+        onCloseRef.current();
+      } else {
+        internalCloseCompletedRef.current = false;
+        setPhase('closed');
+      }
+    }, CLOSE_ANIMATION_DURATION);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -103,16 +105,25 @@ export function Drawer({
     }
 
     if (open) {
+      internalCloseCompletedRef.current = false;
       if (closeTimerRef.current !== null) {
         globalThis.clearTimeout(closeTimerRef.current);
         closeTimerRef.current = null;
       }
       queueMicrotask(() => {
         if (cancelled) return;
-        setIsVisible(true);
-        setIsClosing(false);
+        setPhase('entering');
       });
-    } else if (isVisible) {
+    } else if (internalCloseCompletedRef.current) {
+      internalCloseCompletedRef.current = false;
+      queueMicrotask(() => {
+        if (cancelled) return;
+        setPhase('closed');
+      });
+    } else if (
+      phaseRef.current === 'entering' ||
+      (phaseRef.current === 'closing' && closeTimerRef.current === null)
+    ) {
       queueMicrotask(() => {
         if (cancelled) return;
         startClose(false);
@@ -122,7 +133,7 @@ export function Drawer({
     return () => {
       cancelled = true;
     };
-  }, [open, isVisible, startClose]);
+  }, [open, startClose]);
 
   useEffect(() => {
     return () => {
@@ -134,13 +145,21 @@ export function Drawer({
   }, []);
 
   const handleClose = useCallback(async () => {
-    if (closeTimerRef.current !== null || closeRequestPendingRef.current) return;
+    if (
+      closeDisabled ||
+      closeTimerRef.current !== null ||
+      closeRequestPendingRef.current ||
+      internalCloseCompletedRef.current
+    ) {
+      return;
+    }
 
     closeRequestPendingRef.current = true;
     const requestToken = closeRequestTokenRef.current + 1;
     closeRequestTokenRef.current = requestToken;
     try {
-      const allowed = onBeforeClose ? await onBeforeClose() : true;
+      const guard = onBeforeCloseRef.current;
+      const allowed = guard ? await guard() : true;
       if (closeRequestTokenRef.current !== requestToken || allowed === false) return;
       startClose(true);
     } catch {
@@ -150,7 +169,7 @@ export function Drawer({
         closeRequestPendingRef.current = false;
       }
     }
-  }, [onBeforeClose, startClose]);
+  }, [closeDisabled, startClose]);
 
   // 按 pointerId 配对：仅当同一指针在遮罩上按下且在遮罩上释放时才关闭。
   // 避免「面板内拖选到遮罩释放」与多指针交错状态互相覆盖。
@@ -177,48 +196,127 @@ export function Drawer({
     overlayPointerIdsRef.current.delete(event.pointerId);
   }, []);
 
-  const shouldLockScroll = open || isVisible;
+  const isVisible = phase !== 'closed';
+  const isClosing = phase === 'closing';
+  const isActive = open || isVisible;
 
   useEffect(() => {
-    if (!shouldLockScroll) return;
-    lockScroll();
-    return () => unlockScroll();
-  }, [shouldLockScroll]);
+    if (!isActive) return;
+    return acquireOverlayScrollLock('drawer');
+  }, [isActive]);
+
+  useEffect(() => {
+    if (!isActive || typeof document === 'undefined') return;
+    previouslyFocusedRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    return () => {
+      const target = previouslyFocusedRef.current;
+      previouslyFocusedRef.current = null;
+      if (typeof target?.focus === 'function') {
+        target.focus();
+      }
+    };
+  }, [isActive]);
 
   useEffect(() => {
     if (!open || typeof document === 'undefined' || typeof window === 'undefined') return;
 
-    previouslyFocusedRef.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-
     const focusTimer = globalThis.setTimeout(() => {
-      panelRef.current?.focus();
+      if (typeof panelRef.current?.focus === 'function') {
+        panelRef.current.focus();
+      }
     }, 0);
 
     return () => globalThis.clearTimeout(focusTimer);
   }, [open]);
 
-  useEffect(() => {
-    if (open || isVisible || typeof document === 'undefined') return;
-    previouslyFocusedRef.current?.focus();
-    previouslyFocusedRef.current = null;
-  }, [isVisible, open]);
+  const drawerTokenRef = useRef<symbol | null>(null);
 
   useEffect(() => {
-    if (!open || typeof document === 'undefined') return;
+    if (!isActive || typeof document === 'undefined') return;
+    const unregisterDrawer = registerOpenDrawer();
+    drawerTokenRef.current = unregisterDrawer.token;
+    return () => {
+      drawerTokenRef.current = null;
+      unregisterDrawer();
+    };
+  }, [isActive]);
+
+  useEffect(() => {
+    if (!isActive || typeof document === 'undefined') return;
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        const token = drawerTokenRef.current;
+        if (
+          !token ||
+          hasOpenModal() ||
+          event.defaultPrevented ||
+          !isTopmostDrawer(token)
+        ) {
+          return;
+        }
         event.preventDefault();
+        event.stopImmediatePropagation?.();
+        if (isClosing || !open) return;
         void handleClose();
+        return;
+      }
+
+      if (event.key !== 'Tab') return;
+
+      const token = drawerTokenRef.current;
+      if (!token || hasOpenModal() || !isTopmostDrawer(token)) return;
+      if (isClosing || !open) {
+        event.preventDefault();
+        return;
+      }
+
+      const focusableElements = getFocusableElements();
+      if (focusableElements.length === 0) {
+        event.preventDefault();
+        if (typeof panelRef.current?.focus === 'function') {
+          panelRef.current.focus();
+        }
+        return;
+      }
+
+      const firstElement = focusableElements[0];
+      const lastElement = focusableElements[focusableElements.length - 1];
+      const activeElement = document.activeElement as HTMLElement | null;
+      const isInsideDrawer =
+        activeElement !== null &&
+        (activeElement === panelRef.current ||
+          focusableElements.includes(activeElement) ||
+          Boolean(
+            typeof panelRef.current?.contains === 'function' &&
+              panelRef.current.contains(activeElement)
+          ));
+
+      if (event.shiftKey) {
+        if (
+          !isInsideDrawer ||
+          activeElement === firstElement ||
+          activeElement === panelRef.current
+        ) {
+          event.preventDefault();
+          lastElement.focus();
+        }
+        return;
+      }
+
+      if (!isInsideDrawer || activeElement === lastElement) {
+        event.preventDefault();
+        firstElement.focus();
       }
     };
 
     document.addEventListener('keydown', handleKeyDown);
-    return () => document.removeEventListener('keydown', handleKeyDown);
-  }, [handleClose, open]);
-
-  if (!open && !isVisible) return null;
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [getFocusableElements, handleClose, isActive, isClosing, open]);
+  if (!isVisible) return null;
 
   const overlayClass = [
     styles.overlay,
@@ -256,9 +354,10 @@ export function Drawer({
           <button
             type="button"
             className={styles.closeButton}
+            disabled={closeDisabled}
             onClick={() => void handleClose()}
-            aria-label={t('common.close')}
-            title={t('common.close')}
+            aria-label={resolvedCloseLabel}
+            title={resolvedCloseLabel}
           >
             <IconX size={18} />
           </button>

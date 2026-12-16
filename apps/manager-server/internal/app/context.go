@@ -2,14 +2,12 @@ package app
 
 import (
 	"context"
-	"io/fs"
-	"os"
-	"path/filepath"
-	"strings"
-
+	"errors"
+	"fmt"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/buildinfo"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	accountactionsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/accountaction"
@@ -20,6 +18,7 @@ import (
 	codexinspectionsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/codexinspection"
 	collectorsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaauthfiles"
+	cpaupdatesvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaupdate"
 	dashboardsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/dashboard"
 	managerconfigsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/managerconfig"
 	modelpricesvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/modelprice"
@@ -31,6 +30,12 @@ import (
 	updatechecksvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/updatecheck"
 	usagesvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/usage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
+	"io/fs"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
 )
 
 type AutomationRuntimeService interface {
@@ -45,8 +50,11 @@ type DatabaseMaintenanceStatusProvider interface {
 	Snapshot() sqliterepo.WALMaintenanceSnapshot
 }
 
+var defaultPreActivateFenceTimeout = 15 * time.Second
+
 type Context struct {
 	UpdateCheckService *updatechecksvc.Service
+	CPAUpdateService   *cpaupdatesvc.Service
 	Config             config.Config
 	Store              *store.Store
 	Collector          *collector.Manager
@@ -74,6 +82,7 @@ type Context struct {
 	PanelService                   *panelsvc.Service
 	AutomationRuntimeService       AutomationRuntimeService
 	DatabaseMaintenance            DatabaseMaintenanceStatusProvider
+	UpgradeAPIKeys                 func(w http.ResponseWriter, r *http.Request, resource string)
 }
 
 func FromExisting(
@@ -165,8 +174,83 @@ func fromExisting(
 		AggregateReadsEnabled: cfg.DashboardHourlyRollupEnabled,
 	}))
 	authFileMutationCoordinator := cpaauthfiles.NewMutationCoordinator()
+	updateCheckService := updatechecksvc.New(st, buildinfo.Version, buildinfo.SourceCommit, os.Getenv("CPAMP_UPDATE_CHECK_ENABLED") != "false")
+	updateCheckService.SetCurrentSchemaGeneration(sqliterepo.CurrentSchemaGeneration)
+	preActivateFenceTimeout := defaultPreActivateFenceTimeout
+	updateCheckService.SetPreActivateFence(func(ctx context.Context) (func(), error) {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		middleware.EngageProcessTrialHold()
+		release := func() {
+			middleware.ReleaseProcessTrialHold()
+		}
+		fenceCtx := ctx
+		if _, hasDeadline := fenceCtx.Deadline(); !hasDeadline {
+			var cancel context.CancelFunc
+			fenceCtx, cancel = context.WithTimeout(fenceCtx, preActivateFenceTimeout)
+			defer cancel()
+		}
+		if collectorManager != nil {
+			if err := collectorManager.QuiesceForTrialHold(fenceCtx); err != nil {
+				release()
+				return nil, err
+			}
+		}
+		if err := middleware.WaitOtherInflightMutations(fenceCtx); err != nil {
+			release()
+			return nil, err
+		}
+		return release, nil
+	})
+	updateCheckService.SetPreSlotSnapshot(func(ctx context.Context, targetVersion string) (string, int, error) {
+		if st == nil || st.SQLDB() == nil {
+			return "", 0, errors.New("database store is unavailable")
+		}
+		dbPath := strings.TrimSpace(cfg.DBPath)
+		lowerDB := strings.ToLower(dbPath)
+		if dbPath == "" || dbPath == ":memory:" || strings.HasPrefix(lowerDB, "file::memory:") || strings.Contains(lowerDB, "mode=memory") {
+			return "", 0, errors.New("on-disk database path is unavailable")
+		}
+		absDBPath, err := filepath.Abs(dbPath)
+		if err != nil {
+			return "", 0, fmt.Errorf("resolve database path: %w", err)
+		}
+		absDBPath = filepath.Clean(absDBPath)
+		dataKeyPath := strings.TrimSpace(cfg.DataKeyPath)
+		if dataKeyPath == "" {
+			dataKeyPath = filepath.Join(filepath.Dir(absDBPath), "data.key")
+		}
+		backupsDir := filepath.Join(filepath.Dir(absDBPath), "backups")
+		snapshotDir := filepath.Join(
+			backupsDir,
+			fmt.Sprintf(
+				"pre-slot-%s-to-%s-%s",
+				sanitizeSnapshotVersionSegment(buildinfo.Version),
+				sanitizeSnapshotVersionSegment(targetVersion),
+				time.Now().UTC().Format("20060102T150405.000000000Z"),
+			),
+		)
+		if err := sqliterepo.CreateOnlineSnapshot(ctx, st.SQLDB(), absDBPath, dataKeyPath, snapshotDir); err != nil {
+			return "", 0, err
+		}
+		if err := sqliterepo.PrunePreSlotSnapshots(backupsDir, 2, snapshotDir); err != nil {
+			return "", 0, err
+		}
+		return snapshotDir, sqliterepo.CurrentSchemaGeneration, nil
+	})
+	publicOrigin := strings.TrimSpace(cfg.PublicOrigin)
+	if publicOrigin == "" {
+		publicOrigin = strings.TrimSpace(os.Getenv("CPAMP_PUBLIC_ORIGIN"))
+	}
+	proxyService := proxysvc.NewWithMutationCoordinator(
+		managerConfigService,
+		authFileMutationCoordinator,
+		st,
+	)
+	proxyService.SetPublicOrigin(publicOrigin)
 	return &Context{
-		UpdateCheckService:   updatechecksvc.New(st, buildinfo.Version, buildinfo.SourceCommit, os.Getenv("CPAMP_UPDATE_CHECK_ENABLED") != "false"),
+		UpdateCheckService:   updateCheckService,
 		Config:               cfg,
 		Store:                st,
 		Collector:            collectorManager,
@@ -194,12 +278,24 @@ func fromExisting(
 		),
 		AccountProcessingPolicyService: accountProcessingPolicyService,
 		AuthFileMutationCoordinator:    authFileMutationCoordinator,
-		ProxyService: proxysvc.NewWithMutationCoordinator(
-			managerConfigService,
-			authFileMutationCoordinator,
-			st,
-		),
-		PanelService:             panelsvc.New(cfg.PanelPath, embeddedPanel),
-		AutomationRuntimeService: runtimeService,
+		ProxyService:                   proxyService,
+		PanelService:                   panelsvc.NewWithEdgeAuth(cfg.PanelPath, embeddedPanel, cfg.EdgeAuthSameOriginCookies),
+		AutomationRuntimeService:       runtimeService,
 	}
+}
+
+func sanitizeSnapshotVersionSegment(raw string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(raw) {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	out := strings.Trim(b.String(), ".-")
+	if out == "" {
+		return "unknown"
+	}
+	return out
 }

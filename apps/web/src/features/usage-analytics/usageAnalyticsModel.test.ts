@@ -6,8 +6,8 @@ import type {
 import { buildSourceInfoMap } from '@/utils/sourceResolver';
 import type { UsageRankRow, UsageTimelinePoint } from './usageAnalyticsModel';
 import {
-  adaptUsageAnalyticsData,
   analyzeUsageBucket,
+  adaptUsageAnalyticsData,
   buildApiKeyTrendSeries,
   buildApiKeyRows,
   buildCredentialRows,
@@ -242,35 +242,6 @@ describe('usage analytics request model', () => {
 });
 
 describe('usage analytics adapters', () => {
-  it('preserves archive coverage metadata for presentation layers', () => {
-    const coverage: NonNullable<MonitoringAnalyticsResponse['coverage']> = {
-      scope: 'time_range',
-      mode: 'mixed',
-      raw_complete: false,
-      core_aggregate_used: true,
-      raw_event_count: 4,
-      raw_deleted_event_count: 2,
-      min_deleted_timestamp_ms: 1,
-      max_deleted_timestamp_ms: 2,
-      comparison_raw_event_count: 0,
-      comparison_raw_deleted_event_count: 3,
-      comparison_min_deleted_timestamp_ms: 3,
-      comparison_max_deleted_timestamp_ms: 4,
-      fidelity_limitations: ['event_details_require_raw_events'],
-    };
-
-    expect(
-      adaptUsageAnalyticsData(
-        {
-          generated_at_ms: NOW_MS,
-          granularity: 'hour',
-          coverage,
-        },
-        'hour'
-      ).coverage
-    ).toEqual(coverage);
-  });
-
   it('fills a missing middle hourly bucket with zero metrics', () => {
     const fromMs = localDateMs(10, 10);
     const toMs = localDateMs(10, 13);
@@ -1058,7 +1029,7 @@ describe('usage analytics adapters', () => {
     const rows = buildApiKeyRows(data.api_key_stats, undefined, 'team-alpha');
 
     expect(rows).toHaveLength(1);
-    expect(rows[0].label).toBe('sk-****7890');
+    expect(rows[0].label).toBe('sha256:abcdef12');
     expect(rows[0].label).not.toContain('abcdef1234567890');
     expect(rows[0].contexts?.[0]).toMatchObject({
       account: 'team-alpha',
@@ -1171,7 +1142,7 @@ describe('usage analytics adapters', () => {
 
     expect(apiKeyRows[0]).toMatchObject({
       apiKeyHash: 'abcdef1234567890',
-      label: 'Team Alpha Key',
+      label: 'Team Alpha Key (sk-****7890)',
       apiKeyCopyValue: 'sk-team-alpha-original',
     });
     expect(
@@ -1181,8 +1152,7 @@ describe('usage analytics adapters', () => {
         dimension: 'apiKeyModel',
         metric: 'requestCount',
       }).rowLabels
-    ).toEqual(['Team Alpha Key']);
-
+    ).toEqual(['Team Alpha Key (sk-****7890)']);
     const heatmapRows = buildUsageHeatmap(
       [
         {
@@ -1211,7 +1181,7 @@ describe('usage analytics adapters', () => {
       ],
       displayMap
     );
-    expect(heatmapRows[0].apiKeyContributors?.[0].label).toBe('Team Alpha Key');
+    expect(heatmapRows[0].apiKeyContributors?.[0].label).toBe('Team Alpha Key (sk-****7890)');
 
     const drilldownRows = buildDrilldownPreview(
       [
@@ -1251,7 +1221,7 @@ describe('usage analytics adapters', () => {
     );
     expect(drilldownRows[0]).toMatchObject({
       apiKeyHash: 'abcdef1234567890',
-      apiKeyLabel: 'Team Alpha Key',
+      apiKeyLabel: 'Team Alpha Key (sk-****7890)',
     });
   });
 
@@ -1305,10 +1275,10 @@ describe('usage analytics adapters', () => {
     });
     const anomalies = buildKeyAnomalies(apiKeyRows);
 
-    expect(matrix.rowLabels).toEqual(['sk-****7890']);
+    expect(matrix.rowLabels).toEqual(['sha256:abcdef12']);
     expect(matrix.columnLabels).toEqual(['gpt-4o']);
     expect(matrix.cells[0]).toMatchObject({
-      rowLabel: 'sk-****7890',
+      rowLabel: 'sha256:abcdef12',
       columnLabel: 'gpt-4o',
       requestCount: 80,
       failureRate: 6 / 80,
@@ -1316,10 +1286,91 @@ describe('usage analytics adapters', () => {
     });
     expect(anomalies[0]).toMatchObject({
       id: 'abcdef1234567890',
-      label: 'sk-****7890',
+      label: 'sha256:abcdef12',
       severity: 'high',
       reasonKey: 'usage_analytics.anomaly_reason_cost_spike',
     });
+  });
+
+  it('displays v2 directory names with real masked previews, revoked indicator, multi-hash filtering, and no copyValue', () => {
+    const displayMap = new Map([
+      [
+        'hash-active',
+        {
+          label: 'Prod',
+          masked: 'cpamp_sk_…2f85',
+          displayName: 'Prod (cpamp_sk_…2f85)',
+          apiKeyId: 'key_prod',
+          maskedPreview: 'cpamp_sk_…2f85',
+          origin: 'workspace',
+          lifecycle: 'active',
+        },
+      ],
+      [
+        'hash-old',
+        {
+          label: 'Prod',
+          masked: 'cpamp_sk_…old1',
+          displayName: 'Prod (cpamp_sk_…old1) · Revoked',
+          apiKeyId: 'key_prod',
+          maskedPreview: 'cpamp_sk_…old1',
+          origin: 'workspace',
+          lifecycle: 'superseded',
+          isRevoked: true,
+        },
+      ],
+    ]);
+    const rows = buildApiKeyRows(
+      [
+        {
+          id: 'hash-active',
+          api_key_hash: 'hash-active',
+          calls: 10,
+          success_calls: 10,
+          failure_calls: 0,
+          success_rate: 1,
+          input_tokens: 100,
+          output_tokens: 20,
+          cached_tokens: 0,
+          cache_read_tokens: 0,
+          cache_creation_tokens: 0,
+          total_tokens: 120,
+          cost: 2,
+          average_latency_ms: 100,
+          last_seen_ms: NOW_MS,
+        },
+        {
+          id: 'hash-old',
+          api_key_hash: 'hash-old',
+          calls: 4,
+          success_calls: 4,
+          failure_calls: 0,
+          success_rate: 1,
+          input_tokens: 40,
+          output_tokens: 10,
+          cached_tokens: 0,
+          cache_read_tokens: 0,
+          cache_creation_tokens: 0,
+          total_tokens: 50,
+          cost: 1,
+          average_latency_ms: 100,
+          last_seen_ms: NOW_MS - 1000,
+        },
+      ],
+      undefined,
+      'cpamp_sk_…old1',
+      displayMap
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0].label).toBe('Prod (cpamp_sk_…old1) · Revoked');
+    expect(rows[0].apiKeyCopyValue).toBeUndefined();
+
+    expect(
+      buildUsageAnalyticsFilters({
+        apiKeyHash: 'hash-active',
+        apiKeyHashes: ['hash-active', 'hash-old'],
+      }).api_key_hashes
+    ).toEqual(['hash-active', 'hash-old']);
   });
 
   it('does not double-count provider/model matrix rows from API key and credential projections', () => {
@@ -1444,7 +1495,413 @@ describe('usage analytics adapters', () => {
     });
   });
 
-  it('preserves normalized cache totals while merging provider model aliases', () => {
+  it('builds provider rows from provider_stats without cross-provider API key contamination and avoids fallback double-counting', () => {
+    const adapted = adaptUsageAnalyticsData({
+      generated_at_ms: 1_780_000_000_000,
+      granularity: 'hour',
+      summary: {
+        total_calls: 2,
+        success_calls: 2,
+        failure_calls: 0,
+        success_rate: 1,
+        input_tokens: 10,
+        output_tokens: 0,
+        cached_tokens: 0,
+        cache_read_tokens: 2,
+        cache_creation_tokens: 0,
+        reasoning_tokens: 0,
+        total_tokens: 10,
+        total_cost: 10,
+        average_latency_ms: 180,
+        p95_latency_ms: 240,
+        p95_ttft_ms: 100,
+        zero_token_calls: 0,
+        rpm_30m: 0.1,
+        tpm_30m: 0.5,
+        avg_daily_requests: 2,
+        avg_daily_tokens: 10,
+        approx_tasks: 0,
+        approx_task_failures: 0,
+        approx_task_success_rate: 0,
+        zero_token_models: [],
+      },
+      provider_stats: [
+        {
+          provider: 'codex',
+          calls: 1,
+          success_calls: 1,
+          failure_calls: 0,
+          success_rate: 1,
+          input_tokens: 9,
+          output_tokens: 0,
+          cached_tokens: 0,
+          cache_read_tokens: 0,
+          cache_creation_tokens: 0,
+          cache_hit_tokens: 0,
+          cache_hit_input_tokens: 9,
+          cache_hit_rate: 0,
+          total_tokens: 9,
+          cost: 9,
+          average_latency_ms: 240,
+          latency_samples: 1,
+          models: [
+            {
+              model: 'gpt6-astra',
+              calls: 1,
+              success_calls: 1,
+              failure_calls: 0,
+              success_rate: 1,
+              input_tokens: 9,
+              output_tokens: 0,
+              cached_tokens: 0,
+              cache_read_tokens: 0,
+              cache_creation_tokens: 0,
+              total_tokens: 9,
+              cost: 9,
+              last_seen_ms: NOW_MS,
+            },
+          ],
+        },
+        {
+          provider: 'antigravity',
+          calls: 1,
+          success_calls: 1,
+          failure_calls: 0,
+          success_rate: 1,
+          input_tokens: 1,
+          output_tokens: 0,
+          cached_tokens: 0,
+          cache_read_tokens: 2,
+          cache_creation_tokens: 0,
+          cache_hit_tokens: 2,
+          cache_hit_input_tokens: 1,
+          cache_hit_rate: 1,
+          total_tokens: 1,
+          cost: 1,
+          average_latency_ms: 120,
+          latency_samples: 1,
+          models: [
+            {
+              model: 'gemini',
+              calls: 1,
+              success_calls: 1,
+              failure_calls: 0,
+              success_rate: 1,
+              input_tokens: 1,
+              output_tokens: 0,
+              cached_tokens: 0,
+              cache_read_tokens: 2,
+              cache_creation_tokens: 0,
+              total_tokens: 1,
+              cost: 1,
+              last_seen_ms: NOW_MS,
+            },
+          ],
+        },
+      ],
+      api_key_stats: [
+        {
+          id: 'shared-key',
+          api_key_hash: 'shared-key',
+          auth_provider_snapshot: 'codex',
+          calls: 2,
+          success_calls: 2,
+          failure_calls: 0,
+          success_rate: 1,
+          input_tokens: 10,
+          output_tokens: 0,
+          cached_tokens: 0,
+          cache_read_tokens: 2,
+          cache_creation_tokens: 0,
+          total_tokens: 10,
+          cost: 10,
+          average_latency_ms: 180,
+          last_seen_ms: 1,
+          models: [
+            {
+              model: 'gemini',
+              calls: 1,
+              success_calls: 1,
+              failure_calls: 0,
+              success_rate: 1,
+              input_tokens: 1,
+              output_tokens: 0,
+              cached_tokens: 0,
+              cache_read_tokens: 2,
+              cache_creation_tokens: 0,
+              total_tokens: 1,
+              cost: 1,
+              last_seen_ms: 1,
+            },
+            {
+              model: 'gpt6-astra',
+              calls: 1,
+              success_calls: 1,
+              failure_calls: 0,
+              success_rate: 1,
+              input_tokens: 9,
+              output_tokens: 0,
+              cached_tokens: 0,
+              cache_read_tokens: 0,
+              cache_creation_tokens: 0,
+              total_tokens: 9,
+              cost: 9,
+              last_seen_ms: 1,
+            },
+          ],
+        },
+      ],
+      credential_stats: [
+        {
+          id: 'cx.json',
+          source: 'cx.json',
+          auth_index: 'auth-cx',
+          auth_provider_snapshot: 'codex',
+          calls: 1,
+          success_calls: 1,
+          failure_calls: 0,
+          success_rate: 1,
+          input_tokens: 9,
+          output_tokens: 0,
+          cached_tokens: 0,
+          cache_read_tokens: 0,
+          cache_creation_tokens: 0,
+          total_tokens: 9,
+          cost: 9,
+          average_latency_ms: 240,
+          last_seen_ms: 1,
+        },
+        {
+          id: 'ag.json',
+          source: 'ag.json',
+          auth_index: 'auth-ag',
+          auth_provider_snapshot: 'antigravity',
+          calls: 1,
+          success_calls: 1,
+          failure_calls: 0,
+          success_rate: 1,
+          input_tokens: 1,
+          output_tokens: 0,
+          cached_tokens: 0,
+          cache_read_tokens: 2,
+          cache_creation_tokens: 0,
+          total_tokens: 1,
+          cost: 1,
+          average_latency_ms: 120,
+          last_seen_ms: 1,
+        },
+      ],
+    }, 'hour');
+
+    expect(adapted.providerRows).toHaveLength(2);
+    const codex = adapted.providerRows.find((row) => row.id === 'provider:codex');
+    const antigravity = adapted.providerRows.find((row) => row.id === 'provider:antigravity');
+    expect(codex?.models.map((m) => m.model)).toEqual(['gpt6-astra']);
+    expect(codex?.cacheRate).toBe(0);
+    expect(antigravity?.models.map((m) => m.model)).toEqual(['gemini']);
+    expect(antigravity?.cacheRate).toBe(1);
+
+    // Without provider_stats or channel_share, fallback must pick credentialRows ONLY (not apiKeyRows + credentialRows).
+    const fallbackRows = buildProviderRows([], adapted.apiKeyRows, adapted.credentialRows);
+    expect(fallbackRows).toHaveLength(2);
+    expect(fallbackRows.find((row) => row.id === 'provider:codex')?.estimatedCost).toBe(9);
+    expect(fallbackRows.find((row) => row.id === 'provider:antigravity')?.estimatedCost).toBe(1);
+  });
+
+  it('computes non-zero provider shares when summary is omitted and preserves normalized cache totals across provider models', () => {
+    const adapted = adaptUsageAnalyticsData({
+      generated_at_ms: 1_780_000_000_000,
+      granularity: 'hour',
+      provider_stats: [
+        {
+          provider: 'OpenAI',
+          calls: 3,
+          success_calls: 3,
+          failure_calls: 0,
+          success_rate: 1,
+          input_tokens: 200,
+          output_tokens: 0,
+          cached_tokens: 0,
+          cache_read_tokens: 140,
+          cache_creation_tokens: 50,
+          cache_hit_tokens: 140,
+          cache_hit_input_tokens: 300,
+          cache_hit_rate: 140 / 300,
+          total_tokens: 300,
+          cost: 6,
+          average_latency_ms: 100,
+          latency_samples: 1,
+          models: [
+            {
+              model: 'internal-fast',
+              calls: 3,
+              success_calls: 3,
+              failure_calls: 0,
+              success_rate: 1,
+              input_tokens: 200,
+              output_tokens: 0,
+              cached_tokens: 0,
+              cache_read_tokens: 140,
+              cache_creation_tokens: 50,
+              cache_hit_tokens: 140,
+              cache_hit_input_tokens: 300,
+              total_tokens: 300,
+              cost: 6,
+              last_seen_ms: NOW_MS,
+            },
+          ],
+        },
+        {
+          provider: 'openai',
+          calls: 1,
+          success_calls: 1,
+          failure_calls: 0,
+          success_rate: 1,
+          input_tokens: 100,
+          output_tokens: 0,
+          cached_tokens: 0,
+          cache_read_tokens: 0,
+          cache_creation_tokens: 0,
+          cache_hit_tokens: 0,
+          cache_hit_input_tokens: 100,
+          cache_hit_rate: 0,
+          total_tokens: 100,
+          cost: 4,
+          average_latency_ms: 300,
+          latency_samples: 3,
+          models: [
+            {
+              model: 'gpt-4o',
+              calls: 1,
+              success_calls: 1,
+              failure_calls: 0,
+              success_rate: 1,
+              input_tokens: 100,
+              output_tokens: 0,
+              cached_tokens: 0,
+              cache_read_tokens: 0,
+              cache_creation_tokens: 0,
+              cache_hit_tokens: 0,
+              cache_hit_input_tokens: 100,
+              total_tokens: 100,
+              cost: 4,
+              last_seen_ms: NOW_MS,
+            },
+          ],
+        },
+      ],
+    }, 'hour');
+
+    expect(adapted.providerRows).toHaveLength(1);
+    expect(adapted.providerRows[0]).toMatchObject({
+      id: 'provider:openai',
+      label: 'openai',
+      filterProvider: 'openai',
+      requestCount: 4,
+      estimatedCost: 10,
+      requestShare: 1,
+      costShare: 1,
+      tokenShare: 1,
+    });
+    expect(adapted.providerRows[0].averageLatencyMs).toBeCloseTo(250, 6);
+    expect(adapted.providerRows[0].cacheRate).toBeCloseTo(140 / 400, 6);
+  });
+
+  it('keeps blank provider distinct from literal Unknown in providerRows and providerModel matrix', () => {
+    const providerRows = buildProviderRows([], [], [], undefined, [
+      {
+        provider: '',
+        calls: 2,
+        success_calls: 2,
+        failure_calls: 0,
+        success_rate: 1,
+        input_tokens: 100,
+        output_tokens: 0,
+        cached_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        total_tokens: 100,
+        cost: 2,
+        average_latency_ms: null,
+        models: [
+          {
+            model: 'blank-model',
+            calls: 2,
+            success_calls: 2,
+            failure_calls: 0,
+            success_rate: 1,
+            input_tokens: 100,
+            output_tokens: 0,
+            cached_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            total_tokens: 100,
+            cost: 2,
+            last_seen_ms: NOW_MS,
+          },
+        ],
+      },
+      {
+        provider: 'Unknown',
+        calls: 1,
+        success_calls: 1,
+        failure_calls: 0,
+        success_rate: 1,
+        input_tokens: 50,
+        output_tokens: 0,
+        cached_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        total_tokens: 50,
+        cost: 5,
+        average_latency_ms: null,
+        models: [
+          {
+            model: 'literal-model',
+            calls: 1,
+            success_calls: 1,
+            failure_calls: 0,
+            success_rate: 1,
+            input_tokens: 50,
+            output_tokens: 0,
+            cached_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            total_tokens: 50,
+            cost: 5,
+            last_seen_ms: NOW_MS,
+          },
+        ],
+      },
+    ]);
+
+    expect(providerRows).toHaveLength(2);
+    const blankRow = providerRows.find((row) => row.id === 'provider:');
+    const literalRow = providerRows.find((row) => row.id === 'provider:unknown');
+    expect(blankRow).toMatchObject({
+      label: 'Unknown',
+      requestCount: 2,
+    });
+    expect(blankRow?.filterProvider).toBeUndefined();
+    expect(literalRow).toMatchObject({
+      label: 'Unknown',
+      filterProvider: 'unknown',
+      requestCount: 1,
+    });
+
+    const matrix = buildUsageMatrix({
+      apiKeyRows: [],
+      credentialRows: [],
+      providerRows,
+      dimension: 'providerModel',
+      metric: 'requestCount',
+    });
+    expect(matrix.cells).toHaveLength(2);
+    expect(matrix.cells.find((cell) => cell.rowId === 'provider:')?.columnLabel).toBe('blank-model');
+    expect(matrix.cells.find((cell) => cell.rowId === 'provider:unknown')?.columnLabel).toBe('literal-model');
+  });
+
+  it('builds provider breakdown from channel_share when provider_stats is omitted and computes latency weighted average', () => {
     const usageRow = (overrides: Partial<UsageRankRow>): UsageRankRow => ({
       id: 'row',
       label: 'row',
@@ -1504,471 +1961,70 @@ describe('usage analytics adapters', () => {
         {
           auth_index: 'auth-a',
           auth_provider_snapshot: 'OpenAI',
-          calls: 2,
-          success: 2,
+          calls: 1,
+          success: 1,
           failure: 0,
-          tokens: 200,
-          cost: 0,
-          average_latency_ms: null,
+          tokens: 100,
+          cost: 1,
+          average_latency_ms: 100,
+        },
+        {
+          auth_index: 'auth-b',
+          auth_provider_snapshot: 'openai',
+          calls: 3,
+          success: 3,
+          failure: 0,
+          tokens: 300,
+          cost: 3,
+          average_latency_ms: 300,
         },
       ],
       [],
       credentialRows
     );
 
+    expect(rows).toHaveLength(1);
     expect(rows[0].cacheRate).toBeCloseTo(140 / 300, 6);
+    expect(rows[0].averageLatencyMs).toBeCloseTo(250, 6);
   });
 
-  it('attributes multi-provider API key models accurately using provider_stats', () => {
-    const adapted = adaptUsageAnalyticsData({
-      generated_at_ms: NOW_MS,
-      granularity: 'day',
-      summary: {
-        total_calls: 2,
-        success_calls: 2,
-        failure_calls: 0,
-        success_rate: 1,
-        input_tokens: 1000,
-        output_tokens: 200,
-        cached_tokens: 0,
-        cache_read_tokens: 0,
-        cache_creation_tokens: 0,
-        reasoning_tokens: 0,
-        total_tokens: 1200,
-        total_cost: 10,
-        average_latency_ms: 150,
-        zero_token_calls: 0,
-        rpm_30m: 0,
-        tpm_30m: 0,
-        avg_daily_requests: 2,
-        avg_daily_tokens: 1200,
-        approx_tasks: 2,
-        approx_task_failures: 0,
-        approx_task_success_rate: 1,
-        zero_token_models: [],
-      },
-      channel_share: [
-        {
-          auth_index: 'auth-ag',
-          auth_provider_snapshot: 'antigravity',
-          calls: 1,
-          success: 1,
-          failure: 0,
-          tokens: 200,
-          cost: 1,
-          average_latency_ms: 100,
-        },
-        {
-          auth_index: 'auth-cx',
-          auth_provider_snapshot: 'codex',
-          calls: 1,
-          success: 1,
-          failure: 0,
-          tokens: 1000,
-          cost: 9,
-          average_latency_ms: 200,
-        },
-      ],
-      provider_stats: [
-        {
-          provider: 'codex',
-          calls: 1,
-          success_calls: 1,
-          failure_calls: 0,
-          success_rate: 1,
-          input_tokens: 850,
-          output_tokens: 150,
-          cached_tokens: 0,
-          cache_read_tokens: 0,
-          cache_creation_tokens: 0,
-          cache_hit_tokens: 0,
-          cache_hit_input_tokens: 850,
-          cache_hit_rate: 0,
-          total_tokens: 1000,
-          cost: 9,
-          average_latency_ms: 200,
-          models: [
-            {
-              model: 'gpt6-astra',
-              calls: 1,
-              success_calls: 1,
-              failure_calls: 0,
-              success_rate: 1,
-              input_tokens: 850,
-              output_tokens: 150,
-              cached_tokens: 0,
-              cache_read_tokens: 0,
-              cache_creation_tokens: 0,
-              total_tokens: 1000,
-              cost: 9,
-              last_seen_ms: NOW_MS,
-            },
-          ],
-        },
-        {
-          provider: 'antigravity',
-          calls: 1,
-          success_calls: 1,
-          failure_calls: 0,
-          success_rate: 1,
-          input_tokens: 150,
-          output_tokens: 50,
-          cached_tokens: 0,
-          cache_read_tokens: 0,
-          cache_creation_tokens: 0,
-          cache_hit_tokens: 0,
-          cache_hit_input_tokens: 150,
-          cache_hit_rate: 0,
-          total_tokens: 200,
-          cost: 1,
-          average_latency_ms: 100,
-          models: [
-            {
-              model: 'gemini',
-              calls: 1,
-              success_calls: 1,
-              failure_calls: 0,
-              success_rate: 1,
-              input_tokens: 150,
-              output_tokens: 50,
-              cached_tokens: 0,
-              cache_read_tokens: 0,
-              cache_creation_tokens: 0,
-              total_tokens: 200,
-              cost: 1,
-              last_seen_ms: NOW_MS,
-            },
-          ],
-        },
-      ],
-      api_key_stats: [
-        {
-          id: 'shared-key-hash',
-          api_key_hash: 'shared-key-hash',
-          auth_provider_snapshot: 'antigravity',
-          calls: 2,
-          success_calls: 2,
-          failure_calls: 0,
-          success_rate: 1,
-          input_tokens: 1000,
-          output_tokens: 200,
-          cached_tokens: 0,
-          cache_read_tokens: 0,
-          cache_creation_tokens: 0,
-          total_tokens: 1200,
-          cost: 10,
-          average_latency_ms: 150,
-          last_seen_ms: NOW_MS,
-          models: [
-            {
-              model: 'gpt6-astra',
-              calls: 1,
-              success_calls: 1,
-              failure_calls: 0,
-              success_rate: 1,
-              input_tokens: 850,
-              output_tokens: 150,
-              cached_tokens: 0,
-              cache_read_tokens: 0,
-              cache_creation_tokens: 0,
-              total_tokens: 1000,
-              cost: 9,
-              last_seen_ms: NOW_MS,
-            },
-            {
-              model: 'gemini',
-              calls: 1,
-              success_calls: 1,
-              failure_calls: 0,
-              success_rate: 1,
-              input_tokens: 150,
-              output_tokens: 50,
-              cached_tokens: 0,
-              cache_read_tokens: 0,
-              cache_creation_tokens: 0,
-              total_tokens: 200,
-              cost: 1,
-              last_seen_ms: NOW_MS,
-            },
-          ],
-        },
-      ],
-    }, 'day');
-
-    const byProvider = new Map(adapted.providerRows.map((row) => [row.label, row]));
-    expect(byProvider.get('antigravity')?.models.map((model) => model.model)).toEqual(['gemini']);
-    expect(byProvider.get('codex')?.models.map((model) => model.model)).toEqual(['gpt6-astra']);
-    expect(adapted.apiKeyRows[0].models?.map((model) => model.model)).toEqual([
-      'gpt6-astra',
-      'gemini',
-    ]);
-
-    const matrix = buildUsageMatrix({
-      apiKeyRows: adapted.apiKeyRows,
-      credentialRows: adapted.credentialRows,
-      providerRows: adapted.providerRows,
-      dimension: 'providerModel',
-      metric: 'estimatedCost',
-    });
-    const cellValue = (provider: string, model: string) =>
-      matrix.cells.find((cell) => cell.rowLabel === provider && cell.columnLabel === model)?.value;
-    expect(cellValue('antigravity', 'gemini')).toBe(1);
-    expect(cellValue('antigravity', 'gpt6-astra')).toBeUndefined();
-    expect(cellValue('codex', 'gpt6-astra')).toBe(9);
-  });
-
-  it('keeps blank and literal Unknown providers separate while merging case variants and preserving same model across providers', () => {
+  it('keeps blank provider disjoint from literal __empty__ and converges merged case variants to canonical lowercase', () => {
     const rows = buildProviderRows([], [], [], undefined, [
       {
         provider: '',
-        calls: 3,
-        success_calls: 3,
+        calls: 2,
+        success_calls: 2,
         failure_calls: 0,
         success_rate: 1,
         input_tokens: 100,
-        output_tokens: 20,
+        output_tokens: 10,
         cached_tokens: 0,
-        cache_read_tokens: 20,
+        cache_read_tokens: 0,
         cache_creation_tokens: 0,
-        cache_hit_tokens: 20,
-        cache_hit_input_tokens: 100,
-        total_tokens: 120,
+        total_tokens: 110,
         cost: 2,
         average_latency_ms: 100,
-        latency_samples: 3,
+        latency_samples: 2,
         models: [
           {
             model: 'shared-model',
-            calls: 3,
-            success_calls: 3,
+            calls: 2,
+            success_calls: 2,
             failure_calls: 0,
             success_rate: 1,
             input_tokens: 100,
-            output_tokens: 20,
+            output_tokens: 10,
             cached_tokens: 0,
-            cache_read_tokens: 20,
+            cache_read_tokens: 0,
             cache_creation_tokens: 0,
-            cache_hit_tokens: 20,
-            cache_hit_input_tokens: 100,
-            total_tokens: 120,
+            total_tokens: 110,
             cost: 2,
             last_seen_ms: NOW_MS,
           },
         ],
       },
       {
-        provider: 'Unknown',
-        calls: 1,
-        success_calls: 0,
-        failure_calls: 1,
-        success_rate: 0,
-        input_tokens: 100,
-        output_tokens: 0,
-        cached_tokens: 0,
-        cache_read_tokens: 60,
-        cache_creation_tokens: 0,
-        cache_hit_tokens: 60,
-        cache_hit_input_tokens: 100,
-        total_tokens: 100,
-        cost: 1,
-        average_latency_ms: 300,
-        latency_samples: 1,
-        models: [
-          {
-            model: 'shared-model',
-            calls: 1,
-            success_calls: 0,
-            failure_calls: 1,
-            success_rate: 0,
-            input_tokens: 100,
-            output_tokens: 0,
-            cached_tokens: 0,
-            cache_read_tokens: 60,
-            cache_creation_tokens: 0,
-            cache_hit_tokens: 60,
-            cache_hit_input_tokens: 100,
-            total_tokens: 100,
-            cost: 1,
-            last_seen_ms: NOW_MS + 1000,
-          },
-        ],
-      },
-      {
-        provider: 'Codex',
-        calls: 1,
-        success_calls: 1,
-        failure_calls: 0,
-        success_rate: 1,
-        input_tokens: 25,
-        output_tokens: 5,
-        cached_tokens: 0,
-        cache_read_tokens: 0,
-        cache_creation_tokens: 0,
-        total_tokens: 30,
-        cost: 2,
-        average_latency_ms: 60,
-        latency_samples: 1,
-        models: [
-          {
-            model: 'shared-model',
-            calls: 1,
-            success_calls: 1,
-            failure_calls: 0,
-            success_rate: 1,
-            input_tokens: 25,
-            output_tokens: 5,
-            cached_tokens: 0,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
-            total_tokens: 30,
-            cost: 2,
-            last_seen_ms: NOW_MS,
-          },
-        ],
-      },
-      {
-        provider: 'codex',
-        calls: 1,
-        success_calls: 1,
-        failure_calls: 0,
-        success_rate: 1,
-        input_tokens: 25,
-        output_tokens: 5,
-        cached_tokens: 0,
-        cache_read_tokens: 0,
-        cache_creation_tokens: 0,
-        total_tokens: 30,
-        cost: 3,
-        average_latency_ms: 100,
-        latency_samples: 1,
-        models: [
-          {
-            model: 'shared-model',
-            calls: 1,
-            success_calls: 1,
-            failure_calls: 0,
-            success_rate: 1,
-            input_tokens: 25,
-            output_tokens: 5,
-            cached_tokens: 0,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
-            total_tokens: 30,
-            cost: 3,
-            last_seen_ms: NOW_MS + 500,
-          },
-        ],
-      },
-    ]);
-
-    expect(rows).toHaveLength(3);
-    const byId = new Map(rows.map((row) => [row.id, row]));
-    const blankRow = byId.get('provider:');
-    const literalUnknownRow = byId.get('provider:unknown');
-    const codexRow = byId.get('provider:codex');
-
-    expect(blankRow).toMatchObject({
-      label: 'Unknown',
-      requestCount: 3,
-      successCount: 3,
-      failureCount: 0,
-      estimatedCost: 2,
-      averageLatencyMs: 100,
-    });
-    expect(blankRow?.filterProvider).toBeUndefined();
-    expect(blankRow?.cacheRate).toBeCloseTo(20 / 100, 6);
-    expect(blankRow?.models[0]).toMatchObject({
-      model: 'shared-model',
-      requestCount: 3,
-      estimatedCost: 2,
-    });
-
-    expect(literalUnknownRow).toMatchObject({
-      label: 'Unknown',
-      filterProvider: 'unknown',
-      requestCount: 1,
-      successCount: 0,
-      failureCount: 1,
-      estimatedCost: 1,
-      averageLatencyMs: 300,
-    });
-    expect(literalUnknownRow?.cacheRate).toBeCloseTo(60 / 100, 6);
-    expect(literalUnknownRow?.models[0]).toMatchObject({
-      model: 'shared-model',
-      requestCount: 1,
-      estimatedCost: 1,
-    });
-
-    expect(codexRow).toMatchObject({
-      label: 'codex',
-      filterProvider: 'codex',
-      requestCount: 2,
-      estimatedCost: 5,
-      averageLatencyMs: 80,
-    });
-    expect(codexRow?.models[0]).toMatchObject({
-      model: 'shared-model',
-      requestCount: 2,
-      estimatedCost: 5,
-    });
-  });
-
-  it('keeps blank and literal Unknown providers separate and unifies credentialRows case variants in buildUsageMatrix providerModel', () => {
-    const usageRow = (overrides: Partial<UsageRankRow>): UsageRankRow => ({
-      id: 'row',
-      label: 'row',
-      requestCount: 0,
-      successCount: 0,
-      failureCount: 0,
-      successRate: 0,
-      totalTokens: 0,
-      inputTokens: 0,
-      outputTokens: 0,
-      cachedTokens: 0,
-      cacheReadTokens: 0,
-      cacheCreationTokens: 0,
-      estimatedCost: 0,
-      averageLatencyMs: null,
-      share: 0,
-      ...overrides,
-    });
-
-    const providerRows = buildProviderRows([], [], [], undefined, [
-      {
-        provider: '',
-        calls: 3,
-        success_calls: 3,
-        failure_calls: 0,
-        success_rate: 1,
-        input_tokens: 100,
-        output_tokens: 20,
-        cached_tokens: 0,
-        cache_read_tokens: 0,
-        cache_creation_tokens: 0,
-        total_tokens: 120,
-        cost: 2,
-        average_latency_ms: 100,
-        latency_samples: 3,
-        models: [
-          {
-            model: 'shared-model',
-            calls: 3,
-            success_calls: 3,
-            failure_calls: 0,
-            success_rate: 1,
-            input_tokens: 100,
-            output_tokens: 20,
-            cached_tokens: 0,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
-            total_tokens: 120,
-            cost: 2,
-            last_seen_ms: NOW_MS,
-          },
-        ],
-      },
-      {
-        provider: 'Unknown',
+        provider: '__empty__',
         calls: 1,
         success_calls: 1,
         failure_calls: 0,
@@ -2000,20 +2056,93 @@ describe('usage analytics adapters', () => {
           },
         ],
       },
+      {
+        provider: 'codex',
+        calls: 1,
+        success_calls: 1,
+        failure_calls: 0,
+        success_rate: 1,
+        input_tokens: 25,
+        output_tokens: 5,
+        cached_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        total_tokens: 30,
+        cost: 2,
+        average_latency_ms: 60,
+        latency_samples: 1,
+      },
+      {
+        provider: 'Codex',
+        calls: 1,
+        success_calls: 1,
+        failure_calls: 0,
+        success_rate: 1,
+        input_tokens: 25,
+        output_tokens: 5,
+        cached_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        total_tokens: 30,
+        cost: 3,
+        average_latency_ms: 100,
+        latency_samples: 1,
+      },
     ]);
 
-    const providerMatrix = buildUsageMatrix({
+    expect(rows).toHaveLength(3);
+    const byId = new Map(rows.map((row) => [row.id, row]));
+    expect(byId.get('provider:')).toMatchObject({
+      label: 'Unknown',
+      requestCount: 2,
+      estimatedCost: 2,
+    });
+    expect(byId.get('provider:')?.filterProvider).toBeUndefined();
+    expect(byId.get('provider:__empty__')).toMatchObject({
+      label: '__empty__',
+      filterProvider: '__empty__',
+      requestCount: 1,
+      estimatedCost: 1,
+    });
+    expect(byId.get('provider:codex')).toMatchObject({
+      label: 'codex',
+      filterProvider: 'codex',
+      requestCount: 2,
+      estimatedCost: 5,
+      averageLatencyMs: 80,
+    });
+
+    const matrix = buildUsageMatrix({
       apiKeyRows: [],
       credentialRows: [],
-      providerRows,
+      providerRows: rows,
       dimension: 'providerModel',
       metric: 'estimatedCost',
     });
-    expect(providerMatrix.rowLabels).toEqual(['Unknown', 'Unknown']);
-    expect(providerMatrix.cells).toHaveLength(2);
-    expect(providerMatrix.cells.find((cell) => cell.rowId === 'provider:')?.value).toBe(2);
-    expect(providerMatrix.cells.find((cell) => cell.rowId === 'provider:unknown')?.value).toBe(1);
-    expect(providerMatrix.totalValue).toBe(3);
+    expect(matrix.cells).toHaveLength(2);
+    expect(matrix.cells.find((cell) => cell.rowId === 'provider:')?.value).toBe(2);
+    expect(matrix.cells.find((cell) => cell.rowId === 'provider:__empty__')?.value).toBe(1);
+  });
+
+  it('unifies credentialRows case variants and falls back to credentialRows when providerRows lack models', () => {
+    const usageRow = (overrides: Partial<UsageRankRow>): UsageRankRow => ({
+      id: 'row',
+      label: 'row',
+      requestCount: 0,
+      successCount: 0,
+      failureCount: 0,
+      successRate: 0,
+      totalTokens: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      cachedTokens: 0,
+      cacheReadTokens: 0,
+      cacheCreationTokens: 0,
+      estimatedCost: 0,
+      averageLatencyMs: null,
+      share: 0,
+      ...overrides,
+    });
 
     const credentialFallbackRows: UsageRankRow[] = [
       usageRow({
@@ -2063,7 +2192,7 @@ describe('usage analytics adapters', () => {
         requestCount: 2,
         successCount: 2,
         totalTokens: 200,
-        estimatedCost: 2,
+        estimatedCost: 2.5,
         models: [
           usageRow({
             id: 'shared-model',
@@ -2116,9 +2245,24 @@ describe('usage analytics adapters', () => {
       }),
     ];
 
+    const providerRowsWithoutModels = buildProviderRows([
+      {
+        auth_index: 'auth-codex',
+        auth_provider_snapshot: 'Codex',
+        calls: 4,
+        success: 4,
+        failure: 0,
+        tokens: 500,
+        cost: 6.5,
+        average_latency_ms: 100,
+      },
+    ]);
+    expect(providerRowsWithoutModels[0].models).toEqual([]);
+
     const fallbackMatrix = buildUsageMatrix({
       apiKeyRows: [],
       credentialRows: credentialFallbackRows,
+      providerRows: providerRowsWithoutModels,
       dimension: 'providerModel',
       metric: 'estimatedCost',
     });
@@ -2155,7 +2299,7 @@ describe('usage analytics adapters', () => {
     expect(fallbackMatrix.totalValue).toBe(9.5);
   });
 
-  it('weights merged provider latency by latency_samples and falls back to calls only when absent', () => {
+  it('weights merged provider latency by latency_samples, skips latency_samples <= 0, and isolates zero-call averages', () => {
     const sampleWeighted = buildProviderRows([], [], [], undefined, [
       {
         provider: 'Codex',
@@ -2189,9 +2333,45 @@ describe('usage analytics adapters', () => {
         average_latency_ms: 300,
         latency_samples: 1,
       },
+      {
+        provider: 'codex',
+        calls: 50,
+        success_calls: 50,
+        failure_calls: 0,
+        success_rate: 1,
+        input_tokens: 50,
+        output_tokens: 0,
+        cached_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        total_tokens: 50,
+        cost: 0,
+        average_latency_ms: 999,
+        latency_samples: 0,
+      },
     ]);
     expect(sampleWeighted).toHaveLength(1);
     expect(sampleWeighted[0].averageLatencyMs).toBeCloseTo(200, 6);
+
+    const unsampledOnly = buildProviderRows([], [], [], undefined, [
+      {
+        provider: 'codex',
+        calls: 10,
+        success_calls: 10,
+        failure_calls: 0,
+        success_rate: 1,
+        input_tokens: 100,
+        output_tokens: 0,
+        cached_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        total_tokens: 100,
+        cost: 1,
+        average_latency_ms: 400,
+        latency_samples: 0,
+      },
+    ]);
+    expect(unsampledOnly[0].averageLatencyMs).toBeNull();
 
     const legacyCallWeighted = buildProviderRows([], [], [], undefined, [
       {
@@ -2224,61 +2404,117 @@ describe('usage analytics adapters', () => {
         cost: 1,
         average_latency_ms: 300,
       },
+      {
+        provider: 'codex',
+        calls: 0,
+        success_calls: 0,
+        failure_calls: 0,
+        success_rate: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        cached_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        total_tokens: 0,
+        cost: 0,
+        average_latency_ms: 900,
+      },
     ]);
     expect(legacyCallWeighted).toHaveLength(1);
     expect(legacyCallWeighted[0].averageLatencyMs).toBeCloseTo((100 * 100 + 300) / 101, 6);
+
+    const unweightedOnly = buildProviderRows([], [], [], undefined, [
+      {
+        provider: 'codex',
+        calls: 0,
+        success_calls: 0,
+        failure_calls: 0,
+        success_rate: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        cached_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        total_tokens: 0,
+        cost: 0,
+        average_latency_ms: 250,
+      },
+    ]);
+    expect(unweightedOnly[0].averageLatencyMs).toBeCloseTo(250, 6);
   });
 
-  it('computes non-zero provider shares for provider-only responses without summary', () => {
-    const adapted = adaptUsageAnalyticsData(
+  it('computes accurate cacheRate on provider-only provider_stats rows without explicit cache_hit_tokens', () => {
+    const rows = buildProviderRows([], [], [], undefined, [
       {
-        generated_at_ms: NOW_MS,
-        granularity: 'day',
-        provider_stats: [
-          {
-            provider: 'codex',
-            calls: 3,
-            success_calls: 3,
-            failure_calls: 0,
-            success_rate: 1,
-            input_tokens: 700,
-            output_tokens: 200,
-            cached_tokens: 0,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
-            total_tokens: 900,
-            cost: 9,
-            average_latency_ms: 150,
-            latency_samples: 3,
-          },
-          {
-            provider: 'antigravity',
-            calls: 1,
-            success_calls: 1,
-            failure_calls: 0,
-            success_rate: 1,
-            input_tokens: 80,
-            output_tokens: 20,
-            cached_tokens: 0,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
-            total_tokens: 100,
-            cost: 1,
-            average_latency_ms: 100,
-            latency_samples: 1,
-          },
-        ],
+        provider: 'codex',
+        calls: 2,
+        success_calls: 2,
+        failure_calls: 0,
+        success_rate: 1,
+        input_tokens: 200,
+        output_tokens: 40,
+        cached_tokens: 20,
+        cache_read_tokens: 60,
+        cache_creation_tokens: 10,
+        total_tokens: 240,
+        cost: 2,
+        average_latency_ms: 100,
       },
-      'day'
-    );
+      {
+        provider: 'OpenAI',
+        calls: 1,
+        success_calls: 1,
+        failure_calls: 0,
+        success_rate: 1,
+        input_tokens: 100,
+        output_tokens: 10,
+        cached_tokens: 0,
+        cache_read_tokens: 50,
+        cache_creation_tokens: 0,
+        cache_hit_tokens: 50,
+        cache_hit_input_tokens: 100,
+        total_tokens: 110,
+        cost: 1,
+        average_latency_ms: 100,
+      },
+      {
+        provider: 'openai',
+        calls: 1,
+        success_calls: 1,
+        failure_calls: 0,
+        success_rate: 1,
+        input_tokens: 100,
+        output_tokens: 10,
+        cached_tokens: 0,
+        cache_read_tokens: 30,
+        cache_creation_tokens: 0,
+        cache_hit_tokens: 999,
+        total_tokens: 110,
+        cost: 1,
+        average_latency_ms: 100,
+      },
+      {
+        provider: 'antigravity',
+        calls: 2,
+        success_calls: 2,
+        failure_calls: 0,
+        success_rate: 1,
+        input_tokens: 0,
+        output_tokens: 0,
+        cached_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        cache_hit_rate: 0.25,
+        total_tokens: 0,
+        cost: 0,
+        average_latency_ms: null,
+      },
+    ]);
 
-    const byProvider = new Map(adapted.providerRows.map((row) => [row.filterProvider, row]));
-    expect(byProvider.get('codex')?.requestShare).toBeCloseTo(0.75, 6);
-    expect(byProvider.get('codex')?.costShare).toBeCloseTo(0.9, 6);
-    expect(byProvider.get('codex')?.tokenShare).toBeCloseTo(0.9, 6);
-    expect(byProvider.get('antigravity')?.requestShare).toBeCloseTo(0.25, 6);
-    expect(byProvider.get('antigravity')?.costShare).toBeCloseTo(0.1, 6);
-    expect(byProvider.get('antigravity')?.tokenShare).toBeCloseTo(0.1, 6);
+    const byId = new Map(rows.map((row) => [row.id, row]));
+    expect(byId.get('provider:codex')?.cacheRate).toBeCloseTo(80 / 200, 6);
+    expect(byId.get('provider:openai')?.cacheRate).toBeCloseTo(80 / 200, 6);
+    expect(byId.get('provider:antigravity')?.cacheRate).toBeCloseTo(0.25, 6);
   });
 
   it('never leaks apiKeyRows models or double-counts in legacy buildProviderRows and buildUsageMatrix fallbacks', () => {
@@ -2889,6 +3125,133 @@ describe('usage anomaly drilldown', () => {
     ).toBe(
       `/monitoring?from_ms=${NOW_MS}&to_ms=${NOW_MS + HOUR_MS}&model=gpt-4o&api_key_hash=abcdef1234&provider=openai&auth_file=codex-auth.json&project_id=project-1&request_type=codex&status=failed&search=req-42&min_latency_ms=10000&cache_status=hit`
     );
+  });
+
+  it('displays updated CPA v8 provider aliases for Interactions, native, and OpenAI credentials over stale snapshots', () => {
+    const credentialDisplayContext = {
+      authMetaMap: new Map(),
+      authFileMap: new Map(),
+      sourceInfoMap: buildSourceInfoMap({
+        interactionsApiKeys: [
+          {
+            name: 'Interactions Alias',
+            apiKey: 'AIza-inter-1234567890',
+            authIndex: 'inter-idx-1',
+          },
+        ],
+        claudeApiKeys: [
+          {
+            name: 'Anthropic Renamed',
+            prefix: 'old-claude',
+            apiKey: 'sk-ant-1234567890abcdef',
+            authIndex: 'claude-idx-1',
+          },
+        ],
+        openaiCompatibility: [
+          {
+            name: 'OpenRouter Renamed',
+            baseUrl: 'https://openrouter.ai/api/v1',
+            apiKeyEntries: [{ apiKey: 'sk-or-1111111111aaaa', authIndex: 'or-idx-1' }],
+          },
+        ],
+      }),
+      channelByAuthIndex: new Map(),
+    };
+
+    const rows = buildCredentialRows(
+      [
+        {
+          id: 'cred-interactions',
+          source: 'm:AIza...7890',
+          source_hash: 'hash-inter',
+          auth_index: 'inter-idx-1',
+          auth_file_snapshot: '',
+          account_snapshot: 'interactions-apikey',
+          auth_label_snapshot: 'interactions-apikey',
+          auth_provider_snapshot: 'interactions',
+          calls: 5,
+          success_calls: 5,
+          failure_calls: 0,
+          success_rate: 1,
+          input_tokens: 200,
+          output_tokens: 50,
+          cached_tokens: 0,
+          cache_read_tokens: 0,
+          cache_creation_tokens: 0,
+          total_tokens: 250,
+          cost: 0.25,
+          average_latency_ms: 420,
+          last_seen_ms: NOW_MS,
+        },
+        {
+          id: 'cred-claude',
+          source: 't:old-claude',
+          source_hash: 'hash-claude',
+          auth_index: 'claude-idx-1',
+          auth_file_snapshot: '',
+          account_snapshot: 'Old Claude Name',
+          auth_label_snapshot: 'Old Claude Name',
+          auth_provider_snapshot: 'claude',
+          calls: 2,
+          success_calls: 2,
+          failure_calls: 0,
+          success_rate: 1,
+          input_tokens: 80,
+          output_tokens: 20,
+          cached_tokens: 0,
+          cache_read_tokens: 0,
+          cache_creation_tokens: 0,
+          total_tokens: 100,
+          cost: 0.1,
+          average_latency_ms: 300,
+          last_seen_ms: NOW_MS,
+        },
+        {
+          id: 'cred-openai',
+          source: 'm:sk-o...aaaa',
+          source_hash: 'hash-openai',
+          auth_index: 'or-idx-1',
+          auth_file_snapshot: '',
+          account_snapshot: 'Old OpenRouter',
+          auth_label_snapshot: 'Old OpenRouter',
+          auth_provider_snapshot: 'openai',
+          calls: 1,
+          success_calls: 1,
+          failure_calls: 0,
+          success_rate: 1,
+          input_tokens: 40,
+          output_tokens: 10,
+          cached_tokens: 0,
+          cache_read_tokens: 0,
+          cache_creation_tokens: 0,
+          total_tokens: 50,
+          cost: 0.05,
+          average_latency_ms: 250,
+          last_seen_ms: NOW_MS,
+        },
+      ],
+      undefined,
+      credentialDisplayContext
+    );
+
+    expect(rows[0]).toMatchObject({
+      id: 'cred-interactions',
+      label: 'Interactions Alias',
+      account: 'Interactions Alias',
+      provider: 'interactions',
+    });
+    expect(rows[1]).toMatchObject({
+      id: 'cred-claude',
+      label: 'Anthropic Renamed',
+      account: 'Anthropic Renamed',
+      provider: 'claude',
+    });
+    expect(rows[2]).toMatchObject({
+      id: 'cred-openai',
+      label: 'OpenRouter Renamed',
+      account: 'OpenRouter Renamed',
+      provider: 'openai',
+    });
   });
 
   it('marks cost formatting and comparison cost deltas unavailable in degraded mode', () => {

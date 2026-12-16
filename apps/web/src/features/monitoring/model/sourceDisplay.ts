@@ -2,22 +2,45 @@ import type { CredentialInfo } from '@/types/sourceInfo';
 import { buildSourceInfoMap, resolveSourceDisplay } from '@/utils/sourceResolver';
 import { isOpaqueUsageSourceId, normalizeAuthIndex } from '@/utils/usage';
 import { maskEmailLike, readString } from './base';
+import {
+  formatApiKeyDisplayName,
+  isMaskedApiKeyPreview,
+  resolveApiKeyDisplayName,
+  resolveOriginDefaultName,
+  type ApiKeyDisplayInfo,
+} from './apiKeys';
 import type { MonitoringAuthMeta, MonitoringChannelMeta } from './types';
 
-const GENERIC_PROVIDER_LABELS = new Set([
-  'codex',
-  'antigravity',
-  'openai',
-  'openai-compatibility',
-  'gemini',
-  'claude',
-  'vertex',
-  'xai',
-  'x-ai',
-  'grok',
-  'devin',
-  'meta',
-]);
+const GENERIC_PROVIDER_LABELS: Record<string, true> = {
+  codex: true,
+  antigravity: true,
+  openai: true,
+  'openai-compatibility': true,
+  gemini: true,
+  'gemini-apikey': true,
+  'gemini-api-key': true,
+  interactions: true,
+  'gemini-interactions': true,
+  'interactions-apikey': true,
+  'interactions-api-key': true,
+  claude: true,
+  'claude-apikey': true,
+  'claude-api-key': true,
+  'codex-apikey': true,
+  'codex-api-key': true,
+  vertex: true,
+  'vertex-apikey': true,
+  'vertex-api-key': true,
+  'vertex-compat': true,
+  xai: true,
+  'xai-apikey': true,
+  'xai-api-key': true,
+  'x-ai': true,
+  grok: true,
+  meta: true,
+  'meta-apikey': true,
+  'meta-api-key': true,
+};
 
 const hasReadableValue = (value: string | null | undefined) => {
   const trimmed = readString(value);
@@ -25,7 +48,7 @@ const hasReadableValue = (value: string | null | undefined) => {
 };
 
 export const isGenericMonitoringProviderLabel = (value: string) =>
-  GENERIC_PROVIDER_LABELS.has(value.trim().toLowerCase());
+  Object.prototype.hasOwnProperty.call(GENERIC_PROVIDER_LABELS, value.trim().toLowerCase());
 
 export const isProviderLikeMonitoringLabel = (
   value: string | null | undefined,
@@ -39,10 +62,7 @@ export const isProviderLikeMonitoringLabel = (
   }
 
   const providerValue = readString(provider);
-  return (
-    Boolean(providerValue) &&
-    candidate.toLowerCase() === providerValue.toLowerCase()
-  );
+  return Boolean(providerValue) && candidate.toLowerCase() === providerValue.toLowerCase();
 };
 
 /**
@@ -88,6 +108,8 @@ export type MonitoringSourceDisplayInput = {
   authLabel?: string | null;
   account?: string | null;
   apiKeyAlias?: string | null;
+  apiKeyMasked?: string | null;
+  apiKeyOrigin?: string | null;
 };
 
 export type MonitoringSourceDisplayContext = {
@@ -96,6 +118,8 @@ export type MonitoringSourceDisplayContext = {
   sourceInfoMap?: ReturnType<typeof buildSourceInfoMap>;
   channelByAuthIndex: Map<string, MonitoringChannelMeta>;
   apiKeyAliasMap?: Map<string, string>;
+  apiKeyDisplayMap?: ReadonlyMap<string, ApiKeyDisplayInfo>;
+  language?: string;
 };
 
 export type MonitoringSourceDisplay = {
@@ -111,6 +135,7 @@ export type MonitoringSourceDisplay = {
   channelHost: string;
   provider: string;
   fallbackId: string;
+  apiKeyLabel: string;
 };
 
 const shortHash = (value: string | null | undefined) => {
@@ -154,8 +179,33 @@ export const buildMonitoringSourceDisplay = (
     snapshotProvider
   );
   const apiKeyHash = readString(input.apiKeyHash).toLowerCase();
+  const apiKeyDisplay = apiKeyHash ? context.apiKeyDisplayMap?.get(apiKeyHash) : undefined;
+  const explicitAlias = readString(input.apiKeyAlias);
+  const explicitMasked = readString(input.apiKeyMasked);
+  const explicitOrigin = readString(input.apiKeyOrigin);
+  const resolvedDirectoryAlias = apiKeyDisplay
+    ? resolveApiKeyDisplayName(apiKeyDisplay, context.language)
+    : '';
+  const effectiveMasked = readString(apiKeyDisplay?.maskedPreview) || explicitMasked;
+  const synthesizedSnapshotAlias =
+    explicitAlias || explicitOrigin || effectiveMasked
+      ? formatApiKeyDisplayName(
+          explicitAlias ||
+            resolveOriginDefaultName(explicitOrigin || apiKeyDisplay?.origin, context.language),
+          effectiveMasked,
+          apiKeyDisplay?.lifecycle === 'superseded',
+          context.language,
+          apiKeyDisplay?.lifecycle === 'rotated'
+        )
+      : '';
   const apiKeyAlias = firstReadable(
-    input.apiKeyAlias,
+    explicitAlias && apiKeyDisplay?.label && explicitAlias === apiKeyDisplay.label
+      ? resolvedDirectoryAlias
+      : explicitAlias && effectiveMasked && !explicitAlias.includes(effectiveMasked)
+        ? `${explicitAlias} (${effectiveMasked})`
+        : explicitAlias,
+    resolvedDirectoryAlias,
+    synthesizedSnapshotAlias,
     apiKeyHash ? context.apiKeyAliasMap?.get(apiKeyHash) : ''
   );
   const snapshotAccount = readString(input.accountSnapshot);
@@ -163,57 +213,102 @@ export const buildMonitoringSourceDisplay = (
   const explicitChannel = readString(input.channel);
   const explicitLabel = readString(input.authLabel);
   const explicitAccount = readString(input.account);
+  const nonOpaqueExplicitAccount =
+    explicitAccount && !isOpaqueUsageSourceId(explicitAccount) ? explicitAccount : '';
+  const nonOpaqueSnapshotAccount =
+    snapshotAccount && !isOpaqueUsageSourceId(snapshotAccount) ? snapshotAccount : '';
+  const nonOpaqueExplicitLabel =
+    explicitLabel && !isOpaqueUsageSourceId(explicitLabel) ? explicitLabel : '';
+  const nonOpaqueSnapshotLabel =
+    snapshotLabel && !isOpaqueUsageSourceId(snapshotLabel) ? snapshotLabel : '';
 
-  const account = firstReadable(
-    authMeta?.account,
-    explicitAccount,
-    snapshotAccount,
-    explicitLabel,
-    snapshotLabel
-  );
-  const provider = firstReadable(authMeta?.provider, snapshotProvider, sourceMeta.type);
-  const channel = firstReadable(channelMeta?.name, explicitChannel, provider);
-  const channelHost = firstReadable(channelMeta?.host);
   const resolvedSourceName = firstReadable(sourceMeta.displayName);
-  const labelCandidates = firstReadable(authMeta?.label, explicitLabel, snapshotLabel);
+  const readableResolvedSourceName =
+    resolvedSourceName && !isOpaqueUsageSourceId(resolvedSourceName) ? resolvedSourceName : '';
   const configuredSourceName = Boolean(
     resolvedSourceName &&
       sourceMeta.identityKey &&
       !sourceMeta.identityKey.startsWith('source:') &&
       !sourceMeta.identityKey.startsWith('auth:')
   );
-  // Prefer key-disambiguated source names (e.g. "kuaileshifu #1") over the bare
-  // OpenAI-compatible provider/channel name when multi-key providers share a label.
+  const matchedConfiguredByAuthIndex = Boolean(
+    authIndex !== '-' && sourceInfoMap.byAuthIndex.get(authIndex)
+  );
+  const isConfiguredApiKeySource =
+    configuredSourceName && !authMeta && matchedConfiguredByAuthIndex;
+  const account = firstReadable(
+    authMeta?.account,
+    isConfiguredApiKeySource ? '' : nonOpaqueExplicitAccount,
+    isConfiguredApiKeySource ? '' : nonOpaqueSnapshotAccount,
+    isConfiguredApiKeySource ? '' : nonOpaqueExplicitLabel,
+    isConfiguredApiKeySource ? '' : nonOpaqueSnapshotLabel,
+    isConfiguredApiKeySource ? resolvedSourceName : '',
+    readableResolvedSourceName,
+    isConfiguredApiKeySource ? '' : explicitAccount,
+    isConfiguredApiKeySource ? '' : snapshotAccount,
+    isConfiguredApiKeySource ? '' : explicitLabel,
+    isConfiguredApiKeySource ? '' : snapshotLabel
+  );
+  const provider = firstReadable(authMeta?.provider, snapshotProvider, sourceMeta.type);
+  const channel = firstReadable(
+    channelMeta?.name,
+    isConfiguredApiKeySource ? '' : explicitChannel,
+    provider
+  );
+  const channelHost = firstReadable(channelMeta?.host);
+  const labelCandidates = firstReadable(
+    authMeta?.label,
+    nonOpaqueExplicitLabel,
+    nonOpaqueSnapshotLabel
+  );
+  const hasNonGenericSnapshotIdentity =
+    (Boolean(labelCandidates) && !isProviderLikeMonitoringLabel(labelCandidates, provider)) ||
+    (Boolean(account) && !isProviderLikeMonitoringLabel(account, provider));
+  // Prefer live configured API-key provider aliases (and key-disambiguated names
+  // such as "kuaileshifu #1") over stale historical snapshot/channel labels only
+  // when authIndex matched a live configured API-key entry.
   const sourceLabel = firstReadable(
+    isConfiguredApiKeySource ? resolvedSourceName : '',
     resolvedSourceName &&
       (isKeyDisambiguatedLabel(resolvedSourceName, channel) ||
         isKeyDisambiguatedLabel(resolvedSourceName, channelHost) ||
         isKeyDisambiguatedLabel(resolvedSourceName, labelCandidates) ||
         isKeyDisambiguatedLabel(resolvedSourceName, account) ||
-        (configuredSourceName &&
-          isProviderLikeMonitoringLabel(firstReadable(labelCandidates, account), provider)))
+        (configuredSourceName && !hasNonGenericSnapshotIdentity))
       ? resolvedSourceName
       : '',
     labelCandidates,
     account,
-    resolvedSourceName
+    resolvedSourceName,
+    explicitLabel,
+    snapshotLabel
   );
   const sourceMasked = maskEmailLike(sourceLabel || sourceMeta.displayName);
   const accountMasked = maskEmailLike(account || sourceLabel);
-  const fallbackId = shortHash(input.sourceHash || input.apiKeyHash || authIndex);
-  const nonGenericChannel =
-    channel && !isProviderLikeMonitoringLabel(channel, provider) ? channel : '';
+  const maskedFallbackCandidate = firstReadable(
+    apiKeyDisplay?.maskedPreview,
+    explicitMasked,
+    apiKeyDisplay?.masked
+  );
+  const fallbackId = readString(input.sourceHash)
+    ? shortHash(input.sourceHash)
+    : maskedFallbackCandidate && isMaskedApiKeyPreview(maskedFallbackCandidate)
+      ? maskedFallbackCandidate
+      : shortHash(maskedFallbackCandidate || input.apiKeyHash || authIndex);
+  const nonGenericChannel = channel && !isGenericMonitoringProviderLabel(channel) ? channel : '';
   const nonGenericSource =
-    sourceMasked && !isProviderLikeMonitoringLabel(sourceMasked, provider) ? sourceMasked : '';
+    sourceMasked && !isGenericMonitoringProviderLabel(sourceMasked) ? sourceMasked : '';
   const readableNonGenericSource =
     nonGenericSource && !isOpaqueUsageSourceId(nonGenericSource) ? nonGenericSource : '';
+  const readableSourceMasked =
+    sourceMasked && !isOpaqueUsageSourceId(sourceMasked) ? sourceMasked : '';
   const readableAccountMasked =
     accountMasked && !isOpaqueUsageSourceId(accountMasked) ? accountMasked : '';
   const opaqueSource = isOpaqueUsageSourceId(sourceMasked)
     ? sourceMasked
     : isOpaqueUsageSourceId(accountMasked)
-    ? accountMasked
-    : '';
+      ? accountMasked
+      : '';
   const keyDisambiguatedSource =
     readableNonGenericSource &&
     (isKeyDisambiguatedLabel(readableNonGenericSource, channel) ||
@@ -225,11 +320,12 @@ export const buildMonitoringSourceDisplay = (
   const primary =
     firstReadable(
       keyDisambiguatedSource,
+      isConfiguredApiKeySource ? readableNonGenericSource : '',
       nonGenericChannel,
       channelHost,
       readableNonGenericSource,
-      readableAccountMasked,
       provider && !isGenericMonitoringProviderLabel(provider) ? provider : '',
+      readableAccountMasked,
       apiKeyAlias,
       channel,
       provider,
@@ -242,8 +338,8 @@ export const buildMonitoringSourceDisplay = (
     readableAccountMasked && !isRedundantMonitoringLabel(readableAccountMasked, primary)
       ? readableAccountMasked
       : '',
-    readableNonGenericSource && !isRedundantMonitoringLabel(readableNonGenericSource, primary)
-      ? readableNonGenericSource
+    readableSourceMasked && !isRedundantMonitoringLabel(readableSourceMasked, primary)
+      ? readableSourceMasked
       : '',
     apiKeyAlias && !isRedundantMonitoringLabel(apiKeyAlias, primary) ? apiKeyAlias : '',
     channel && !isRedundantMonitoringLabel(channel, primary) ? channel : '',
@@ -260,7 +356,8 @@ export const buildMonitoringSourceDisplay = (
         provider,
         authIndex !== '-' ? `#${shortHash(authIndex)}` : '',
         readString(input.sourceHash),
-        readString(input.apiKeyHash),
+        apiKeyAlias ? '' : readString(input.apiKeyHash),
+        apiKeyAlias,
       ].filter(hasReadableValue)
     )
   ).join(' · ');
@@ -278,5 +375,6 @@ export const buildMonitoringSourceDisplay = (
     channelHost: channelHost || '-',
     provider: provider || '-',
     fallbackId,
+    apiKeyLabel: apiKeyAlias,
   };
 };

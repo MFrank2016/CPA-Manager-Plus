@@ -27,15 +27,25 @@ import {
 import type { AccountRow } from './accountRows';
 
 export const CODEX_COOLDOWN_OWNER = 'cpamp_usage_429';
-const NON_FAILURE_GATEWAY_STATES = new Set([
-  '',
-  'active',
-  'available',
-  'enabled',
-  'healthy',
-  'ok',
-  'disabled',
-]);
+const NON_FAILURE_GATEWAY_STATES: Record<string, true> = {
+  '': true,
+  active: true,
+  available: true,
+  enabled: true,
+  healthy: true,
+  ok: true,
+  disabled: true,
+};
+
+export interface CodexCooldownTarget {
+  authIndex: string;
+  gateway: boolean;
+  manager: QuotaCooldownInfo | null;
+  accountId: string | null;
+  accountSnapshot: string | null;
+  credentialSignature: string;
+  gatewaySignature: string;
+}
 
 export const canReconcileCodexCooldownFromQuota = (
   quota: CodexQuotaState,
@@ -111,8 +121,8 @@ export const readCodexGatewayCooldown = (file: AuthFileItem) => {
     [...codes, textStatus ?? 0].some((code) => code >= 400 && code !== 402 && code !== 429) ||
     /\b(?:401|403|forbidden)\b|\bmanually[_ -]disabled\b/.test(statusText) ||
     isObservedCodexAuthenticationError(status, message) ||
-    (message !== '' && !NON_FAILURE_GATEWAY_STATES.has(message) && classify(message) !== 'quota') ||
-    (!quota && (file.unavailable === true || !NON_FAILURE_GATEWAY_STATES.has(status)));
+    (message !== '' && !NON_FAILURE_GATEWAY_STATES[message] && classify(message) !== 'quota') ||
+    (!quota && (file.unavailable === true || !NON_FAILURE_GATEWAY_STATES[status]));
   return { quota, blocked, status, message, codes };
 };
 
@@ -148,10 +158,33 @@ export const classifyCodexCooldownIdentity = (
   return 'matching';
 };
 
+export const hasSameCodexCredentialIdentity = (
+  expected: AuthFileItem,
+  live: AuthFileItem
+): boolean => {
+  if (
+    expected.name !== live.name ||
+    classifyCodexCooldownIdentity(expected, null) !== 'matching' ||
+    classifyCodexCooldownIdentity(live, null) !== 'matching'
+  ) {
+    return false;
+  }
+  const expectedIdentity = resolveCredentialIdentity(expected);
+  const liveIdentity = resolveCredentialIdentity(live);
+  return (
+    expectedIdentity.provider === 'codex' &&
+    liveIdentity.provider === 'codex' &&
+    expectedIdentity.authIndex !== null &&
+    expectedIdentity.authIndex === liveIdentity.authIndex &&
+    expectedIdentity.accountId === liveIdentity.accountId &&
+    expectedIdentity.accountSnapshot === liveIdentity.accountSnapshot
+  );
+};
+
 export const getCodexCooldownTarget = (
   file: AuthFileItem,
   cooldowns: Iterable<QuotaCooldownInfo>
-) => {
+): CodexCooldownTarget | null => {
   const identity = resolveCredentialIdentity(file);
   if (
     identity.provider !== 'codex' ||
@@ -204,12 +237,10 @@ export const getCodexCooldownTarget = (
   };
 };
 
-export type CodexCooldownTarget = NonNullable<ReturnType<typeof getCodexCooldownTarget>>;
-
 const getRecordVersion = (record: QuotaCooldownInfo | null) =>
   record &&
   JSON.stringify([
-    record.id,
+    record.cooldownId,
     record.updatedAtMs,
     record.accountId,
     record.authFileName,
@@ -237,9 +268,9 @@ export const matchesCodexCooldownTarget = (
 
 export const hasCodexCooldownGeneration = (
   record: QuotaCooldownInfo
-): record is QuotaCooldownInfo & { id: number; updatedAtMs: number } =>
-  Number.isSafeInteger(record.id) &&
-  (record.id ?? 0) > 0 &&
+): record is QuotaCooldownInfo & { cooldownId: number; updatedAtMs: number } =>
+  Number.isSafeInteger(record.cooldownId) &&
+  (record.cooldownId ?? 0) > 0 &&
   Number.isSafeInteger(record.updatedAtMs) &&
   (record.updatedAtMs ?? 0) > 0;
 
@@ -277,7 +308,7 @@ export async function reconcileCodexCooldown({
   readCooldowns: () => Promise<QuotaCooldownInfo[]>;
   resetGateway: (authIndex: string) => Promise<boolean>;
   recoverManager: (
-    record: QuotaCooldownInfo & { id: number; updatedAtMs: number }
+    record: QuotaCooldownInfo & { cooldownId: number; updatedAtMs: number }
   ) => Promise<boolean>;
 }): Promise<CodexCooldownOutcome> {
   const verified = async (gatewayWasReset = false) => {

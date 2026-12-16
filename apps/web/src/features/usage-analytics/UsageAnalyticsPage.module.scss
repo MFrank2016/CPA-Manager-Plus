@@ -1,27 +1,19 @@
 .page {
-  --usage-surface: var(--bg-primary);
-  --usage-muted-surface: var(--surface-subtle);
-  --usage-border: var(--border-color);
-  --usage-strong-border: var(--border-primary);
-  --usage-text: var(--text-primary);
-  --usage-muted: var(--text-secondary);
-  --usage-primary: var(--primary-color);
-  --usage-primary-soft: var(--color-primary-light-9);
   display: grid;
-  gap: 16px;
+  gap: var(--app-gap);
   min-width: 0;
-  color: var(--usage-text);
+  color: var(--text-primary);
 }
 
-.compactSelectTrigger {
-  min-width: 150px !important;
-  height: 32px !important;
-  border-radius: 10px !important;
+.page .compactSelectTrigger,
+.compactSelectTrigger.compactSelectTrigger {
+  height: var(--control-height-sm);
+  padding: 0 2px 0 10px;
+  border-radius: var(--app-radius-sm);
   font-size: 12px;
   font-weight: 700;
 }
 
-.controlsPanel,
 .chartPanel,
 .panel,
 .tablePanel,
@@ -30,28 +22,11 @@
 .overviewCard,
 .anomalyPanel,
 .alertPanel,
-.emptyState {
-  border: 1px solid var(--usage-border);
-  border-radius: 14px;
-  background: var(--usage-surface);
-  box-shadow: var(--shadow-lg);
-}
-
-.controlsPanel {
-  display: grid;
-  overflow: hidden;
-  border-radius: 18px;
-}
-
-.controlsTabsRow {
-  display: flex;
-  align-items: center;
-  justify-content: flex-start;
-  min-width: 0;
-  padding: 14px 16px;
-  overflow-x: auto;
-  border-bottom: 1px solid color-mix(in srgb, var(--usage-border) 72%, transparent);
-  scrollbar-width: thin;
+.pausedNoticePanel {
+  border: 1px solid var(--border-color);
+  border-radius: var(--app-radius-lg);
+  background: var(--bg-primary);
+  box-shadow: var(--app-specular-highlight);
 }
 
 .tabs {
@@ -59,85 +34,22 @@
   width: fit-content;
 }
 
-.controlsFilterSection {
+.controlsToolbar {
   display: grid;
-  gap: 14px;
+  gap: 12px;
   min-width: 0;
-  padding: 14px 16px 16px;
-  background: color-mix(in srgb, var(--usage-muted-surface) 34%, var(--usage-surface));
 }
 
 .controlBar {
-  display: grid;
-  grid-template-columns: auto auto minmax(220px, 1fr);
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
 }
 
-.segmentedControl {
-  display: inline-flex;
-  align-items: center;
+.controlSegmented {
   min-width: 0;
   max-width: 100%;
-  overflow-x: auto;
-  border: 1px solid var(--usage-border);
-  border-radius: 12px;
-  background: var(--usage-muted-surface);
-  scrollbar-width: thin;
-}
-
-.segmentButton {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: 0 0 auto;
-  min-height: 34px;
-  padding: 0 14px;
-  border: 0;
-  border-left: 1px solid color-mix(in srgb, var(--usage-border) 72%, transparent);
-  border-radius: 0;
-  background: transparent;
-  color: color-mix(in srgb, var(--usage-muted) 84%, var(--usage-text));
-  font: inherit;
-  font-size: 13px;
-  font-weight: 700;
-  line-height: 1;
-  white-space: nowrap;
-  cursor: pointer;
-  box-shadow: none;
-}
-
-.segmentButton:first-child {
-  border-left: 0;
-}
-
-.segmentButton:hover {
-  color: var(--usage-text);
-  background: color-mix(in srgb, var(--usage-primary) 5%, var(--usage-surface));
-  transform: none;
-}
-
-.segmentButton:disabled,
-.segmentButton:disabled:hover {
-  opacity: 0.45;
-  cursor: not-allowed;
-  background: transparent;
-  color: color-mix(in srgb, var(--usage-muted) 84%, var(--usage-text));
-}
-
-.segmentButtonActive,
-.segmentButtonActive:hover {
-  border-left-color: transparent;
-  background: color-mix(in srgb, var(--usage-primary) 12%, var(--usage-surface));
-  color: var(--usage-primary);
-  font-weight: 800;
-  box-shadow: none;
-  transform: none;
-}
-
-.segmentButtonActive + .segmentButton {
-  border-left-color: transparent;
 }
 
 .refreshControls {
@@ -146,36 +58,33 @@
   justify-content: flex-end;
   gap: 10px;
   flex-wrap: wrap;
+  margin-left: auto;
   min-width: 0;
 }
 
-.filterMeta {
-  color: var(--usage-muted);
-  font-size: 12px;
-  font-weight: 600;
-  white-space: nowrap;
+.refreshControls :global(.btn),
+.customRangeRow :global(.btn) {
+  height: var(--control-height-sm);
+  min-height: var(--control-height-sm);
+  padding-top: 0;
+  padding-bottom: 0;
 }
 
-.filterActionButton {
+.filterMeta {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  min-height: 34px;
-  padding: 0 12px;
-  border: 1px solid var(--usage-border);
-  border-radius: 12px;
-  background: var(--usage-muted-surface);
-  color: var(--usage-primary);
+  min-height: var(--control-height-sm);
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: var(--app-radius-sm);
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
   font-size: 12px;
-  font-weight: 700;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
-  cursor: pointer;
 }
 
-.filterActionButton:hover {
-  border-color: color-mix(in srgb, var(--usage-primary) 35%, var(--usage-strong-border));
-  background: color-mix(in srgb, var(--usage-primary) 6%, var(--usage-surface));
-}
 
 .filterBar {
   display: grid;
@@ -183,30 +92,31 @@
   min-width: 0;
 }
 
-.scopeSearchBar {
-  display: flex;
-  align-items: center;
-  gap: 10px;
+.scopeSearchWrap {
+  width: 100%;
+  max-width: 420px;
   min-width: 0;
-  min-height: 38px;
-  padding: 0 12px;
-  border: 1px solid var(--usage-border);
-  border-radius: 12px;
-  background: var(--usage-surface);
-  color: var(--usage-muted);
 
-  input {
-    flex: 1 1 260px;
-    min-width: 0;
-    border: 0;
-    background: transparent;
-    color: var(--usage-text);
-    font: inherit;
-    font-size: 13px;
-    outline: none;
+  :global(.form-group) {
+    margin-bottom: 0;
   }
 }
 
+.scopeSearchInput:global(.input) {
+  height: var(--control-height-sm);
+  min-height: var(--control-height-sm);
+  padding-top: 0;
+  padding-right: 36px;
+  padding-bottom: 0;
+  border-radius: var(--app-radius-sm);
+  background: var(--bg-primary);
+  font-size: 13px;
+}
+
+.searchIcon {
+  color: var(--text-secondary);
+  pointer-events: none;
+}
 .scopeSearchClear {
   display: inline-flex;
   align-items: center;
@@ -215,14 +125,14 @@
   width: 26px;
   height: 26px;
   border: 0;
-  border-radius: 8px;
+  border-radius: var(--app-radius-xs);
   background: transparent;
-  color: var(--usage-muted);
+  color: var(--text-secondary);
   cursor: pointer;
 
   &:hover {
-    background: color-mix(in srgb, var(--usage-primary) 8%, var(--usage-surface));
-    color: var(--usage-primary);
+    background: color-mix(in srgb, var(--primary-color) 8%, var(--bg-primary));
+    color: var(--primary-text);
   }
 }
 
@@ -233,9 +143,65 @@
   gap: 8px;
 }
 
-.filterSelectTrigger {
-  height: 36px !important;
-  border-radius: 12px !important;
+.mobileFilterActions {
+  display: none;
+}
+
+.mobileFilterButton:global(.btn.btn-sm) {
+  gap: 6px;
+  flex: 0 0 auto;
+  height: var(--control-height-sm);
+  min-height: var(--control-height-sm);
+  border-radius: var(--app-radius-sm);
+}
+
+.mobileFilterCount {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: var(--app-radius-pill);
+  background: var(--primary-solid);
+  color: var(--primary-contrast);
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.mobileFilterSummary {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mobileFilterSheetStack {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.mobileFilterSheetMeta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding-top: 4px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.filterGrid .filterSelectTrigger,
+.filterSelectTrigger.filterSelectTrigger {
+  height: var(--control-height-sm);
+  border-radius: var(--app-radius-sm);
   font-size: 12px;
   font-weight: 600;
 }
@@ -245,8 +211,7 @@
   min-width: 0;
 }
 
-.customRangeRow,
-.apiSearchBar {
+.customRangeRow {
   display: flex;
   align-items: center;
   gap: 10px;
@@ -255,15 +220,14 @@
 }
 
 .customRangeRow input,
-.advancedGrid input,
-.apiSearchBar input {
-  min-height: 38px;
+.advancedGrid input {
+  min-height: var(--control-height-sm);
   min-width: 0;
   padding: 0 12px;
-  border: 1px solid var(--usage-border);
-  border-radius: 10px;
-  background: var(--usage-surface);
-  color: var(--usage-text);
+  border: 1px solid var(--border-color);
+  border-radius: var(--app-radius-sm);
+  background: var(--bg-primary);
+  color: var(--text-primary);
   font: inherit;
 }
 
@@ -279,6 +243,10 @@
 
   label {
     display: grid;
+    gap: 5px;
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 700;
   }
 }
 
@@ -286,296 +254,6 @@
   display: grid;
   gap: 12px;
   min-width: 0;
-}
-
-.usageSummaryGrid {
-  display: grid;
-  grid-template-columns: repeat(var(--usage-summary-columns, 5), minmax(0, 1fr));
-  grid-auto-rows: minmax(112px, auto);
-  gap: 10px;
-  min-width: 0;
-}
-
-.usageSummaryCard {
-  --summary-accent: var(--usage-primary);
-
-  position: relative;
-  isolation: isolate;
-  overflow: visible;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  min-width: 0;
-  min-height: 112px;
-  padding: 12px;
-  border: 1px solid var(--usage-border);
-  border-radius: var(--app-radius-md);
-  background: var(--usage-surface);
-  box-shadow: var(--shadow);
-  transition:
-    transform 0.18s ease,
-    border-color 0.18s ease,
-    background-color 0.18s ease,
-    box-shadow 0.18s ease;
-}
-
-.usageSummaryCardPrimary,
-.usageSummaryCardSecondary {
-  height: auto;
-  min-height: 112px;
-  padding: 12px;
-}
-
-.usageSummaryGridCompact {
-  grid-auto-rows: minmax(96px, auto);
-  gap: 8px;
-}
-
-.usageSummaryCardCompact {
-  gap: 16px;
-  min-height: 96px;
-  padding: 10px;
-
-  .usageSummaryIcon {
-    width: 24px;
-    height: 24px;
-    flex-basis: 24px;
-
-    svg {
-      width: 14px;
-      height: 14px;
-    }
-  }
-
-  .usageSummaryLabel {
-    font-size: 11px;
-  }
-
-  .usageSummaryCardBody {
-    margin-top: 0;
-  }
-
-  .usageSummaryValue {
-    font-size: 15px;
-    line-height: 1.1;
-  }
-}
-
-.usageSummaryCard:hover {
-  z-index: 5;
-  border-color: var(--usage-strong-border);
-  box-shadow: var(--shadow-lg);
-  transform: translateY(-1px);
-}
-
-.usageSummaryCard:focus-within {
-  z-index: 5;
-}
-
-.usageSummaryCardHeader {
-  position: relative;
-  z-index: 1;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.usageSummaryCardExtra {
-  margin-left: auto;
-  display: flex;
-  align-items: center;
-  flex: 0 0 auto;
-  z-index: 2;
-}
-
-.usageSummaryIcon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  flex: 0 0 28px;
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--summary-accent) 12%, transparent);
-  color: var(--summary-accent);
-
-  svg {
-    width: 16px;
-    height: 16px;
-  }
-}
-
-.usageSummaryLabel {
-  min-width: 0;
-  overflow: hidden;
-  color: var(--usage-muted);
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0;
-  text-overflow: ellipsis;
-  text-transform: none;
-  white-space: nowrap;
-}
-
-.usageSummaryCardBody {
-  position: relative;
-  z-index: 1;
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  margin-top: auto;
-}
-
-.usageSummaryValueWrap {
-  position: relative;
-  display: block;
-  width: 100%;
-  max-width: 100%;
-  min-width: 0;
-}
-
-.usageSummaryValue {
-  min-width: 0;
-  max-width: 100%;
-  color: var(--usage-text);
-  font-size: 24px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  line-height: 1.05;
-  letter-spacing: 0;
-  overflow-wrap: anywhere;
-  white-space: normal;
-}
-
-.usageSummaryValue[tabindex='0'] {
-  cursor: help;
-}
-
-.usageSummaryValue[tabindex='0']:focus-visible {
-  border-radius: 6px;
-  outline: 0;
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--summary-accent) 28%, transparent);
-}
-
-.usageSummaryValueTooltip {
-  position: absolute;
-  bottom: calc(100% + 8px);
-  left: 0;
-  z-index: 4;
-  display: grid;
-  gap: 3px;
-  width: max-content;
-  min-width: min(160px, 100%);
-  max-width: min(280px, calc(100vw - 32px));
-  padding: 8px 10px;
-  border: 1px solid color-mix(in srgb, var(--summary-accent) 78%, var(--usage-border));
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--summary-accent) 92%, var(--usage-text));
-  color: var(--primary-contrast, #fff);
-  box-shadow: 0 14px 30px color-mix(in srgb, var(--summary-accent) 28%, transparent);
-  opacity: 0;
-  pointer-events: none;
-  transform: translateY(4px);
-  transition:
-    opacity 0.14s ease,
-    transform 0.14s ease;
-}
-
-.usageSummaryValueTooltip::after {
-  content: '';
-  position: absolute;
-  bottom: -5px;
-  left: 16px;
-  width: 9px;
-  height: 9px;
-  border-right: 1px solid color-mix(in srgb, var(--summary-accent) 78%, var(--usage-border));
-  border-bottom: 1px solid color-mix(in srgb, var(--summary-accent) 78%, var(--usage-border));
-  background: inherit;
-  transform: rotate(45deg);
-}
-
-.usageSummaryValueWrap:hover .usageSummaryValueTooltip,
-.usageSummaryValueWrap:focus-within .usageSummaryValueTooltip {
-  opacity: 1;
-  transform: translateY(0);
-}
-
-.usageSummaryValueTooltipLabel {
-  color: color-mix(in srgb, var(--primary-contrast, #fff) 72%, transparent);
-  font-size: 10px;
-  font-weight: 700;
-  line-height: 1.2;
-  white-space: nowrap;
-}
-
-.usageSummaryValueTooltipValue {
-  color: var(--primary-contrast, #fff);
-  font-size: 13px;
-  font-weight: 800;
-  font-variant-numeric: tabular-nums;
-  line-height: 1.2;
-  overflow-wrap: anywhere;
-}
-
-.usageSummaryMeta {
-  display: block;
-  margin-top: 5px;
-  color: var(--usage-muted);
-  font-size: 11px;
-  font-weight: 500;
-  line-height: 1.35;
-  overflow-wrap: anywhere;
-}
-
-.usageSummaryCardChart {
-  position: absolute;
-  right: 8px;
-  bottom: 8px;
-  z-index: 0;
-  width: calc(46% - 8px);
-  min-width: 72px;
-  height: 28px;
-  color: var(--summary-accent);
-  opacity: 0.5;
-  pointer-events: none;
-
-  svg {
-    display: block;
-    width: 100%;
-    height: 100%;
-  }
-
-  path {
-    fill: none;
-    stroke: currentColor;
-    stroke-width: 2;
-    opacity: 0.22;
-  }
-}
-
-.summaryAccentAmber {
-  --summary-accent: #f59e0b;
-}
-
-.summaryAccentBlue {
-  --summary-accent: #3b82f6;
-}
-
-.summaryAccentCyan {
-  --summary-accent: #06b6d4;
-}
-
-.summaryAccentGreen {
-  --summary-accent: #10b981;
-}
-
-.summaryAccentRed {
-  --summary-accent: #ef4444;
-}
-
-.summaryAccentTeal {
-  --summary-accent: #14b8a6;
 }
 
 .tonegood {
@@ -589,6 +267,7 @@
 .tonebad {
   color: var(--error-color);
 }
+
 
 .chartPanel,
 .tablePanel,
@@ -620,7 +299,7 @@
   h3,
   p {
     margin: 4px 0 0;
-    color: var(--usage-muted);
+    color: var(--text-secondary);
     font-size: 12px;
     line-height: 1.5;
   }
@@ -629,7 +308,7 @@
   a {
     border: 0;
     background: transparent;
-    color: var(--usage-primary);
+    color: var(--primary-text);
     font-size: 13px;
     font-weight: 700;
     cursor: pointer;
@@ -644,14 +323,15 @@
   button {
     display: inline-flex;
     align-items: center;
-    gap: 8px;
-    min-height: 34px;
-    padding: 0 12px;
-    border: 1px solid var(--usage-border);
-    border-radius: 10px;
-    background: var(--usage-surface);
-    color: var(--usage-muted);
-    font-size: 13px;
+    gap: 7px;
+    min-height: var(--control-height-sm);
+    padding: 0 11px;
+    border: 1px solid var(--border-color);
+    border-radius: var(--app-radius-sm);
+    background: var(--surface-subtle);
+    color: var(--text-secondary);
+    font: inherit;
+    font-size: 12px;
     font-weight: 700;
     cursor: pointer;
 
@@ -659,33 +339,34 @@
       width: 10px;
       height: 10px;
       border: 2px solid var(--metric-color, currentColor);
-      border-radius: 3px;
-      background: transparent !important;
+      border-radius: var(--app-radius-xs);
+      background: transparent;
+      box-sizing: border-box;
+      transition:
+        background-color 0.14s ease,
+        border-color 0.14s ease,
+        box-shadow 0.14s ease;
+    }
+
+    &:hover:not(:disabled) {
+      border-color: color-mix(in srgb, var(--metric-color, var(--primary-color)) 38%, var(--border-color));
+      color: var(--text-primary);
+    }
+
+    &:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
     }
   }
 
-  button:disabled {
-    opacity: 0.45;
-    cursor: not-allowed;
-  }
-
   .metricChipActive {
-    border-color: color-mix(
-      in srgb,
-      var(--metric-color, var(--usage-primary)) 38%,
-      var(--usage-border)
-    );
-    background: color-mix(
-      in srgb,
-      var(--metric-color, var(--usage-primary)) 10%,
-      var(--usage-surface)
-    );
-    color: color-mix(in srgb, var(--metric-color, var(--usage-primary)) 78%, var(--usage-text));
-    box-shadow: inset 0 0 0 1px
-      color-mix(in srgb, var(--metric-color, var(--usage-primary)) 10%, transparent);
+    border-color: color-mix(in srgb, var(--metric-color, var(--primary-color)) 44%, var(--border-color));
+    background: color-mix(in srgb, var(--metric-color, var(--primary-color)) 10%, var(--bg-primary));
+    color: var(--text-primary);
 
     span {
-      background: var(--metric-color, currentColor) !important;
+      background: var(--metric-color, currentColor);
+      box-shadow: 0 0 0 2px color-mix(in srgb, var(--metric-color, currentColor) 18%, transparent);
     }
   }
 }
@@ -724,7 +405,7 @@
   justify-content: space-between;
   width: 148px;
   transform: translateX(-50%);
-  color: var(--usage-muted);
+  color: var(--text-secondary);
   font-size: 11px;
   font-weight: 700;
   line-height: 1;
@@ -736,7 +417,7 @@
   min-height: 180px;
   place-items: center;
   gap: 8px;
-  color: var(--usage-muted);
+  color: var(--text-secondary);
   font-size: 13px;
   font-weight: 700;
   text-align: center;
@@ -746,13 +427,6 @@
   overflow: hidden;
 }
 
-// ECharts keeps append-to-body tooltips at their last desktop coordinates after
-// hiding them. Remove only the hidden overlay from layout so a viewport change
-// cannot create blank document-level horizontal scrolling.
-.echartsTooltipWrapper[style*='visibility: hidden'] {
-  display: none !important;
-}
-
 .echartsTooltip {
   display: grid;
   gap: 8px;
@@ -760,8 +434,9 @@
   padding: 12px;
 
   b {
-    color: #0f172a;
-    font-size: 13px;
+    color: var(--text-primary);
+    font-size: 12px;
+    font-weight: 700;
   }
 }
 
@@ -769,8 +444,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 18px;
-  color: #64748b;
+  gap: 14px;
+  color: var(--text-secondary);
   font-size: 12px;
 
   span {
@@ -780,8 +455,9 @@
   }
 
   strong {
-    color: #0f172a;
-    font-weight: 800;
+    color: var(--text-primary);
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
   }
 }
 
@@ -802,10 +478,10 @@
   gap: 12px;
   min-width: 0;
   padding: 2px 2px 6px;
-  border-bottom: 1px solid color-mix(in srgb, var(--usage-border), transparent 30%);
+  border-bottom: 1px solid color-mix(in srgb, var(--border-color), transparent 30%);
 
   span {
-    color: var(--usage-muted);
+    color: var(--text-secondary);
     font-size: 11px;
     line-height: 1;
     white-space: nowrap;
@@ -814,9 +490,10 @@
   strong {
     min-width: 0;
     overflow: hidden;
-    color: var(--usage-text);
+    color: var(--text-primary);
     font-size: 20px;
-    font-weight: 800;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
     line-height: 1;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -836,16 +513,16 @@
   min-width: 0;
   padding: 7px;
   border: 1px solid transparent;
-  border-radius: 7px;
+  border-radius: var(--app-radius-sm);
   background: transparent;
-  color: var(--usage-muted);
+  color: var(--text-secondary);
   transition:
     border-color 0.16s ease,
     background-color 0.16s ease;
 
   &:hover {
-    border-color: var(--usage-border);
-    background: color-mix(in srgb, var(--usage-muted-surface), transparent 35%);
+    border-color: var(--border-color);
+    background: color-mix(in srgb, var(--surface-subtle), transparent 35%);
   }
 }
 
@@ -862,9 +539,9 @@
   align-items: center;
   gap: 7px;
   min-width: 0;
-  color: color-mix(in srgb, var(--usage-muted) 82%, var(--usage-text));
+  color: color-mix(in srgb, var(--text-secondary) 82%, var(--text-primary));
   font-size: 12px;
-  font-weight: 650;
+  font-weight: 600;
 
   span {
     min-width: 0;
@@ -878,23 +555,23 @@
   flex: 0 0 auto;
   width: 8px;
   height: 8px;
-  border-radius: 2px;
+  border-radius: var(--app-radius-xs);
 }
 
 .costShareRankMeta {
   display: inline-flex;
   align-items: baseline;
   gap: 7px;
-  color: var(--usage-muted);
+  color: var(--text-secondary);
   font-size: 11px;
-  font-weight: 650;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 
   strong {
-    color: var(--usage-text);
+    color: var(--text-primary);
     font-size: 12px;
-    font-weight: 750;
+    font-weight: 700;
   }
 }
 
@@ -902,8 +579,8 @@
   display: block;
   height: 7px;
   overflow: hidden;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--usage-muted-surface), transparent 18%);
+  border-radius: var(--app-radius-pill);
+  background: color-mix(in srgb, var(--surface-subtle), transparent 18%);
 }
 
 .costShareRankBar {
@@ -937,7 +614,7 @@
 
   p {
     margin-top: 4px;
-    color: var(--usage-muted);
+    color: var(--text-secondary);
     font-size: 13px;
   }
 }
@@ -951,19 +628,20 @@
   span {
     min-height: 24px;
     padding: 3px 8px;
-    border-radius: 999px;
-    background: color-mix(in srgb, var(--error-color) 10%, var(--usage-surface));
+    border-radius: var(--app-radius-pill);
+    background: color-mix(in srgb, var(--error-color) 10%, var(--bg-primary));
     color: var(--error-color);
     font-size: 12px;
     font-weight: 700;
+    white-space: nowrap;
   }
 }
 
 .anomalyMetrics {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  border: 1px solid var(--usage-border);
-  border-radius: 12px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--app-radius-md);
   overflow: hidden;
 
   div {
@@ -971,7 +649,7 @@
     gap: 4px;
     min-width: 0;
     padding: 12px;
-    border-right: 1px solid var(--usage-border);
+    border-right: 1px solid var(--border-color);
 
     &:last-child {
       border-right: 0;
@@ -980,13 +658,14 @@
 
   span,
   em {
-    color: var(--usage-muted);
+    color: var(--text-secondary);
     font-size: 12px;
     font-style: normal;
   }
 
   strong {
     font-size: 16px;
+    font-variant-numeric: tabular-nums;
   }
 
   em {
@@ -1006,7 +685,7 @@
     gap: 4px;
     margin: 0;
     padding-left: 18px;
-    color: var(--usage-muted);
+    color: var(--text-secondary);
     font-size: 12px;
   }
 }
@@ -1050,41 +729,6 @@
 
 .trendMetricTabs {
   max-width: 100%;
-
-  .segmentButton {
-    min-height: 32px;
-    padding: 0 14px;
-    border: 0;
-    border-left: 1px solid color-mix(in srgb, var(--usage-border) 72%, transparent);
-    background: transparent;
-    color: color-mix(in srgb, var(--usage-muted) 84%, var(--usage-text));
-    box-shadow: none;
-    transform: none;
-
-    &:first-child {
-      border-left: 0;
-    }
-
-    &:hover {
-      background: color-mix(in srgb, var(--usage-primary) 5%, var(--usage-surface));
-      color: var(--usage-text);
-      transform: none;
-    }
-  }
-
-  .segmentButtonActive,
-  .segmentButtonActive:hover {
-    border-left-color: transparent;
-    background: color-mix(in srgb, var(--usage-primary) 12%, var(--usage-surface));
-    color: var(--usage-primary);
-    font-weight: 800;
-    box-shadow: none;
-    transform: none;
-  }
-
-  .segmentButtonActive + .segmentButton {
-    border-left-color: transparent;
-  }
 }
 
 .trendEntityHeader {
@@ -1106,24 +750,21 @@
 
   h3 {
     margin: 0;
-    color: var(--usage-muted);
+    color: var(--text-secondary);
     font-size: 13px;
-    font-weight: 800;
+    font-weight: 700;
     line-height: 1.3;
   }
 }
 
-.apiSearchBar {
+.apiSearchWrap {
   flex: 0 1 320px;
-  padding: 0 12px;
-  border: 1px solid var(--usage-border);
-  border-radius: 12px;
-  background: var(--usage-surface);
+  width: 100%;
+  max-width: 320px;
+  min-width: 0;
 
-  input {
-    flex: 1 1 120px;
-    border: 0;
-    background: transparent;
+  :global(.form-group) {
+    margin-bottom: 0;
   }
 }
 
@@ -1152,15 +793,16 @@
   th,
   td {
     padding: 10px 12px;
-    border-bottom: 1px solid var(--usage-border);
+    border-bottom: 1px solid var(--border-color);
     text-align: left;
     white-space: nowrap;
+    font-variant-numeric: tabular-nums;
   }
 
   th {
-    color: var(--usage-muted);
+    color: var(--text-secondary);
     font-size: 12px;
-    font-weight: 800;
+    font-weight: 700;
   }
 
   tbody tr {
@@ -1168,17 +810,19 @@
 
     &:hover,
     &.selectedRow {
-      background: var(--usage-primary-soft);
+      background: var(--color-primary-light-9);
     }
   }
 }
 
+.tableWrap .modelTable,
 .modelTable {
-  min-width: 860px !important;
+  min-width: 860px;
 }
 
+.tableWrap .modelRankTable,
 .modelRankTable {
-  min-width: 1180px !important;
+  min-width: 1180px;
 }
 
 // Rank tables are almost entirely numeric from the third column on;
@@ -1192,16 +836,19 @@
   }
 }
 
+.tableWrap .apiKeyTable,
 .apiKeyTable {
-  min-width: 1120px !important;
+  min-width: 1120px;
 }
 
+.tableWrap .anomalyTable,
 .anomalyTable {
-  min-width: 980px !important;
+  min-width: 980px;
 }
 
+.tableWrap .apiKeyContextTable,
 .apiKeyContextTable {
-  min-width: 1080px !important;
+  min-width: 1080px;
 
   th:nth-child(n + 6),
   td:nth-child(n + 6) {
@@ -1209,8 +856,9 @@
   }
 }
 
+.tableWrap .drilldownTable,
 .drilldownTable {
-  min-width: 920px !important;
+  min-width: 920px;
 }
 
 .inlineEmpty {
@@ -1219,7 +867,7 @@
   place-items: center;
   align-content: center;
   gap: 8px;
-  color: var(--usage-muted);
+  color: var(--text-secondary);
   font-size: 13px;
   font-weight: 700;
   text-align: center;
@@ -1232,23 +880,24 @@
   align-items: center;
   min-height: 24px;
   padding: 2px 8px;
-  border-radius: 999px;
+  border-radius: var(--app-radius-pill);
   font-size: 12px;
-  font-weight: 800;
+  font-weight: 700;
+  white-space: nowrap;
 }
 
 .severitylow {
-  background: color-mix(in srgb, #0ea5a7 13%, var(--usage-surface));
-  color: #0f766e;
+  background: var(--data-badge-neutral-bg);
+  color: var(--data-badge-neutral-text);
 }
 
 .severitymedium {
-  background: color-mix(in srgb, #f97316 14%, var(--usage-surface));
-  color: #c2410c;
+  background: var(--data-badge-warning-bg);
+  color: var(--data-badge-warning-text);
 }
 
 .severityhigh {
-  background: color-mix(in srgb, var(--error-color) 12%, var(--usage-surface));
+  background: color-mix(in srgb, var(--error-color) 12%, var(--bg-primary));
   color: var(--error-color);
 }
 
@@ -1261,44 +910,42 @@
   em {
     min-height: 22px;
     padding: 2px 7px;
-    border-radius: 999px;
-    background: var(--usage-muted-surface);
-    color: var(--usage-muted);
+    border-radius: var(--app-radius-pill);
+    background: var(--surface-subtle);
+    color: var(--text-secondary);
     font-size: 12px;
     font-style: normal;
     font-weight: 700;
+    white-space: nowrap;
   }
 }
 
 .linkButton {
   border: 0;
   background: transparent;
-  color: var(--usage-primary);
+  color: var(--primary-text);
   font: inherit;
-  font-weight: 800;
+  font-weight: 700;
   cursor: pointer;
 
   &:disabled {
-    color: var(--usage-muted);
-    opacity: 0.6;
+    color: var(--text-tertiary);
     cursor: not-allowed;
   }
 }
 
 .monoCell {
-  font-family:
-    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New',
-    monospace;
+  font-family: var(--font-mono);
   font-size: 12px;
 }
 
 .statusFailed {
-  background: color-mix(in srgb, var(--error-color) 10%, var(--usage-surface));
+  background: color-mix(in srgb, var(--error-color) 10%, var(--bg-primary));
   color: var(--error-color);
 }
 
 .statusSuccess {
-  background: color-mix(in srgb, var(--success-color) 12%, var(--usage-surface));
+  background: color-mix(in srgb, var(--success-color) 12%, var(--bg-primary));
   color: var(--success-color);
 }
 
@@ -1317,20 +964,20 @@
   justify-content: center;
   padding: 0;
   border: 1px solid transparent;
-  border-radius: 7px;
+  border-radius: var(--app-radius-xs);
   background: transparent;
-  color: var(--usage-muted);
+  color: var(--text-secondary);
   cursor: pointer;
 }
 
 .entityCopyButton:hover {
-  border-color: color-mix(in srgb, var(--usage-primary) 30%, var(--usage-border));
-  background: color-mix(in srgb, var(--usage-primary) 8%, var(--usage-surface));
-  color: var(--usage-primary);
+  border-color: color-mix(in srgb, var(--primary-color) 30%, var(--border-color));
+  background: color-mix(in srgb, var(--primary-color) 8%, var(--bg-primary));
+  color: var(--primary-text);
 }
 
 .entityCopyButton:focus-visible {
-  outline: 2px solid color-mix(in srgb, var(--usage-primary) 45%, transparent);
+  outline: 2px solid color-mix(in srgb, var(--primary-color) 45%, transparent);
   outline-offset: 2px;
 }
 
@@ -1338,7 +985,7 @@
   display: inline-flex;
   align-items: center;
   min-height: 26px;
-  color: var(--usage-muted);
+  color: var(--text-secondary);
   font-size: 12px;
   font-weight: 700;
 }
@@ -1353,8 +1000,8 @@
   gap: 10px;
   align-items: center;
   padding: 12px;
-  border: 1px solid var(--usage-border);
-  border-radius: 12px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--app-radius-md);
 
   div {
     display: grid;
@@ -1364,7 +1011,7 @@
 
   span,
   em {
-    color: var(--usage-muted);
+    color: var(--text-secondary);
     font-size: 12px;
     font-style: normal;
   }
@@ -1401,23 +1048,23 @@
     gap: 5px;
     min-width: 0;
     padding: 10px 12px;
-    border: 1px solid var(--usage-border);
-    border-radius: 10px;
-    background: color-mix(in srgb, var(--usage-muted-surface) 70%, var(--usage-surface));
+    border: 1px solid var(--border-color);
+    border-radius: var(--app-radius-md);
+    background: color-mix(in srgb, var(--surface-subtle) 70%, var(--bg-primary));
   }
 
   span {
-    color: var(--usage-muted);
+    color: var(--text-secondary);
     font-size: 11px;
-    font-weight: 800;
+    font-weight: 700;
   }
 
   strong {
     min-width: 0;
     overflow: hidden;
-    color: var(--usage-text);
+    color: var(--text-primary);
     font-size: 12px;
-    font-weight: 800;
+    font-weight: 700;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
@@ -1438,9 +1085,9 @@
 
   h3 {
     margin: 0;
-    color: var(--usage-text);
+    color: var(--text-primary);
     font-size: 14px;
-    font-weight: 800;
+    font-weight: 700;
     line-height: 1.3;
   }
 }
@@ -1455,13 +1102,13 @@
     gap: 6px;
     min-width: 0;
     padding: 12px;
-    border: 1px solid var(--usage-border);
-    border-radius: 12px;
-    background: var(--usage-muted-surface);
+    border: 1px solid var(--border-color);
+    border-radius: var(--app-radius-md);
+    background: var(--surface-subtle);
   }
 
   span {
-    color: var(--usage-muted);
+    color: var(--text-secondary);
     font-size: 12px;
     font-weight: 700;
   }
@@ -1470,6 +1117,7 @@
     min-width: 0;
     overflow: hidden;
     font-size: 18px;
+    font-variant-numeric: tabular-nums;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
@@ -1497,8 +1145,8 @@
     min-height: 28px;
     padding: 6px 8px;
     overflow: hidden;
-    border-radius: 8px;
-    background: var(--usage-muted-surface);
+    border-radius: var(--app-radius-sm);
+    background: var(--surface-subtle);
     font-size: 12px;
     font-weight: 700;
   }
@@ -1507,7 +1155,7 @@
     position: absolute;
     inset: 0 auto 0 0;
     z-index: 0;
-    background: color-mix(in srgb, var(--usage-primary) 18%, transparent);
+    background: color-mix(in srgb, var(--primary-color) 18%, transparent);
   }
 
   b,
@@ -1524,8 +1172,9 @@
   }
 
   em {
-    color: var(--usage-muted);
+    color: var(--text-secondary);
     font-style: normal;
+    font-variant-numeric: tabular-nums;
   }
 }
 
@@ -1533,7 +1182,7 @@
   display: inline-flex;
   min-height: 34px;
   align-items: center;
-  color: var(--usage-muted);
+  color: var(--text-secondary);
   font-size: 12px;
   font-weight: 700;
 }
@@ -1549,10 +1198,10 @@
   gap: 4px 10px;
   min-width: 0;
   padding: 12px;
-  border: 1px solid var(--usage-border);
-  border-radius: 12px;
-  background: var(--usage-muted-surface);
-  color: var(--usage-text);
+  border: 1px solid var(--border-color);
+  border-radius: var(--app-radius-md);
+  background: var(--surface-subtle);
+  color: var(--text-primary);
   text-align: left;
   cursor: pointer;
 
@@ -1562,8 +1211,8 @@
     width: 30px;
     height: 30px;
     place-items: center;
-    border-radius: 10px;
-    background: color-mix(in srgb, currentColor 10%, var(--usage-surface));
+    border-radius: var(--app-radius-sm);
+    background: color-mix(in srgb, currentColor 10%, var(--bg-primary));
   }
 
   strong,
@@ -1578,7 +1227,7 @@
   }
 
   em {
-    color: var(--usage-muted);
+    color: var(--text-secondary);
     font-size: 12px;
     font-style: normal;
     line-height: 1.45;
@@ -1586,7 +1235,7 @@
 }
 
 .insightinfo {
-  color: #2563eb;
+  color: var(--primary-text);
 }
 
 .insightsuccess {
@@ -1594,35 +1243,37 @@
 }
 
 .insightwarning {
-  color: #f97316;
+  color: var(--data-badge-warning-text);
 }
 
 .insightdanger {
   color: var(--error-color);
 }
 
+.tableWrap .compactTable,
 .compactTable {
-  min-width: 760px !important;
+  min-width: 760px;
 }
 
+.tableWrap .providerOverviewTable,
 .providerOverviewTable {
-  min-width: 1040px !important;
+  min-width: 1040px;
 }
 
 .toggleControl {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  min-height: 32px;
-  color: var(--usage-muted);
+  min-height: var(--control-height-sm);
+  color: var(--text-secondary);
   font-size: 12px;
-  font-weight: 800;
+  font-weight: 700;
   white-space: nowrap;
 
   input {
     width: 16px;
     height: 16px;
-    accent-color: var(--usage-primary);
+    accent-color: var(--primary-color);
   }
 }
 
@@ -1641,9 +1292,9 @@
   align-items: center;
   min-width: 0;
   padding: 10px;
-  border: 1px solid var(--usage-border);
-  border-radius: 12px;
-  background: var(--usage-muted-surface);
+  border: 1px solid var(--border-color);
+  border-radius: var(--app-radius-md);
+  background: var(--surface-subtle);
 
   div {
     display: grid;
@@ -1660,7 +1311,7 @@
   }
 
   div span {
-    color: var(--usage-muted);
+    color: var(--text-secondary);
     font-size: 12px;
   }
 }
@@ -1672,17 +1323,18 @@
   min-height: 28px;
   align-items: center;
   overflow: hidden;
-  border-radius: 9px;
-  background: var(--usage-surface);
-  color: var(--usage-text);
+  border-radius: var(--app-radius-sm);
+  background: var(--bg-primary);
+  color: var(--text-primary);
   font-size: 12px;
-  font-weight: 800;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
 
   i {
     position: absolute;
     inset: 0 auto 0 0;
     z-index: 0;
-    background: color-mix(in srgb, var(--usage-primary) 18%, transparent);
+    background: color-mix(in srgb, var(--primary-color) 18%, transparent);
   }
 
   b {
@@ -1699,25 +1351,26 @@
   align-items: center;
   min-height: 32px;
   padding: 0 4px;
-  color: var(--usage-muted);
+  color: var(--text-secondary);
   font-size: 12px;
 
   i {
     width: 9px;
     height: 9px;
-    border-radius: 999px;
+    border-radius: 50%;
   }
 
   b {
     overflow: hidden;
-    color: var(--usage-text);
+    color: var(--text-primary);
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
   em {
     font-style: normal;
-    font-weight: 800;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
   }
 }
 
@@ -1726,23 +1379,24 @@
   align-items: center;
   min-height: 24px;
   padding: 2px 8px;
-  border-radius: 999px;
+  border-radius: var(--app-radius-pill);
   font-size: 12px;
-  font-weight: 800;
+  font-weight: 700;
+  white-space: nowrap;
 }
 
 .quotanormal {
-  background: color-mix(in srgb, var(--success-color) 12%, var(--usage-surface));
+  background: color-mix(in srgb, var(--success-color) 12%, var(--bg-primary));
   color: var(--success-color);
 }
 
 .quotawarning {
-  background: color-mix(in srgb, #f97316 14%, var(--usage-surface));
-  color: #c2410c;
+  background: var(--data-badge-warning-bg);
+  color: var(--data-badge-warning-text);
 }
 
 .quotaexhausted {
-  background: color-mix(in srgb, var(--error-color) 12%, var(--usage-surface));
+  background: color-mix(in srgb, var(--error-color) 12%, var(--bg-primary));
   color: var(--error-color);
 }
 
@@ -1753,9 +1407,9 @@
   align-items: center;
   min-width: 0;
   padding: 10px;
-  border: 1px solid var(--usage-border);
-  border-radius: 12px;
-  background: var(--usage-muted-surface);
+  border: 1px solid var(--border-color);
+  border-radius: var(--app-radius-md);
+  background: var(--surface-subtle);
 
   span {
     display: grid;
@@ -1772,7 +1426,7 @@
   }
 
   em {
-    color: var(--usage-muted);
+    color: var(--text-secondary);
     font-size: 12px;
     font-style: normal;
   }
@@ -1799,35 +1453,15 @@
 
   > span {
     flex: 0 0 auto;
-    color: var(--usage-muted);
+    color: var(--text-secondary);
     font-size: 12px;
-    font-weight: 800;
+    font-weight: 700;
   }
 }
 
 .heatmapSegmented,
 .heatmapDateTabs {
   max-width: 100%;
-  border-radius: 10px;
-  background: var(--usage-muted-surface);
-
-  .segmentButton {
-    min-height: 32px;
-    padding: 0 12px;
-    color: color-mix(in srgb, var(--usage-muted) 84%, var(--usage-text));
-    font-size: 12px;
-  }
-
-  .segmentButton:hover {
-    color: var(--usage-text);
-  }
-
-  .segmentButtonActive,
-  .segmentButtonActive:hover {
-    background: color-mix(in srgb, var(--usage-primary) 12%, var(--usage-surface));
-    color: var(--usage-primary);
-    font-weight: 800;
-  }
 }
 
 .heatmapWorkspace {
@@ -1856,24 +1490,24 @@
   }
 
   span {
-    color: var(--usage-muted);
+    color: var(--text-secondary);
     font-size: 12px;
-    font-weight: 850;
+    font-weight: 700;
   }
 
   h2 {
     margin: 0;
-    color: var(--usage-text);
+    color: var(--text-primary);
     font-size: 20px;
-    font-weight: 880;
+    font-weight: 700;
     letter-spacing: 0;
   }
 
   p {
     margin: 0;
-    color: var(--usage-muted);
+    color: var(--text-secondary);
     font-size: 13px;
-    font-weight: 650;
+    font-weight: 600;
   }
 }
 
@@ -1887,8 +1521,8 @@
     padding: 0;
     border: 0;
     background: transparent;
-    color: var(--usage-primary);
-    font-weight: 800;
+    color: var(--primary-text);
+    font-weight: 700;
     cursor: pointer;
   }
 }
@@ -1903,7 +1537,8 @@
 }
 
 .heatmapDetailBodyRefreshing {
-  opacity: 0.78;
+  /* 0.78 alpha of the text ramp fell to 4.1:1 while stale results are shown. */
+  opacity: 0.9;
 }
 
 .heatmapDetailRefreshBadge {
@@ -1916,14 +1551,15 @@
   gap: 6px;
   min-height: 24px;
   padding: 4px 8px;
-  border: 1px solid var(--usage-border);
-  border-radius: 999px;
-  background: var(--usage-surface);
-  color: var(--usage-muted);
+  border: 1px solid var(--border-color);
+  border-radius: var(--app-radius-pill);
+  background: var(--bg-primary);
+  color: var(--text-secondary);
   font-size: 12px;
-  font-weight: 800;
+  font-weight: 700;
   line-height: 1;
-  box-shadow: 0 8px 18px rgba(15, 23, 42, 0.08);
+  white-space: nowrap;
+  box-shadow: none;
 }
 
 .heatmapDetailBodySingle {
@@ -1944,7 +1580,7 @@
 }
 
 .heatmapDetailMetricCard {
-  --heatmap-detail-accent: var(--usage-primary);
+  --heatmap-detail-accent: var(--primary-color);
 
   position: relative;
   isolation: isolate;
@@ -1955,10 +1591,10 @@
   min-width: 0;
   min-height: 92px;
   padding: 12px;
-  border: 1px solid color-mix(in srgb, var(--heatmap-detail-accent) 18%, var(--usage-border));
+  border: 1px solid color-mix(in srgb, var(--heatmap-detail-accent) 18%, var(--border-color));
   border-radius: var(--app-radius-md);
-  background: color-mix(in srgb, var(--heatmap-detail-accent) 5%, var(--usage-surface));
-  box-shadow: var(--shadow);
+  background: color-mix(in srgb, var(--heatmap-detail-accent) 5%, var(--bg-primary));
+  box-shadow: var(--app-specular-highlight);
   transition:
     transform 0.18s ease,
     border-color 0.18s ease,
@@ -1967,9 +1603,9 @@
 }
 
 .heatmapDetailMetricCard:hover {
-  border-color: color-mix(in srgb, var(--heatmap-detail-accent) 38%, var(--usage-border));
-  background: color-mix(in srgb, var(--heatmap-detail-accent) 7%, var(--usage-surface));
-  box-shadow: var(--shadow-lg);
+  border-color: color-mix(in srgb, var(--heatmap-detail-accent) 38%, var(--border-color));
+  background: color-mix(in srgb, var(--heatmap-detail-accent) 7%, var(--bg-primary));
+  box-shadow: var(--app-specular-highlight);
   transform: translateY(-1px);
 }
 
@@ -1989,7 +1625,7 @@
   width: 28px;
   height: 28px;
   flex: 0 0 28px;
-  border-radius: 8px;
+  border-radius: var(--app-radius-sm);
   background: color-mix(in srgb, var(--heatmap-detail-accent) 13%, transparent);
   color: var(--heatmap-detail-accent);
 
@@ -2002,7 +1638,7 @@
 .heatmapDetailMetricLabel {
   min-width: 0;
   overflow: hidden;
-  color: var(--usage-muted);
+  color: var(--text-secondary);
   font-size: 12px;
   font-weight: 700;
   letter-spacing: 0;
@@ -2018,9 +1654,9 @@
   max-width: 100%;
   margin-top: auto;
   overflow: hidden;
-  color: var(--usage-text);
+  color: var(--text-primary);
   font-size: 20px;
-  font-weight: 850;
+  font-weight: 700;
   font-variant-numeric: tabular-nums;
   line-height: 1.1;
   letter-spacing: 0;
@@ -2055,19 +1691,19 @@
 }
 
 .heatmapDetailMetricBlue {
-  --heatmap-detail-accent: #3b82f6;
+  --heatmap-detail-accent: var(--data-blue-base);
 }
 
 .heatmapDetailMetricTeal {
-  --heatmap-detail-accent: #14b8a6;
+  --heatmap-detail-accent: var(--data-teal-base);
 }
 
 .heatmapDetailMetricAmber {
-  --heatmap-detail-accent: #f59e0b;
+  --heatmap-detail-accent: var(--data-amber-base);
 }
 
 .heatmapDetailMetricRed {
-  --heatmap-detail-accent: #ef4444;
+  --heatmap-detail-accent: var(--data-red-base);
 }
 
 .heatmapDetailMetricDanger {
@@ -2083,9 +1719,9 @@
   gap: 10px;
   min-width: 0;
   padding: 12px;
-  border: 1px solid color-mix(in srgb, var(--usage-primary) 12%, var(--usage-border));
+  border: 1px solid color-mix(in srgb, var(--primary-color) 12%, var(--border-color));
   border-radius: var(--app-radius-md);
-  background: color-mix(in srgb, var(--usage-primary) 3%, var(--usage-surface));
+  background: color-mix(in srgb, var(--primary-color) 3%, var(--bg-primary));
 }
 
 .heatmapComparisonHeader {
@@ -2098,17 +1734,17 @@
   span {
     min-width: 0;
     overflow: hidden;
-    color: var(--usage-muted);
+    color: var(--text-secondary);
     font-size: 12px;
-    font-weight: 800;
+    font-weight: 700;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
   strong {
-    color: var(--usage-text);
+    color: var(--text-primary);
     font-size: 18px;
-    font-weight: 880;
+    font-weight: 700;
     font-variant-numeric: tabular-nums;
     line-height: 1.1;
     white-space: nowrap;
@@ -2129,9 +1765,9 @@
   min-height: 70px;
   padding: 10px 10px 10px 13px;
   overflow: hidden;
-  border: 1px solid var(--usage-border);
-  border-radius: 10px;
-  background: var(--usage-muted-surface);
+  border: 1px solid var(--border-color);
+  border-radius: var(--app-radius-md);
+  background: var(--surface-subtle);
 
   &::before {
     position: absolute;
@@ -2145,10 +1781,10 @@
   em {
     min-width: 0;
     overflow: hidden;
-    color: var(--usage-muted);
+    color: var(--text-secondary);
     font-size: 12px;
     font-style: normal;
-    font-weight: 800;
+    font-weight: 700;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
@@ -2157,9 +1793,9 @@
 .heatmapComparisonLabel {
   min-width: 0;
   overflow: hidden;
-  color: var(--usage-muted);
+  color: var(--text-secondary);
   font-size: 12px;
-  font-weight: 750;
+  font-weight: 700;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -2182,72 +1818,72 @@
   }
 
   strong {
-    color: var(--usage-text);
+    color: var(--text-primary);
     font-size: 13px;
-    font-weight: 850;
+    font-weight: 700;
   }
 
   b {
     font-size: 14px;
-    font-weight: 880;
+    font-weight: 700;
   }
 }
 
 .heatmapComparisonAbove {
-  border-color: color-mix(in srgb, var(--usage-primary) 16%, var(--usage-border));
+  border-color: color-mix(in srgb, var(--primary-color) 16%, var(--border-color));
 
   &::before {
-    background: var(--usage-primary);
+    background: var(--primary-color);
   }
 
   b,
   em {
-    color: var(--usage-primary);
+    color: var(--primary-text);
   }
 }
 
 .heatmapComparisonBelow {
   &::before {
-    background: var(--usage-muted);
+    background: var(--text-secondary);
   }
 
   b,
   em {
-    color: var(--usage-muted);
+    color: var(--text-secondary);
   }
 }
 
 .heatmapComparisonWarn {
-  border-color: color-mix(in srgb, #d97706 18%, var(--usage-border));
+  border-color: color-mix(in srgb, var(--data-amber-dark-2) 18%, var(--border-color));
 
   &::before {
-    background: #d97706;
+    background: var(--data-amber-dark-2);
   }
 
   b,
   em {
-    color: #d97706;
+    color: var(--data-amber-dark-2);
   }
 }
 
 .heatmapComparisonRisk {
-  border-color: color-mix(in srgb, #dc2626 18%, var(--usage-border));
+  border-color: color-mix(in srgb, var(--data-red-dark-2) 18%, var(--border-color));
 
   &::before {
-    background: #dc2626;
+    background: var(--data-red-base);
   }
 
   b,
   em {
-    color: #dc2626;
+    color: var(--error-color);
   }
 }
 
 .heatmapComparisonGood {
-  border-color: color-mix(in srgb, var(--success-color) 16%, var(--usage-border));
+  border-color: color-mix(in srgb, var(--success-color) 16%, var(--border-color));
 
   &::before {
-    background: var(--success-color);
+    background: var(--data-green-base);
   }
 
   b,
@@ -2258,12 +1894,12 @@
 
 .heatmapComparisonEven {
   &::before {
-    background: var(--usage-muted);
+    background: var(--text-secondary);
   }
 
   b,
   em {
-    color: var(--usage-muted);
+    color: var(--text-secondary);
   }
 }
 
@@ -2272,20 +1908,20 @@
   gap: 2px;
   min-width: 92px;
   padding: 8px 10px;
-  border: 1px solid color-mix(in srgb, var(--usage-primary) 18%, var(--usage-border));
-  border-radius: 12px;
-  background: color-mix(in srgb, var(--usage-primary) 8%, var(--usage-surface));
+  border: 1px solid color-mix(in srgb, var(--primary-color) 18%, var(--border-color));
+  border-radius: var(--app-radius-md);
+  background: color-mix(in srgb, var(--primary-color) 8%, var(--bg-primary));
 
   span {
-    color: var(--usage-muted);
+    color: var(--text-secondary);
     font-size: 11px;
-    font-weight: 800;
+    font-weight: 700;
   }
 
   strong {
-    color: var(--usage-text);
+    color: var(--text-primary);
     font-size: 14px;
-    font-weight: 880;
+    font-weight: 700;
     font-variant-numeric: tabular-nums;
   }
 }
@@ -2297,9 +1933,9 @@
 
   > h3 {
     margin: 0;
-    color: var(--usage-muted);
+    color: var(--text-secondary);
     font-size: 13px;
-    font-weight: 850;
+    font-weight: 700;
   }
 }
 
@@ -2317,9 +1953,9 @@
 
   h3 {
     margin: 0;
-    color: var(--usage-text);
+    color: var(--text-primary);
     font-size: 13px;
-    font-weight: 850;
+    font-weight: 700;
   }
 
   .heatmapContributorRow {
@@ -2327,9 +1963,9 @@
     gap: 8px;
     min-width: 0;
     padding: 10px;
-    border: 1px solid var(--usage-border);
-    border-radius: 12px;
-    background: var(--usage-muted-surface);
+    border: 1px solid var(--border-color);
+    border-radius: var(--app-radius-md);
+    background: var(--surface-subtle);
   }
 }
 
@@ -2359,7 +1995,7 @@
   }
 
   em {
-    color: var(--usage-muted);
+    color: var(--text-secondary);
     font-size: 12px;
     font-style: normal;
   }
@@ -2373,19 +2009,19 @@
 .heatmapContributorProgress {
   overflow: hidden;
   height: 5px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--usage-border) 72%, transparent);
+  border-radius: var(--app-radius-pill);
+  background: color-mix(in srgb, var(--border-color) 72%, transparent);
 
   span {
     display: block;
     height: 100%;
     border-radius: inherit;
-    background: var(--usage-primary);
+    background: var(--primary-color);
   }
 }
 
 .deltaUp {
-  color: var(--usage-primary);
+  color: var(--primary-text);
 }
 
 .deltaDown {
@@ -2406,9 +2042,9 @@
 
   h3 {
     margin: 0;
-    color: var(--usage-muted);
+    color: var(--text-secondary);
     font-size: 13px;
-    font-weight: 850;
+    font-weight: 700;
   }
 }
 
@@ -2422,10 +2058,10 @@
   min-height: 62px;
   padding: 10px 10px 10px 14px;
   overflow: hidden;
-  border: 1px solid var(--usage-border);
-  border-radius: 12px;
-  background: var(--usage-muted-surface);
-  color: var(--usage-text);
+  border: 1px solid var(--border-color);
+  border-radius: var(--app-radius-md);
+  background: var(--surface-subtle);
+  color: var(--text-primary);
   text-align: left;
   cursor: pointer;
   box-shadow: none;
@@ -2440,8 +2076,8 @@
   }
 
   &:hover {
-    border-color: color-mix(in srgb, var(--usage-primary) 24%, var(--usage-border));
-    background: color-mix(in srgb, var(--usage-primary) 4%, var(--usage-surface));
+    border-color: color-mix(in srgb, var(--primary-color) 24%, var(--border-color));
+    background: color-mix(in srgb, var(--primary-color) 4%, var(--bg-primary));
     transform: none;
   }
 
@@ -2452,21 +2088,21 @@
 }
 
 .heatmapHighlightCardRequest::before {
-  background: var(--usage-primary);
+  background: var(--primary-color);
 }
 
 .heatmapHighlightCardCost::before {
-  background: #d97706;
+  background: var(--data-amber-dark-2);
 }
 
 .heatmapHighlightCardFailure::before {
-  background: #dc2626;
+  background: var(--data-red-dark-2);
 }
 
 .heatmapHighlightCardSelected {
-  border-color: color-mix(in srgb, var(--usage-primary) 42%, var(--usage-border));
-  background: color-mix(in srgb, var(--usage-primary) 8%, var(--usage-surface));
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--usage-primary) 16%, transparent) inset;
+  border-color: color-mix(in srgb, var(--primary-color) 42%, var(--border-color));
+  background: color-mix(in srgb, var(--primary-color) 8%, var(--bg-primary));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary-color) 16%, transparent) inset;
 }
 
 .heatmapHighlightRank {
@@ -2476,11 +2112,11 @@
   width: 28px;
   min-width: 28px;
   height: 24px;
-  border-radius: 999px;
-  background: var(--usage-surface);
-  color: var(--usage-muted);
+  border-radius: var(--app-radius-pill);
+  background: var(--bg-primary);
+  color: var(--text-secondary);
   font-size: 12px;
-  font-weight: 850;
+  font-weight: 700;
   font-variant-numeric: tabular-nums;
 }
 
@@ -2498,72 +2134,18 @@
   }
 
   strong {
-    color: var(--usage-text);
+    color: var(--text-primary);
     font-size: 13px;
   }
 
   em {
-    color: var(--usage-muted);
+    color: var(--text-secondary);
     font-size: 12px;
     font-style: normal;
   }
 }
 
-.matrixControls {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.matrixHeatmap {
-  display: grid;
-  grid-template-columns: minmax(140px, 1.2fr) repeat(var(--matrix-columns), minmax(96px, 1fr));
-  gap: 6px;
-  min-width: 780px;
-  overflow-x: auto;
-}
-
-.matrixRow {
-  display: contents;
-}
-
-.matrixCorner,
-.matrixAxisLabel,
-.matrixCell {
-  display: inline-flex;
-  align-items: center;
-  min-width: 0;
-  min-height: 38px;
-  padding: 0 10px;
-  border: 1px solid var(--usage-border);
-  border-radius: 10px;
-  font-size: 12px;
-  font-weight: 800;
-}
-
-.matrixCorner,
-.matrixAxisLabel {
-  overflow: hidden;
-  background: var(--usage-muted-surface);
-  color: var(--usage-muted);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.matrixCell {
-  justify-content: flex-end;
-  background: color-mix(
-    in srgb,
-    var(--usage-primary) var(--matrix-intensity, 0%),
-    var(--usage-surface)
-  );
-  color: color-mix(in srgb, var(--usage-primary) 65%, var(--usage-text));
-}
-
-.alertPanel,
-.emptyState {
+.alertPanel {
   display: flex;
   align-items: center;
   gap: 12px;
@@ -2579,35 +2161,57 @@
   }
 
   span {
-    color: var(--usage-muted);
+    color: var(--text-secondary);
     font-size: 13px;
   }
 }
 
-.emptyState {
-  justify-content: center;
-  min-height: 180px;
-  color: var(--usage-muted);
-  text-align: center;
-  flex-direction: column;
+.pausedNoticePanel {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 16px;
+  padding: 14px 18px;
+  border-color: var(--data-badge-warning-border);
+  background: var(--data-badge-warning-bg);
+}
+
+.pausedNoticeLead {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  color: var(--data-badge-warning-text);
+
+  svg {
+    flex-shrink: 0;
+    margin-top: 2px;
+  }
+}
+
+.pausedNoticeText {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
 
   strong {
-    color: var(--usage-text);
-    font-size: 16px;
+    color: var(--text-primary);
+    font-size: 13px;
+    font-weight: 700;
+  }
+
+  span {
+    color: var(--text-secondary);
+    font-size: 12px;
+    line-height: 1.5;
   }
 }
 
 @media (max-width: 1400px) {
-  .usageSummaryGrid {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-  }
 
   .entityIdentityGrid,
   .credentialIdentityGrid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-
-  .filterGrid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 
@@ -2626,22 +2230,22 @@
     align-items: start;
   }
 
-  .controlBar .segmentedControl:first-child {
+  .controlBar .controlSegmented:first-child {
     grid-column: 1 / -1;
   }
 
-  .controlBar .segmentedControl:nth-child(2) {
+  .controlBar .controlSegmented:nth-child(2) {
     grid-column: 1;
   }
 
+  .filterGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
   .refreshControls {
     grid-column: 2;
     justify-content: flex-end;
   }
 
-  .usageSummaryGrid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
 
   .analysisGrid,
   .apiKeyAnalysisGrid,
@@ -2670,7 +2274,7 @@
 
   .anomalyMetrics div {
     border-right: 0;
-    border-bottom: 1px solid var(--usage-border);
+    border-bottom: 1px solid var(--border-color);
 
     &:last-child {
       border-bottom: 0;
@@ -2683,24 +2287,31 @@
     grid-template-columns: 1fr;
   }
 
-  .controlBar .segmentedControl,
-  .refreshControls {
+  .filterMeta,
+  .controlBar > .controlSegmented:nth-child(2),
+  .controlBar > .refreshControls,
+  .filterBar > .filterGrid,
+  .advancedPanel {
+    display: none;
+  }
+
+  .controlBar .controlSegmented {
     grid-column: 1;
     width: 100%;
   }
 
-  .refreshControls {
-    justify-content: space-between;
+  .mobileFilterActions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
   }
 
-  .filterMeta {
-    width: 100%;
+  .scopeSearchWrap,
+  .apiSearchWrap {
+    max-width: none;
   }
 
-  .filterGrid,
-  .usageSummaryGrid,
-  .advancedGrid,
-  .advancedPanel,
   .detailMetrics,
   .entityIdentityGrid,
   .credentialIdentityGrid,
@@ -2710,10 +2321,6 @@
 
   .providerItem {
     grid-template-columns: 1fr;
-  }
-
-  .matrixControls {
-    justify-content: flex-start;
   }
 
   .heatmapToolbar {

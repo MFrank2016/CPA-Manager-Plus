@@ -7,6 +7,7 @@ import type { AuthFileItem } from '@/types/authFile';
 import type { Config } from '@/types/config';
 import type { ModelPrice } from '@/utils/usage';
 import type { MonitoringDataTab } from '../monitoringCenterUiState';
+import type { ApiKeyDisplayInfo } from './apiKeys';
 
 export type MonitoringChannelMeta = {
   key: string;
@@ -161,11 +162,6 @@ export type MonitoringEventRow = {
   requestedModel?: string;
   resolvedModel?: string;
   responseModel?: string;
-  sessionId?: string;
-  parentSessionId?: string;
-  accessTokenSha256?: string;
-  generate?: boolean;
-  stream?: boolean;
   endpoint: string;
   endpointMethod: string;
   endpointPath: string;
@@ -190,6 +186,10 @@ export type MonitoringEventRow = {
   apiKeyHash: string;
   apiKeyLabel: string;
   apiKeyMasked: string;
+  apiKeyDisplayName?: string;
+  apiKeyIsRevoked?: boolean;
+  apiKeyIsRotated?: boolean;
+  apiKeyLifecycle?: string;
   provider: string;
   providerIdentity?: string;
   planType: string;
@@ -307,6 +307,10 @@ export type MonitoringApiKeyRow = {
   apiKeyLabel: string;
   apiKeyMasked: string;
   apiKeyCopyValue?: string;
+  apiKeyDisplayName?: string;
+  apiKeyIsRevoked?: boolean;
+  apiKeyIsRotated?: boolean;
+  apiKeyLifecycle?: string;
   isUnknown: boolean;
   authLabels: string[];
   sourceLabels: string[];
@@ -387,6 +391,7 @@ export interface MonitoringScopeFilters {
   model?: string;
   channel?: string;
   apiKeyHash?: string;
+  apiKeyHashes?: string[];
   status?: 'all' | 'success' | 'failed';
   minLatencyMs?: number;
   cacheStatus?: string;
@@ -405,6 +410,8 @@ export interface UseMonitoringDataParams {
   searchApiKeyHash?: string;
   scopeFilters?: MonitoringScopeFilters;
   activeDataTab?: MonitoringDataTab;
+  language?: string;
+  suspendAnalytics?: boolean;
 }
 
 export interface UseMonitoringDataReturn {
@@ -415,7 +422,6 @@ export interface UseMonitoringDataReturn {
   channels: MonitoringChannelMeta[];
   channelsLoaded: boolean;
   summary: MonitoringSummary;
-  coverage?: MonitoringAnalyticsCoverage;
   metadata: MonitoringMetadata;
   statusChips: MonitoringStatusChip[];
   timeline: MonitoringTimelinePoint[];
@@ -429,6 +435,7 @@ export interface UseMonitoringDataReturn {
   recentFailures: MonitoringFailureRow[];
   accountRows: MonitoringAccountRow[];
   apiKeyRows: MonitoringApiKeyRow[];
+  apiKeyDisplayMap?: Map<string, ApiKeyDisplayInfo>;
   filterOptions: MonitoringFilterOptions;
   filteredRows: MonitoringEventRow[];
   eventsHasMore: boolean;
@@ -436,6 +443,7 @@ export interface UseMonitoringDataReturn {
   eventsRetentionLimited: boolean;
   eventsTotalCount: number;
   eventsLoadedCount: number;
+  coverage?: MonitoringAnalyticsCoverage;
   lastRefreshedAt: Date | null;
   isTransitioningScope: boolean;
   hasPresentationSnapshot: boolean;

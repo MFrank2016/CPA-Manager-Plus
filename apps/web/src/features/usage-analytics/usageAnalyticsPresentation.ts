@@ -1,5 +1,4 @@
 import type { TFunction } from 'i18next';
-import { formatCompactUsd } from '@/utils/usage';
 import {
   computeCacheHitRate,
   computeRowCacheHitRate,
@@ -15,39 +14,21 @@ import {
   type UsageSummaryMetrics,
   type UsageTimelinePoint,
 } from './usageAnalyticsModel';
+import type {
+  MetricSummaryCardAccent,
+  MetricSummaryCardIcon,
+  MetricSummaryCardProps,
+  MetricSummaryCardTone,
+} from '@/components/common/MetricSummaryCard';
 
-export type UsageSummaryCardIcon =
-  | 'anomaly'
-  | 'cache'
-  | 'calls'
-  | 'cost'
-  | 'credential'
-  | 'failure'
-  | 'input'
-  | 'key'
-  | 'latency'
-  | 'model'
-  | 'output'
-  | 'success'
-  | 'tokens'
-  | 'trend';
+export type UsageSummaryCardIcon = MetricSummaryCardIcon;
 
-export type UsageSummaryCardAccent = 'amber' | 'blue' | 'cyan' | 'green' | 'red' | 'teal';
+export type UsageSummaryCardAccent = MetricSummaryCardAccent;
 
-export type UsageSummaryCardTone = 'bad' | 'good' | 'warn';
+export type UsageSummaryCardTone = MetricSummaryCardTone;
 
-export type UsageSummaryCard = {
-  accent?: UsageSummaryCardAccent;
-  dataAttributes?: Record<`data-${string}`, string>;
-  fullLabel?: string;
-  icon?: UsageSummaryCardIcon;
-  label: string;
-  meta: string;
+export type UsageSummaryCard = MetricSummaryCardProps & {
   showModelPriceAttention?: boolean;
-  tone?: UsageSummaryCardTone;
-  value: string;
-  valueTitle?: string;
-  variant?: 'primary' | 'secondary';
 };
 
 type CommonSummaryContext = {
@@ -97,6 +78,7 @@ type HeatmapSummaryCardsInput = CommonSummaryContext & {
 type CredentialDetailCardsInput = CommonSummaryContext & {
   row: UsageRankRow;
 };
+
 const formatCompactNumber = (value: number) => {
   if (!Number.isFinite(value)) return '0';
   if (Math.abs(value) >= 1_000_000_000) return `${(value / 1_000_000_000).toFixed(2)}B`;
@@ -171,8 +153,8 @@ export const buildUsageOverviewSummaryCards = ({
   summaryDelta,
   t,
 }: OverviewSummaryCardsInput): UsageSummaryCard[] => {
-  const totalTokens = Math.max(summary.totalTokens, 0);
   const cacheTokens = getUsageCacheTokens(summary);
+  const totalTokens = Math.max(summary.totalTokens, 0);
   const p95LatencyLabel =
     summary.p95LatencyMs === null && summary.p95TtftMs !== null
       ? t('usage_analytics.metric_p95_ttft')
@@ -216,13 +198,11 @@ export const buildUsageOverviewSummaryCards = ({
       meta: pricingUnavailable
         ? t('usage_analytics.pricing_unavailable_short')
         : deltaMeta(summaryDelta, 'estimatedCost', t, t('usage_analytics.summary_cost_meta')),
-      showModelPriceAttention: !pricingUnavailable,
-      value: pricingUnavailable
-        ? UNAVAILABLE_COST_DISPLAY
-        : formatCompactUsd(summary.estimatedCost),
+      value: formatCostMetricValue(summary.estimatedCost, pricingUnavailable),
       valueTitle: pricingUnavailable
         ? t('usage_analytics.pricing_unavailable_short')
         : formatMetricValue('estimatedCost', summary.estimatedCost),
+      showModelPriceAttention: !pricingUnavailable,
     },
     {
       accent: 'teal',
@@ -327,12 +307,12 @@ export const buildUsageTrendSummaryCards = ({
       meta: pricingUnavailable
         ? t('usage_analytics.pricing_unavailable_short')
         : t('usage_analytics.summary_vs_previous'),
-      showModelPriceAttention: !pricingUnavailable,
       value: pricingUnavailable
         ? UNAVAILABLE_COST_DISPLAY
         : summaryDelta.hasComparison
           ? formatDelta(summaryDelta.estimatedCost)
           : '-',
+      showModelPriceAttention: !pricingUnavailable,
     },
     {
       accent: 'red',
@@ -396,8 +376,8 @@ export const buildUsageEntitySummaryCards = ({
     meta: pricingUnavailable
       ? t('usage_analytics.pricing_unavailable_short')
       : t('usage_analytics.summary_cost_meta'),
-    showModelPriceAttention: !pricingUnavailable,
     value: formatCostMetricValue(summary.estimatedCost, pricingUnavailable),
+    showModelPriceAttention: !pricingUnavailable,
   },
   {
     accent: anomalyCount === undefined ? 'amber' : 'red',
@@ -496,8 +476,8 @@ export const buildUsageModelSummaryCards = ({
       meta: pricingUnavailable
         ? t('usage_analytics.pricing_unavailable_short')
         : t('usage_analytics.summary_cost_meta'),
-      showModelPriceAttention: !pricingUnavailable,
       value: formatCostMetricValue(summary.estimatedCost, pricingUnavailable),
+      showModelPriceAttention: !pricingUnavailable,
     },
   ];
 };
@@ -571,8 +551,8 @@ export const buildUsageApiKeySummaryCards = ({
       meta: pricingUnavailable
         ? t('usage_analytics.pricing_unavailable_short')
         : t('usage_analytics.summary_cost_meta'),
-      showModelPriceAttention: !pricingUnavailable,
       value: formatCostMetricValue(summary.averageCostPerCall, pricingUnavailable),
+      showModelPriceAttention: !pricingUnavailable,
     },
     {
       accent: 'red',
@@ -614,8 +594,8 @@ export const buildUsageHeatmapSummaryCards = ({
     meta: pricingUnavailable
       ? t('usage_analytics.pricing_unavailable_short')
       : t('usage_analytics.summary_cost_meta'),
-    showModelPriceAttention: !pricingUnavailable,
     value: formatCostMetricValue(summary.estimatedCost, pricingUnavailable),
+    showModelPriceAttention: !pricingUnavailable,
   },
   {
     accent: 'red',
@@ -666,8 +646,8 @@ export const buildCredentialDetailCards = ({
         row.estimatedCost,
         pricingUnavailable
       )}`,
-      showModelPriceAttention: !pricingUnavailable,
       value: formatCostMetricValue(averageCost, pricingUnavailable),
+      showModelPriceAttention: !pricingUnavailable,
     },
     {
       accent: 'teal',

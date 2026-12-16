@@ -1285,11 +1285,14 @@ export const buildAccountListItem = (
   });
   // Informational windows may be displayed without becoming health evidence.
   const observedXaiWindow =
-    row.provider === 'xai' && row.quota.status === 'unknown' &&
-    !isConfirmedPaidXaiPlan(row.planType) && row.quota.remainingPercent === null
+    row.provider === 'xai' &&
+    row.quota.status === 'unknown' &&
+    !isConfirmedPaidXaiPlan(row.planType) &&
+    row.quota.remainingPercent === null
       ? quotaWindows
-          .filter((window) =>
-            typeof window.remainingPercent === 'number' && Number.isFinite(window.remainingPercent)
+          .filter(
+            (window) =>
+              typeof window.remainingPercent === 'number' && Number.isFinite(window.remainingPercent)
           )
           .sort((a, b) => a.remainingPercent! - b.remainingPercent!)[0]
       : undefined;

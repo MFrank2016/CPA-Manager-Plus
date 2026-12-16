@@ -189,6 +189,9 @@ export interface AccountRow {
   runtimeOnly: boolean;
   statusMessage: string;
   authIndex: string;
+  supportsQuota?: boolean;
+  quotaProvider?: string;
+  quotaPluginId?: string;
   projectId: string;
   note?: string;
   priority: number | null;
@@ -231,7 +234,7 @@ export interface AccountMetricOperationalContext {
 export interface AccountRowFilters extends AccountMetricOperationalContext {
   provider: string;
   status: AccountStatusFilter;
-  plan: string;
+  plan: string | readonly string[];
   quotaBand: AccountQuotaBand;
   search: string;
   codexStatusBySelectionKey?: ReadonlyMap<string, AuthFileCodexStatusSummary>;
@@ -524,6 +527,15 @@ export const buildAccountRows = (
         file.runtimeOnly === true || file.runtimeOnly === 'true' || file.runtime_only === true,
       statusMessage: rawCredentialStatusSuperseded ? '' : rawStatusMessage,
       authIndex,
+      ...(typeof (file.supportsQuota ?? file.supports_quota) === 'boolean'
+        ? { supportsQuota: (file.supportsQuota ?? file.supports_quota) as boolean }
+        : {}),
+      ...(readString(file.quotaProvider ?? file.quota_provider)
+        ? { quotaProvider: readString(file.quotaProvider ?? file.quota_provider) }
+        : {}),
+      ...(readString(file.quotaPluginId ?? file.quota_plugin_id)
+        ? { quotaPluginId: readString(file.quotaPluginId ?? file.quota_plugin_id) }
+        : {}),
       projectId: readProjectId(file),
       note: readString(file.note),
       priority: readNumber(file.priority),
@@ -732,14 +744,32 @@ export const filterAccountRows = (rows: AccountRow[], filters: AccountRowFilters
         'i'
       )
     : null;
+  let selectedPlans: ReadonlySet<string> | null = null;
+  if (typeof filters.plan === 'string') {
+    const trimmedPlan = filters.plan.trim();
+    if (trimmedPlan && trimmedPlan !== 'all') {
+      selectedPlans = new Set([trimmedPlan]);
+    }
+  } else if (Array.isArray(filters.plan)) {
+    const normalizedPlans = new Set<string>();
+    for (const item of filters.plan) {
+      const trimmed = item.trim();
+      if (trimmed && trimmed !== 'all') {
+        normalizedPlans.add(trimmed);
+      }
+    }
+    if (normalizedPlans.size > 0) {
+      selectedPlans = normalizedPlans;
+    }
+  }
   return rows.filter((row) => {
     if (filters.provider !== 'all' && row.provider !== filters.provider) return false;
     const rowPlan = getAccountPlanFilterValue(row.provider, row.planType);
     // `filters.plan` is already a canonical filter identity (see getPlanOptionValue),
     // so it must be compared directly against the row's canonical value. Re-canonicalizing
     // it per row provider would re-introduce cross-provider collisions (e.g. Codex `pro`
-    // mapping to `pro_20x` while Claude/Antigravity `pro` stays `pro`).
-    if (filters.plan !== 'all' && rowPlan !== filters.plan) {
+    // mapping to `pro_200` while Claude/Antigravity `pro` stays `pro`).
+    if (selectedPlans && !selectedPlans.has(rowPlan)) {
       return false;
     }
     if (
@@ -812,9 +842,22 @@ const getUnknownPlanLabel = (t?: TFunction): string =>
 
 /** Explicit compatibility aliases for values persisted before canonical filters. */
 const LEGACY_PLAN_FILTER_ALIASES: Readonly<Record<string, string>> = {
-  prolite: 'pro_5x',
-  'pro-lite': 'pro_5x',
-  pro_lite: 'pro_5x',
+  prolite: 'pro_100',
+  'pro-lite': 'pro_100',
+  pro_lite: 'pro_100',
+  pro_5x: 'pro_100',
+  'pro-5x': 'pro_100',
+  pro100: 'pro_100',
+  'pro-100': 'pro_100',
+  pro_20x: 'pro_200',
+  'pro-20x': 'pro_200',
+  pro200: 'pro_200',
+  'pro-200': 'pro_200',
+  promax: 'pro_500',
+  'pro-max': 'pro_500',
+  pro_max: 'pro_500',
+  pro500: 'pro_500',
+  'pro-500': 'pro_500',
   plan_free: 'free',
   plan_pro: 'pro',
   plan_max: 'max',
@@ -886,6 +929,22 @@ export const getPlanOptionValue = (_rows: AccountRow[], value: string, _t?: TFun
     return normalizedValue || value;
   }
   return normalizedValue;
+};
+
+export const getPlanOptionValues = (
+  rows: AccountRow[],
+  values: readonly string[],
+  t?: TFunction
+): string[] => {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const value of values) {
+    const normalized = getPlanOptionValue(rows, value, t).trim();
+    if (!normalized || normalized === 'all' || seen.has(normalized)) continue;
+    seen.add(normalized);
+    result.push(normalized);
+  }
+  return result;
 };
 
 const matchesStatusFilter = (
@@ -996,8 +1055,9 @@ const getAccountPlanSortRank = (provider: string, planType: string | null): numb
   const presentation = getPlanPresentation({ provider, planType });
   if (!presentation?.known || !presentation.canonicalPlanType) return null;
   const normalized = presentation.canonicalPlanType;
-  if (normalized === 'pro_20x') return 50;
-  if (normalized === 'pro_5x') return 40;
+  if (normalized === 'pro_500') return 60;
+  if (normalized === 'pro_200') return 50;
+  if (normalized === 'pro_100') return 40;
   if (normalized === 'team') return 30;
   if (normalized === 'plus') return 20;
   if (normalized === 'free') return 10;
@@ -1059,11 +1119,15 @@ const compareAccountRowsBySort = (left: AccountRow, right: AccountRow, sort: Acc
   if (sort.key === 'created') {
     return compareNullableNumbers(left.createdAtMs, right.createdAtMs, sort.direction);
   }
-  if (sort.key === 'remaining') {
-    return compareNullableNumbers(left.subscriptionUntilMs, right.subscriptionUntilMs, sort.direction);
-  }
   if (sort.key === 'reset') {
     return compareQuotaResets(left.quota, right.quota, sort.direction);
+  }
+  if (sort.key === 'remaining') {
+    return compareNullableNumbers(
+      left.subscriptionUntilMs,
+      right.subscriptionUntilMs,
+      sort.direction
+    );
   }
   return 0;
 };

@@ -12,23 +12,27 @@ import type {
   MonitoringAnalyticsHeatmapPoint,
   MonitoringAnalyticsInclude,
   MonitoringAnalyticsModelStat,
-  MonitoringAnalyticsProviderStatRow,
   MonitoringAnalyticsResponse,
+  MonitoringAnalyticsProviderStatRow,
   MonitoringAnalyticsSummary,
   MonitoringAnalyticsSummaryComparison,
   MonitoringAnalyticsTimelinePoint,
 } from '@/services/api/usageService';
 import {
+  formatApiKeyDisplayName,
   sanitizeApiKeyDisplayText,
   type ApiKeyDisplayInfo,
 } from '@/features/monitoring/model/apiKeys';
+import { readString } from '@/features/monitoring/model/base';
 import { buildMonitoringSourceDisplay } from '@/features/monitoring/model/sourceDisplay';
 import type { MonitoringAuthMeta, MonitoringChannelMeta } from '@/features/monitoring/model/types';
 import type { CredentialInfo } from '@/types/sourceInfo';
 import { buildSourceInfoMap } from '@/utils/sourceResolver';
+import { lightDataPalette } from '@/utils/dataPalette';
 import {
   calculateCacheHitRate,
   calculateCacheHitRateFromTotals,
+  formatCostMetricValue,
   formatCompactNumber,
   formatUsd,
   getCacheHitTotals,
@@ -78,6 +82,8 @@ export type UsageAnalyticsFiltersState = {
   customRange: UsageAnalyticsCustomRange | null;
   granularity: UsageAnalyticsGranularity;
   model: string;
+  apiKeyHashes?: string[];
+  apiKeyId?: string;
   apiKeyHash: string;
   provider: string;
   authFile: string;
@@ -518,37 +524,37 @@ export const USAGE_METRICS: UsageMetricDefinition[] = [
   {
     key: 'requestCount',
     labelKey: 'usage_analytics.metric_request_count',
-    color: '#2563eb',
+    color: lightDataPalette.blue,
     axis: 'requests',
   },
   {
     key: 'totalTokens',
     labelKey: 'usage_analytics.metric_total_tokens',
-    color: '#0ea5a7',
+    color: lightDataPalette.teal,
     axis: 'tokens',
   },
   {
     key: 'inputTokens',
     labelKey: 'usage_analytics.metric_input_tokens',
-    color: '#3b82f6',
+    color: lightDataPalette.blue,
     axis: 'tokens',
   },
   {
     key: 'outputTokens',
     labelKey: 'usage_analytics.metric_output_tokens',
-    color: '#22c55e',
+    color: lightDataPalette.green,
     axis: 'tokens',
   },
   {
     key: 'cachedTokens',
     labelKey: 'usage_analytics.metric_cached_tokens',
-    color: '#06b6d4',
+    color: lightDataPalette.cyan,
     axis: 'tokens',
   },
   {
     key: 'estimatedCost',
     labelKey: 'usage_analytics.metric_estimated_cost',
-    color: '#f97316',
+    color: lightDataPalette.amber,
     axis: 'cost',
   },
 ];
@@ -758,19 +764,37 @@ export const buildUsageAnalyticsFilters = (
   filters: Partial<
     Pick<
       UsageAnalyticsFiltersState,
-      'model' | 'apiKeyHash' | 'provider' | 'authFile' | 'status' | 'minLatencyMs' | 'cacheStatus'
+      | 'model'
+      | 'apiKeyHash'
+      | 'apiKeyHashes'
+      | 'provider'
+      | 'authFile'
+      | 'status'
+      | 'minLatencyMs'
+      | 'cacheStatus'
     >
   >
 ): MonitoringAnalyticsFilters => {
   const payload: MonitoringAnalyticsFilters = {};
   const model = filters.model ?? 'all';
+  const extraApiKeyHashes = Array.isArray(filters.apiKeyHashes)
+    ? Array.from(
+        new Set(
+          filters.apiKeyHashes
+            .map((value) => getSelectableApiKeyHash(value))
+            .filter(Boolean)
+        )
+      )
+    : [];
   const apiKeyHash = getSelectableApiKeyHash(filters.apiKeyHash);
   const provider = filters.provider ?? 'all';
   const authFile = filters.authFile ?? 'all';
   if (isActiveSelectValue(model)) {
     payload.models = [model.trim()];
   }
-  if (apiKeyHash) {
+  if (extraApiKeyHashes.length > 0) {
+    payload.api_key_hashes = extraApiKeyHashes;
+  } else if (apiKeyHash) {
     payload.api_key_hashes = [apiKeyHash];
   }
   if (isActiveSelectValue(provider)) {
@@ -1351,13 +1375,13 @@ const normalizeProviderLabel = (value: string | undefined) => {
 
 const EMPTY_PROVIDER_ROW_ID = 'provider:';
 
-const resolveProviderIdentity = (
-  value: string | undefined
-): {
+type ProviderIdentity = {
   id: string;
   label: string;
   filterProvider?: string;
-} => {
+};
+
+const resolveProviderIdentity = (value: string | undefined): ProviderIdentity => {
   const trimmed = String(value ?? '').trim();
   if (!trimmed) {
     return {
@@ -1423,8 +1447,21 @@ export const buildModelRows = (
 
 export const maskApiKeyHash = (hash: string | null | undefined) => {
   const value = String(hash ?? '').trim();
-  if (!value) return '-';
-  return `sk-****${value.slice(-4)}`;
+  if (!value || value.startsWith(UNKNOWN_CLIENT_API_KEY_PREFIX)) return '-';
+  const lower = value.toLowerCase();
+  if (lower === '__no_matching_api_key_id__') {
+    return '-';
+  }
+  if (lower.startsWith('sk-') || lower.startsWith('cpamp_sk_')) {
+    const head = lower.startsWith('sk-') ? value.slice(0, 3) : value.slice(0, 9);
+    const tail = value.length > head.length + 4 ? value.slice(-4) : '';
+    return tail ? `${head}****${tail}` : `${head}****`;
+  }
+  if (lower.startsWith('sha256:')) {
+    const raw = lower.slice('sha256:'.length);
+    return raw ? `sha256:${raw.slice(0, 8)}` : '-';
+  }
+  return `sha256:${lower.slice(0, 8)}`;
 };
 
 export type UsageApiKeyDisplayMap = ReadonlyMap<string, ApiKeyDisplayInfo>;
@@ -1447,7 +1484,8 @@ const isSameApiKeyIdentity = (label: string, hash: string) =>
 export const resolveUsageApiKeyLabel = (
   apiKeyHash: string | null | undefined,
   apiKeyDisplayMap?: UsageApiKeyDisplayMap,
-  fallbackLabel?: string | null
+  fallbackLabel?: string | null,
+  unmatchedApiKeyId?: string | null
 ) => {
   const hash = normalizeApiKeyHash(apiKeyHash);
   const fallback = sanitizeApiKeyDisplayText(String(fallbackLabel ?? ''));
@@ -1455,13 +1493,28 @@ export const resolveUsageApiKeyLabel = (
   if (!hash) {
     return fallback || '-';
   }
+  if (hash === '__no_matching_api_key_id__') {
+    const rawId = String(unmatchedApiKeyId ?? '').trim();
+    if (rawId) {
+      return rawId.length > 18 ? `ID: ${rawId.slice(0, 10)}…${rawId.slice(-4)}` : `ID: ${rawId}`;
+    }
+    return fallback || '-';
+  }
 
   const display = apiKeyDisplayMap?.get(hash);
-  const displayLabel = sanitizeApiKeyDisplayText(display?.label || display?.masked || '');
+  const displayLabel = display
+    ? readString(display.displayName) ||
+      formatApiKeyDisplayName(
+        sanitizeApiKeyDisplayText(display.label),
+        readString(display.maskedPreview) || sanitizeApiKeyDisplayText(display.masked),
+        Boolean(display.isRevoked || display.lifecycle === 'superseded'),
+        undefined,
+        Boolean(display.isRotated || display.lifecycle === 'rotated')
+      )
+    : '';
   if (displayLabel && !isSameApiKeyIdentity(displayLabel, hash)) {
     return displayLabel;
   }
-
   if (fallback && !isSameApiKeyIdentity(fallback, hash)) {
     return fallback;
   }
@@ -1548,7 +1601,10 @@ const buildModelSpendRows = (
     requestCount: toNumber(row.calls),
     successCount: toNumber(row.success_calls),
     failureCount: toNumber(row.failure_calls),
-    successRate: toNumber(row.success_rate),
+    successRate:
+      row.success_rate !== undefined
+        ? toNumber(row.success_rate)
+        : safeShare(toNumber(row.success_calls), toNumber(row.calls)),
     totalTokens: toNumber(row.total_tokens),
     inputTokens: toNumber(row.input_tokens),
     outputTokens: toNumber(row.output_tokens),
@@ -1601,9 +1657,20 @@ export const buildApiKeyRows = (
   return rows
     .filter((row) => {
       const hash = normalizeApiKeyHash(row.api_key_hash || row.id || '');
+      const display = apiKeyDisplayMap?.get(hash);
       const label = resolveUsageApiKeyLabel(hash, apiKeyDisplayMap);
       if (!normalizedKeyword) return true;
-      const haystack = [hash, label, row.account_snapshot, row.auth_label_snapshot]
+      const haystack = [
+        hash,
+        label,
+        display?.label,
+        display?.masked,
+        display?.maskedPreview,
+        display?.apiKeyId,
+        row.account_snapshot,
+        row.auth_label_snapshot,
+      ]
+        .filter(Boolean)
         .join(' ')
         .toLowerCase();
       return haystack.includes(normalizedKeyword);
@@ -1703,10 +1770,7 @@ export const buildCredentialRows = (
     );
 };
 
-const mergeProviderModelRow = (
-  modelMap: Map<string, UsageRankRow>,
-  model: UsageRankRow
-) => {
+const mergeProviderModelRow = (modelMap: Map<string, UsageRankRow>, model: UsageRankRow) => {
   const key = model.model || model.label || '-';
   const existing = modelMap.get(key);
   if (!existing) {
@@ -1740,7 +1804,7 @@ const buildProviderModelsFromEntities = (
 ): Map<string, Map<string, UsageRankRow>> => {
   const providerModels = new Map<string, Map<string, UsageRankRow>>();
   rows.forEach((row) => {
-    const providerId = resolveProviderIdentity(row.provider).id;
+    const { id: providerId } = resolveProviderIdentity(row.provider);
     const models = row.models && row.models.length > 0 ? row.models : [];
     if (models.length === 0) return;
     let modelMap = providerModels.get(providerId);
@@ -1798,11 +1862,7 @@ const resolveAverageLatency = (acc: LatencyAccumulator): number | null => {
   return null;
 };
 
-const createEmptyProviderRow = (identity: {
-  id: string;
-  label: string;
-  filterProvider?: string;
-}): UsageProviderRow => ({
+const createEmptyProviderRow = (identity: ProviderIdentity): UsageProviderRow => ({
   id: identity.id,
   label: identity.label,
   ...(identity.filterProvider ? { filterProvider: identity.filterProvider } : {}),
@@ -2194,7 +2254,13 @@ export const buildEntityTrendSeries = (
   shareRows = rows
 ): UsageEntityTrendSeries[] => {
   const total = sumUsageRows(shareRows, metric);
-  const colors = ['#2563eb', '#0ea5a7', '#f59e0b', '#ef4444', '#64748b'];
+  const colors = [
+    lightDataPalette.blue,
+    lightDataPalette.teal,
+    lightDataPalette.amber,
+    lightDataPalette.red,
+    lightDataPalette.slate,
+  ];
   return rows
     .filter((row) => usageRankMetricValue(row, metric) > 0)
     .slice(0, limit)
@@ -2239,7 +2305,13 @@ export const buildApiKeyTrendSeries = (
     }
     valuesByBucket.set(point.bucketMs, point);
   });
-  const colors = ['#2563eb', '#0ea5a7', '#f59e0b', '#ef4444', '#64748b'];
+  const colors = [
+    lightDataPalette.blue,
+    lightDataPalette.teal,
+    lightDataPalette.amber,
+    lightDataPalette.red,
+    lightDataPalette.slate,
+  ];
   return rows
     .filter((row) => {
       const apiKeyHash = normalizeApiKeyHash(row.apiKeyHash || row.id);
@@ -2291,7 +2363,7 @@ export const buildSelectedApiKeyTrendSeries = (
     {
       id: selectedApiKey.apiKeyHash || selectedApiKey.id,
       label: selectedApiKey.label,
-      color: '#2563eb',
+      color: lightDataPalette.blue,
       points: timeline
         .slice()
         .sort((left, right) => left.bucketMs - right.bucketMs)
@@ -2326,7 +2398,7 @@ export const buildSelectedCredentialTrendSeries = (
     {
       id: selectedCredential.id,
       label: selectedCredential.label,
-      color: '#2563eb',
+      color: lightDataPalette.blue,
       points,
     },
   ];
@@ -2829,7 +2901,7 @@ const percentChange = (current: number, previous: number) => {
   return (current - previous) / previous;
 };
 
-export { UNAVAILABLE_COST_DISPLAY };
+export { formatCostMetricValue, UNAVAILABLE_COST_DISPLAY };
 
 export const isPricingUnavailableCoverage = (
   coverage?: MonitoringAnalyticsCoverage | null
@@ -2838,9 +2910,6 @@ export const isPricingUnavailableCoverage = (
 export const isComparisonPricingUnavailableCoverage = (
   coverage?: MonitoringAnalyticsCoverage | null
 ): boolean => Boolean(coverage?.comparison_pricing_unavailable);
-
-export const formatCostMetricValue = (value: number, pricingUnavailable = false): string =>
-  pricingUnavailable ? UNAVAILABLE_COST_DISPLAY : formatMetricValue('estimatedCost', value);
 
 export const buildUsageSummaryDelta = (
   summary: UsageSummaryMetrics,
@@ -3029,6 +3098,8 @@ export const buildMonitoringDetailUrl = (
       UsageAnalyticsFiltersState,
       | 'model'
       | 'apiKeyHash'
+      | 'apiKeyHashes'
+      | 'apiKeyId'
       | 'provider'
       | 'authFile'
       | 'status'
@@ -3045,7 +3116,13 @@ export const buildMonitoringDetailUrl = (
   params.set('from_ms', String(point.bucketMs));
   params.set('to_ms', String(point.bucketEndMs));
   const model = filters.model ?? 'all';
-  const apiKeyHash = getSelectableApiKeyHash(filters.apiKeyHash);
+  const rawApiKeyId = String(filters.apiKeyId ?? '').trim();
+  const hasMultiHashScope =
+    Boolean(rawApiKeyId) && Array.isArray(filters.apiKeyHashes) && filters.apiKeyHashes.length > 0;
+  const apiKeyHash =
+    filters.apiKeyHash === '__no_matching_api_key_id__'
+      ? ''
+      : getSelectableApiKeyHash(filters.apiKeyHash);
   const provider = filters.provider ?? 'all';
   const authFile = filters.authFile ?? 'all';
   const searchQuery = filters.searchQuery ?? '';
@@ -3054,7 +3131,9 @@ export const buildMonitoringDetailUrl = (
   if (isActiveSelectValue(model)) {
     params.set('model', model.trim());
   }
-  if (apiKeyHash) {
+  if (hasMultiHashScope) {
+    params.set('apiKeyId', rawApiKeyId);
+  } else if (apiKeyHash) {
     params.set('api_key_hash', apiKeyHash);
   }
   if (isActiveSelectValue(provider)) {

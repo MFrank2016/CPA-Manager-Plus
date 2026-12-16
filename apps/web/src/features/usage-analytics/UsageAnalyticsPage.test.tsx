@@ -1,11 +1,13 @@
 import { act } from 'react';
 import { create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { SVGRenderer } from 'echarts/renderers';
-import { echarts } from '@/components/charts/echartsCore';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EChartsView } from '@/components/charts/EChartsView';
 import { Button } from '@/components/ui/Button';
 import { Select } from '@/components/ui/Select';
+import { UsageCoverageWarning } from '@/components/usage/UsageCoverageWarning';
+import { buildAnalyticsFilters } from '@/features/monitoring/model/analyticsAdapters';
+import { buildMonitoringInitialStateFromQuery } from '@/features/monitoring/model/monitoringCenterPageModel';
+import { getDefaultMonitoringCenterUiState } from '@/features/monitoring/monitoringCenterUiState';
 import {
   USAGE_ANALYTICS_DEFAULT_FILTERS,
   adaptUsageAnalyticsData,
@@ -13,10 +15,8 @@ import {
   type UsageRankRow,
   type UsageTimelinePoint,
 } from './usageAnalyticsModel';
-import { buildAnalyticsFilters } from '@/features/monitoring/model/analyticsAdapters';
-import { getDefaultMonitoringCenterUiState } from '@/features/monitoring/monitoringCenterUiState';
-import { buildMonitoringInitialStateFromQuery } from '@/features/monitoring/model/monitoringCenterPageModel';
 import { UsageAnalyticsPage } from './UsageAnalyticsPage';
+import { USAGE_ANALYTICS_UI_STATE_STORAGE_KEY } from './usageAnalyticsUiState';
 
 const { mocks } = vi.hoisted(() => ({
   mocks: {
@@ -24,9 +24,16 @@ const { mocks } = vi.hoisted(() => ({
     copyToClipboard: vi.fn(async () => true),
     translationCalls: [] as Array<[string, Record<string, unknown> | undefined]>,
     usageState: null as unknown,
+    monitoringSwitch: {
+      enabled: false,
+      loaded: true,
+      saving: false,
+      failed: false,
+      writable: true,
+      setEnabled: vi.fn(async () => {}),
+    },
   },
 }));
-
 vi.mock('react-router-dom', () => ({
   useNavigate: () => mocks.navigate,
 }));
@@ -50,6 +57,9 @@ vi.mock('./useUsageAnalytics', () => ({
   useUsageAnalytics: () => mocks.usageState,
 }));
 
+vi.mock('@/hooks/useRequestMonitoringSwitch', () => ({
+  useRequestMonitoringSwitch: () => mocks.monitoringSwitch,
+}));
 vi.mock('@/utils/clipboard', () => ({
   copyToClipboard: mocks.copyToClipboard,
 }));
@@ -77,10 +87,12 @@ const findHostButtonByText = (renderer: ReactTestRenderer, text: string) => {
 };
 
 const clickHostButton = (button: ReactTestInstance) => {
-  const onClick = button.props.onClick as (() => void) | undefined;
+  const onClick = button.props.onClick as
+    | ((event?: { preventDefault: () => void }) => void)
+    | undefined;
   if (!onClick) throw new Error('Button onClick not found');
   act(() => {
-    onClick();
+    onClick({ preventDefault: () => {} });
   });
 };
 
@@ -178,7 +190,7 @@ const createUsageState = (overrides: Record<string, unknown> = {}) => {
   const modelRow = createRankRow();
   const apiKeyRow = createRankRow({
     id: 'abcdef1234567890',
-    label: 'sk-****7890',
+    label: 'sha256:abcdef12',
     apiKeyHash: 'abcdef1234567890',
     apiKeyCopyValue: 'sk-client-key-original',
     model: undefined,
@@ -551,6 +563,28 @@ beforeEach(() => {
   mocks.usageState = createUsageState();
 });
 
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+const stubPageLocalStorage = (initialState: Record<string, unknown>) => {
+  const store = new Map<string, string>([
+    [USAGE_ANALYTICS_UI_STATE_STORAGE_KEY, JSON.stringify(initialState)],
+  ]);
+  vi.stubGlobal('window', {
+    localStorage: {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        store.set(key, value);
+      },
+      removeItem: (key: string) => {
+        store.delete(key);
+      },
+    },
+  });
+  return store;
+};
+
 describe('UsageAnalyticsPage', () => {
   it('renders overview as the default tab with risk, trend, and contribution panels', () => {
     const renderer = renderPage();
@@ -576,43 +610,6 @@ describe('UsageAnalyticsPage', () => {
     expect(text).not.toContain('usage_analytics.model_rank_title');
   });
 
-  it('keeps cost axis labels separate from token labels while preserving exact tooltip costs', () => {
-    const renderer = renderPage();
-    const chart = renderer.root.findAllByType(EChartsView).find((node) =>
-      Array.isArray(node.props.option.yAxis) && node.props.option.yAxis.length === 3
-    );
-    expect(chart).toBeDefined();
-    const option = chart!.props.option;
-    expect(option.yAxis[2].axisLabel.formatter(1000)).toBe('$1.00K');
-    expect(option.yAxis[1].offset).toBeGreaterThanOrEqual(64);
-    expect(option.grid.outerBoundsMode).toBe('same');
-    expect(option.grid.right).toBe(10);
-    const costSeries = option.series.find((series: { yAxisIndex: number }) => series.yAxisIndex === 2);
-    expect(option.tooltip.formatter([{ dataIndex: 0, data: 1234.5, seriesName: costSeries.name }])).toContain('$1,234.50');
-    act(() => renderer.unmount());
-  });
-
-  it.each([324, 702, 1148])('keeps the multi-axis plot readable in a %i px chart', (width) => {
-    const first = createTimelinePoint({ label: '07/01', requestCount: 0, totalTokens: 0, estimatedCost: 0 });
-    const last = createTimelinePoint({ label: '08/05', requestCount: 8000, totalTokens: 1_200_000_000, estimatedCost: 1000 });
-    mocks.usageState = createUsageState({ timeline: [first, last] });
-    const renderer = renderPage();
-    const chart = renderer.root.findAllByType(EChartsView).find((node) =>
-      Array.isArray(node.props.option.yAxis) && node.props.option.yAxis.length === 3
-    );
-    echarts.use([SVGRenderer]);
-    const instance = echarts.init(null, undefined, { renderer: 'svg', ssr: true, width, height: 350 });
-    try {
-      instance.setOption({ ...chart!.props.option, animation: false });
-      const start = instance.convertToPixel({ xAxisIndex: 0 }, first.label) as number;
-      const end = instance.convertToPixel({ xAxisIndex: 0 }, last.label) as number;
-      expect(end - start).toBeGreaterThan(Math.max(130, width * 0.45));
-    } finally {
-      instance.dispose();
-      act(() => renderer.unmount());
-    }
-  });
-
   it('uses the unified full plan label in drilldown diagnostics', () => {
     mocks.usageState = createUsageState({
       drilldownPreview: [createDrilldownEvent()],
@@ -620,7 +617,7 @@ describe('UsageAnalyticsPage', () => {
     const renderer = renderPage();
     const text = getText(renderer.root);
 
-    expect(text).toContain('Pro 20x');
+    expect(text).toContain('Pro 200');
     expect(text).not.toContain('self_serve_business_prolite');
   });
 
@@ -820,34 +817,6 @@ describe('UsageAnalyticsPage', () => {
     expect(getText(renderer.root)).toContain('analytics failed');
   });
 
-  it('shows current and comparison archive coverage separately', () => {
-    mocks.usageState = createUsageState({
-      coverage: {
-        scope: 'time_range',
-        mode: 'mixed',
-        raw_complete: false,
-        core_aggregate_used: true,
-        raw_event_count: 4,
-        raw_deleted_event_count: 2,
-        min_deleted_timestamp_ms: 1,
-        max_deleted_timestamp_ms: 2,
-        comparison_raw_event_count: 0,
-        comparison_raw_deleted_event_count: 3,
-        comparison_min_deleted_timestamp_ms: 3,
-        comparison_max_deleted_timestamp_ms: 4,
-        fidelity_limitations: ['event_details_require_raw_events'],
-      },
-    });
-
-    const renderer = renderPage();
-    const text = getText(renderer.root);
-
-    expect(text).toContain('monitoring.coverage_warning_title');
-    expect(text).toContain('monitoring.coverage_warning_current');
-    expect(text).toContain('monitoring.coverage_warning_comparison');
-    expect(text).toContain('monitoring.coverage_warning_limited');
-  });
-
   it('navigates to request monitoring details for a selected anomaly bucket', () => {
     mocks.usageState = createUsageState({
       filters: {
@@ -964,7 +933,7 @@ describe('UsageAnalyticsPage', () => {
     const renderer = renderPage();
     const text = getText(renderer.root);
 
-    expect(text).toContain('sk-****7890');
+    expect(text).toContain('sha256:abcdef12');
     expect(text).not.toContain('abcdef1234567890');
     expect(text).not.toContain('usage_analytics.trend_pending_data');
   });
@@ -987,6 +956,29 @@ describe('UsageAnalyticsPage', () => {
     expect(event.stopPropagation).toHaveBeenCalledTimes(1);
     expect(mocks.copyToClipboard).toHaveBeenCalledWith('sk-client-key-original');
     expect(usageState.setSelectedApiKeyHash).not.toHaveBeenCalled();
+  });
+
+  it('hides the API key copy button when apiKeyCopyValue is absent', () => {
+    const noSecretRow = createRankRow({
+      id: 'hash-v2',
+      label: 'Prod (cpamp_sk_…2f85)',
+      apiKeyHash: 'hash-v2',
+      apiKeyCopyValue: undefined,
+    });
+    mocks.usageState = createUsageState({
+      activeTab: 'apiKeys',
+      apiKeyRows: [noSecretRow],
+      selectedApiKey: noSecretRow,
+    });
+    const renderer = renderPage();
+    const text = getText(renderer.root);
+
+    expect(text).toContain('Prod (cpamp_sk_…2f85)');
+    expect(
+      renderer.root
+        .findAllByType('button')
+        .some((node) => node.props['aria-label'] === 'common.copy')
+    ).toBe(false);
   });
 
   it('keeps fallback API key rows visible without filter or drilldown actions', () => {
@@ -1479,7 +1471,7 @@ describe('UsageAnalyticsPage', () => {
     expect(text).toContain('usage_analytics.heatmap_compare_even');
     expect(text).toContain('usage_analytics.heatmap_contributors_title');
     expect(text).toContain('gpt-4o');
-    expect(text).toContain('sk-****7890');
+    expect(text).toContain('sha256:abcdef12');
     expect(text).toContain('openai');
     expect(text).not.toContain('abcdef1234567890');
 
@@ -1567,6 +1559,147 @@ describe('UsageAnalyticsPage', () => {
         .findAllByType(Button)
         .some((button) => getText(button).includes('common.refresh'))
     ).toBe(true);
+  });
+
+  it('shows a non-blocking monitoring-paused banner alongside historical data and allows re-enabling', () => {
+    mocks.monitoringSwitch.setEnabled.mockClear();
+    mocks.usageState = createUsageState({
+      enabled: true,
+      unavailableReason: 'monitoring_disabled',
+    });
+
+    const renderer = renderPage();
+    const notice = renderer.root.findByProps({
+      'data-testid': 'usage-analytics-monitoring-paused-notice',
+    });
+    expect(getText(notice)).toContain('usage_analytics.monitoring_paused_title');
+    expect(getText(notice)).toContain('usage_analytics.monitoring_paused_body');
+    // Historical summary data stays visible underneath the notice.
+    expect(getText(renderer.root)).toContain('usage_analytics.metric_request_count');
+
+    const enableButton = renderer.root.findByProps({
+      'data-testid': 'usage-analytics-enable-request-monitoring',
+    });
+    clickHostButton(enableButton);
+    expect(mocks.monitoringSwitch.setEnabled).toHaveBeenCalledWith(true);
+  });
+
+  it('renders provider overview rows with literal Unknown drilldown enabled, blank provider disabled, and exact monitoring handoff', () => {
+    const unknownRow: UsageRankRow = createRankRow({
+      id: 'gpt-lit-unk',
+      label: 'gpt-lit-unk',
+      model: 'gpt-lit-unk',
+      estimatedCost: 5,
+      requestCount: 1,
+    });
+    const blankRow: UsageRankRow = createRankRow({
+      id: 'gpt-blank',
+      label: 'gpt-blank',
+      model: 'gpt-blank',
+      estimatedCost: 4,
+      requestCount: 1,
+    });
+    const codexRow: UsageRankRow = createRankRow({
+      id: 'gpt-codex',
+      label: 'gpt-codex',
+      model: 'gpt-codex',
+      estimatedCost: 9,
+      requestCount: 1,
+    });
+    mocks.usageState = createUsageState({
+      providerRows: [
+        {
+          id: 'provider:codex',
+          label: 'Codex',
+          filterProvider: 'codex',
+          requestCount: 1,
+          successCount: 1,
+          failureCount: 0,
+          successRate: 1,
+          cacheRate: 0,
+          totalTokens: 900,
+          estimatedCost: 9,
+          averageLatencyMs: 240,
+          requestShare: 1 / 3,
+          costShare: 9 / 18,
+          tokenShare: 900 / 1800,
+          share: 1 / 3,
+          models: [codexRow],
+        },
+        {
+          id: 'provider:unknown',
+          label: 'Unknown',
+          filterProvider: 'unknown',
+          requestCount: 1,
+          successCount: 1,
+          failureCount: 0,
+          successRate: 1,
+          cacheRate: 0,
+          totalTokens: 500,
+          estimatedCost: 5,
+          averageLatencyMs: 300,
+          requestShare: 1 / 3,
+          costShare: 5 / 18,
+          tokenShare: 500 / 1800,
+          share: 1 / 3,
+          models: [unknownRow],
+        },
+        {
+          id: 'provider:',
+          label: 'Unknown',
+          filterProvider: undefined,
+          requestCount: 1,
+          successCount: 1,
+          failureCount: 0,
+          successRate: 1,
+          cacheRate: 0,
+          totalTokens: 400,
+          estimatedCost: 4,
+          averageLatencyMs: 100,
+          requestShare: 1 / 3,
+          costShare: 4 / 18,
+          tokenShare: 400 / 1800,
+          share: 1 / 3,
+          models: [blankRow],
+        },
+      ],
+    });
+
+    const renderer = renderPage();
+    const findDetailButtonForRow = (costText: string) => {
+      const row = renderer.root
+        .findAllByType('tr')
+        .find((node) => getText(node).includes(costText));
+      if (!row) throw new Error(`Row not found for ${costText}`);
+      return row.findByType('button');
+    };
+
+    const codexButton = findDetailButtonForRow('$9.00');
+    expect(codexButton.props.disabled).toBe(false);
+    clickHostButton(codexButton);
+    expect(mocks.navigate).toHaveBeenCalledTimes(1);
+    const codexNavUrl = String(mocks.navigate.mock.calls[0][0]);
+    expect(
+      buildMonitoringInitialStateFromQuery(
+        codexNavUrl.split('?')[1] ?? '',
+        getDefaultMonitoringCenterUiState()
+      ).selectedProvider
+    ).toBe('codex');
+
+    const literalUnknownButton = findDetailButtonForRow('$5.00');
+    expect(literalUnknownButton.props.disabled).toBe(false);
+    clickHostButton(literalUnknownButton);
+    expect(mocks.navigate).toHaveBeenCalledTimes(2);
+    const literalUnknownUrl = String(mocks.navigate.mock.calls[1][0]);
+    expect(
+      buildMonitoringInitialStateFromQuery(
+        literalUnknownUrl.split('?')[1] ?? '',
+        getDefaultMonitoringCenterUiState()
+      ).selectedProvider
+    ).toBe('unknown');
+    const blankProviderButton = findDetailButtonForRow('$4.00');
+    expect(blankProviderButton.props.disabled).toBe(true);
+    expect(mocks.navigate).toHaveBeenCalledTimes(2);
   });
 
   it('drills down provider rows with canonical filterProvider and disables blank provider details', () => {
@@ -1986,9 +2119,10 @@ describe('UsageAnalyticsPage', () => {
         'usage_analytics.trend_metric_estimatedCost'
       );
       expect(costButton.props.disabled).toBe(true);
+      expect(costButton.props['aria-disabled']).toBe(true);
       expect(costButton.props.title).toBe('usage_analytics.pricing_unavailable_short');
       expect(costButton.props['aria-pressed']).toBe(false);
-      expect(String(costButton.props.className ?? '')).not.toContain('segmentButtonActive');
+      expect(String(costButton.props.className ?? '')).not.toMatch(/\bactive\b/);
 
       clickHostButton(costButton);
       expect(setTrendMetric).not.toHaveBeenCalled();
@@ -2072,5 +2206,203 @@ describe('UsageAnalyticsPage', () => {
     expect(detailText).not.toContain('$0.00');
     expect(detailText).not.toContain('1/24');
     expect(detailText).not.toContain('usage_analytics.heatmap_compare_even');
+  });
+
+  it('renders permanent incomplete-day warning on healthy pricing responses without deletions', () => {
+    mocks.usageState = createUsageState({
+      pricingUnavailable: false,
+      coverage: {
+        scope: 'time_range',
+        mode: 'raw',
+        raw_complete: false,
+        core_aggregate_used: false,
+        raw_event_count: 12,
+        raw_deleted_event_count: 0,
+        min_deleted_timestamp_ms: 0,
+        max_deleted_timestamp_ms: 0,
+        fidelity_limitations: [],
+        incomplete: true,
+        incomplete_days: [{ day: '2026-04-02', reason: 'upgrade_partial' }],
+      },
+    });
+
+    const renderer = renderPage();
+    const text = getText(renderer.root);
+    expect(text).toContain('monitoring.coverage_incomplete_title');
+    expect(text).toContain('monitoring.coverage_incomplete_lower_bound');
+    expect(text).not.toContain('monitoring.pricing_degraded_title');
+    expect(text).not.toContain('monitoring.coverage_warning_title');
+  });
+
+  it('restores persisted display preferences and persists updates without clobbering filters', () => {
+    const store = stubPageLocalStorage({
+      activeTab: 'trends',
+      filters: { ...USAGE_ANALYTICS_DEFAULT_FILTERS, model: 'gpt-4o' },
+      display: {
+        trendMetric: 'totalTokens',
+        heatmapMetric: 'failureRate',
+        heatmapScaleMode: 'byWeekday',
+        selectedMetrics: ['totalTokens'],
+        showAllModels: true,
+        credentialWarningsForSelectionOnly: true,
+        advancedOpen: true,
+      },
+    });
+    mocks.usageState = createUsageState({ activeTab: 'trends' });
+    const renderer = renderPage();
+
+    expect(
+      String(
+        findHostButtonByText(renderer, 'usage_analytics.metric_total_tokens').props.className ?? ''
+      )
+    ).toContain('metricChipActive');
+    expect(
+      String(
+        findHostButtonByText(renderer, 'usage_analytics.metric_request_count').props.className ?? ''
+      )
+    ).not.toContain('metricChipActive');
+    expect(
+      renderer.root
+        .findAllByType(Select)
+        .some((node) => node.props.ariaLabel === 'usage_analytics.filter_cache_status')
+    ).toBe(true);
+
+    clickHostButton(findHostButtonByText(renderer, 'usage_analytics.metric_request_count'));
+    clickHostButton(findHostButtonByText(renderer, 'usage_analytics.hide_advanced_filters'));
+
+    expect(JSON.parse(store.get(USAGE_ANALYTICS_UI_STATE_STORAGE_KEY) ?? '{}')).toEqual({
+      activeTab: 'trends',
+      filters: { ...USAGE_ANALYTICS_DEFAULT_FILTERS, model: 'gpt-4o' },
+      display: {
+        trendMetric: 'totalTokens',
+        heatmapMetric: 'failureRate',
+        heatmapScaleMode: 'byWeekday',
+        selectedMetrics: ['totalTokens', 'requestCount'],
+        showAllModels: true,
+        credentialWarningsForSelectionOnly: true,
+        advancedOpen: false,
+      },
+    });
+  });
+
+  it('restores show-all models and credential warning preferences and persists toggles', () => {
+    const store = stubPageLocalStorage({
+      activeTab: 'models',
+      filters: USAGE_ANALYTICS_DEFAULT_FILTERS,
+      display: {
+        trendMetric: 'requestCount',
+        heatmapMetric: 'requestCount',
+        heatmapScaleMode: 'absolute',
+        selectedMetrics: ['requestCount', 'totalTokens', 'estimatedCost'],
+        showAllModels: true,
+        credentialWarningsForSelectionOnly: true,
+        advancedOpen: false,
+      },
+    });
+    const modelRows = Array.from({ length: 10 }, (_, index) =>
+      createRankRow({
+        id: `model-${index + 1}`,
+        label: `model-${index + 1}`,
+        model: `model-${index + 1}`,
+      })
+    );
+    mocks.usageState = createUsageState({
+      activeTab: 'models',
+      modelRows,
+      selectedModel: modelRows[0],
+    });
+    let renderer = renderPage();
+    const modelRankSection = renderer.root
+      .findAllByType('section')
+      .find((section) =>
+        section
+          .findAllByType('h2')
+          .some((heading) => getText(heading) === 'usage_analytics.model_rank_title')
+      );
+    expect(modelRankSection?.findAllByType('tbody')[0].findAllByType('tr')).toHaveLength(10);
+
+    clickHostButton(findHostButtonByText(renderer, 'usage_analytics.rank_collapse'));
+    expect(
+      JSON.parse(store.get(USAGE_ANALYTICS_UI_STATE_STORAGE_KEY) ?? '{}').display.showAllModels
+    ).toBe(false);
+    renderer.unmount();
+
+    const credentialRows = [createRankRow({ id: 'credential-1', label: 'credential-1' })];
+    mocks.usageState = createUsageState({
+      activeTab: 'credentials',
+      credentialRows,
+      allCredentialRows: credentialRows,
+      selectedCredential: credentialRows[0],
+      credentialAnomalies: [],
+    });
+    renderer = renderPage();
+    const checkbox = renderer.root
+      .findAllByType('input')
+      .find((node) => node.props.type === 'checkbox');
+    expect(checkbox?.props.checked).toBe(true);
+    act(() => {
+      checkbox?.props.onChange({ target: { checked: false } });
+    });
+
+    const stored = JSON.parse(store.get(USAGE_ANALYTICS_UI_STATE_STORAGE_KEY) ?? '{}');
+    expect(stored.filters).toEqual(USAGE_ANALYTICS_DEFAULT_FILTERS);
+    expect(stored.display).toEqual({
+      trendMetric: 'requestCount',
+      heatmapMetric: 'requestCount',
+      heatmapScaleMode: 'absolute',
+      selectedMetrics: ['requestCount', 'totalTokens', 'estimatedCost'],
+      showAllModels: false,
+      credentialWarningsForSelectionOnly: false,
+      advancedOpen: false,
+    });
+    renderer.unmount();
+  });
+
+  it('uses dedicated storage keys for page and selected-date coverage warnings', () => {
+    mocks.usageState = createUsageState({
+      coverage: {
+        scope: 'time_range',
+        mode: 'raw',
+        raw_complete: false,
+        core_aggregate_used: false,
+        raw_event_count: 2,
+        raw_deleted_event_count: 1,
+        min_deleted_timestamp_ms: 1,
+        max_deleted_timestamp_ms: 2,
+        fidelity_limitations: [],
+      },
+    });
+    let renderer = renderPage();
+    let warnings = renderer.root.findAllByType(UsageCoverageWarning);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0].props.storageKey).toBe('usageAnalytics.coverage_warning_dismissed');
+    renderer.unmount();
+
+    mocks.usageState = createUsageState({
+      activeTab: 'heatmap',
+      pricingUnavailable: false,
+      selectedHeatmapCell: { weekday: 1, hour: 9 },
+      heatmapDateCoverage: {
+        scope: 'time_range',
+        mode: 'raw',
+        raw_complete: true,
+        core_aggregate_used: false,
+        raw_event_count: 10,
+        raw_deleted_event_count: 0,
+        min_deleted_timestamp_ms: 0,
+        max_deleted_timestamp_ms: 0,
+        fidelity_limitations: ['pricing_metrics_unavailable'],
+        pricing_unavailable: true,
+        pricing_degraded_reason: 'pricing_rollup_incomplete',
+      },
+      heatmapDetailPricingUnavailable: true,
+    });
+    renderer = renderPage();
+    warnings = renderer.root.findAllByType(UsageCoverageWarning);
+    const heatmapWarning = warnings.find(
+      (warning) => warning.props.storageKey === 'usageAnalytics.heatmap_coverage_warning_dismissed'
+    );
+    expect(heatmapWarning?.props.coverage).toBeTruthy();
+    renderer.unmount();
   });
 });

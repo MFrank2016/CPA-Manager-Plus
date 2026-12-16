@@ -16,7 +16,6 @@ vi.mock('@/hooks/usePanelFeatureAvailability', () => ({
     managerServiceBase: 'http://manager.test',
   }),
 }));
-vi.mock('@/features/demo/demoMode', () => ({ isDemoMode: () => false }));
 vi.mock('./managerUpdateApi', () => ({ managerUpdateRequest: mocks.request }));
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key, i18n: { language: 'en' } }),
@@ -34,23 +33,59 @@ function Consumer() {
   }, [value, go]);
   return null;
 }
-const info = (tag: string) =>
-  ({
-    schema_version: 1,
+const info = (tag: string) => {
+  const versionTag = tag.replace(/^v/, '');
+  const slimDigest = 'sha256:' + '1'.repeat(64);
+  const fullDigest = 'sha256:' + '2'.repeat(64);
+  return {
+    schema_version: 2,
     release: { version: tag, stage: 'stable', source_commit: 'a'.repeat(40) },
     content: { summary: { en: tag, zh: tag }, notes: {} },
     update: {
       breaking: false,
       migration_required: false,
       minimum_direct_upgrade_version: null,
-      upgrade_guide_url: 'https://github.com/seakee/CPA-Manager-Plus/releases/tag/' + tag,
+      upgrade_guide_url: 'https://github.com/cpamp-hq/cpamp/releases/tag/' + tag,
     },
     distribution: {
-      docker: { image: 'seakee/cpa-manager-plus', version_tag: tag },
-      native: { assets: [] },
+      docker: {
+        version_tag: versionTag,
+        images: [
+          {
+            role: 'slim',
+            name: 'seakee/cpamp',
+            tag: versionTag,
+            digest: slimDigest,
+            platforms: ['linux/amd64'],
+          },
+          {
+            role: 'full',
+            name: 'seakee/cpamp',
+            tag: versionTag + '-full',
+            digest: fullDigest,
+            platforms: ['linux/amd64'],
+          },
+          {
+            role: 'slim',
+            name: 'ghcr.io/cpamp-hq/cpamp',
+            tag: versionTag,
+            digest: slimDigest,
+            platforms: ['linux/amd64'],
+          },
+          {
+            role: 'full',
+            name: 'ghcr.io/cpamp-hq/cpamp',
+            tag: versionTag + '-full',
+            digest: fullDigest,
+            platforms: ['linux/amd64'],
+          },
+        ],
+      },
+      native: { assets: ['cpamp-native-v2_' + tag + '_linux_amd64.tar.gz'] },
     },
     compatibility: { minimum_cpa_version: null },
-  }) as ReleaseInfo;
+  } as ReleaseInfo;
+};
 let target: ReleaseInfo;
 let claimed: Set<string>;
 beforeEach(() => {
@@ -313,5 +348,116 @@ describe('one-time update notification', () => {
     });
     expect(controls.error).toBe(true);
     expect(renderer!.root.findAllByType('aside')).toHaveLength(0);
+  });
+
+  it('exposes connection and self_update fields from status', async () => {
+    mocks.request.mockResolvedValue({
+      current_version: 'v2.0.0-beta.2',
+      base_image_version: 'v2.0.0-beta.1',
+      active_slot: 'v2.0.0-beta.2',
+      state: 'up_to_date',
+      stale: false,
+      self_update: {
+        supported: true,
+        state: 'committed',
+        active_slot: 'v2.0.0-beta.2',
+        base_version: 'v2.0.0-beta.1',
+        rollback_available: true,
+        rollback_target_version: 'v2.0.0-beta.1',
+        rollback_same_schema: true,
+        rollback_blocked_reason: '',
+        staged_slots: ['v2.0.0-beta.2'],
+        prepare_operation: null,
+        last_failure_code: '',
+        last_rolled_back_slot: '',
+        cdn_presets: ['https://ghfast.top/', 'https://gh-proxy.com/'],
+      },
+    } as UpdateStatus);
+    await mount();
+    expect(controls.status?.active_slot).toBe('v2.0.0-beta.2');
+    expect(controls.status?.self_update?.supported).toBe(true);
+    expect(controls.connection).toEqual({
+      base: 'http://manager.test',
+      key: 'test',
+    });
+  });
+
+  it('preserves structured HTTP 503 persistence_failed errorCode through useManagerUpdates', async () => {
+    const err503 = Object.assign(new Error('Request failed with status code 503'), {
+      isAxiosError: true,
+      response: {
+        status: 503,
+        data: { code: 'persistence_failed', error: 'update state unavailable' },
+      },
+    });
+    mocks.request.mockRejectedValueOnce(err503);
+    await mount();
+    expect(controls.error).toBe(true);
+    expect(controls.errorCode).toBe('persistence_failed');
+  });
+
+  it('prevents a delayed provider GET returning terminal attempt A from overwriting newer pending attempt B published by a direct observation', async () => {
+    const attemptA = 'attempt-aaaaaaaaaaaaaaaa';
+    const attemptB = 'attempt-bbbbbbbbbbbbbbbb';
+    const baseSelf = {
+      supported: true,
+      state: 'committed' as const,
+      active_slot: 'v2.0.0-beta.2',
+      base_version: 'v2.0.0-beta.1',
+      rollback_available: false,
+      rollback_target_version: 'v2.0.0-beta.1',
+      rollback_same_schema: true,
+      rollback_blocked_reason: '',
+      staged_slots: ['v2.0.0-beta.2'],
+      prepare_operation: null,
+      last_failure_code: '',
+      last_rolled_back_slot: '',
+      active_attempt_id: '',
+      last_attempt_id: attemptA,
+      cdn_presets: ['https://ghfast.top/', 'https://gh-proxy.com/'],
+    };
+    await mount();
+
+    let resolveDelayedProviderGet!: (value: UpdateStatus) => void;
+    mocks.request.mockImplementationOnce(
+      () =>
+        new Promise<UpdateStatus>((resolve) => {
+          resolveDelayedProviderGet = resolve;
+        })
+    );
+
+    // 1) Provider refresh starts first and is delayed in flight (will return terminal attempt A).
+    let refreshPromise!: Promise<void>;
+    await act(async () => {
+      refreshPromise = controls.refresh();
+    });
+
+    // 2) Direct observation (e.g. standalone poll) starts afterward and publishes pending attempt B first.
+    await act(async () => {
+      const token = controls.beginSelfUpdateObservation!();
+      const accepted = controls.commitSelfUpdateObservation!(token, {
+        ...baseSelf,
+        active_attempt_id: attemptB,
+      });
+      expect(accepted).toBe(true);
+    });
+    expect(controls.status?.self_update?.active_attempt_id).toBe(attemptB);
+
+    // 3) Delayed provider GET finally arrives with older terminal attempt A -> MUST preserve pending attempt B!
+    await act(async () => {
+      resolveDelayedProviderGet({
+        state: 'up_to_date',
+        stale: false,
+        channel_preference: 'beta',
+        self_update: {
+          ...baseSelf,
+          active_attempt_id: '',
+          last_attempt_id: attemptA,
+        },
+      } as UpdateStatus);
+      await refreshPromise;
+    });
+    expect(controls.status?.self_update?.active_attempt_id).toBe(attemptB);
+    expect(controls.getLatestVerifiedSelfUpdate!()?.active_attempt_id).toBe(attemptB);
   });
 });

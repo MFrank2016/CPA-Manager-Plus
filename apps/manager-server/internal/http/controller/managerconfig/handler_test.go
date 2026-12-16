@@ -19,6 +19,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/app"
 	collectorpkg "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/requestbody"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/adminauth"
 	collectorservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/collector"
 	managerconfigservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/managerconfig"
@@ -50,7 +51,7 @@ func newControllerTestHandler(t *testing.T) (http.Handler, *store.Store) {
 			ManagerConfigService: managerconfigservice.New(cfg, st, colSvc),
 		},
 	}
-	return middleware.NoIndex(middleware.Recovery(middleware.RequestLogger(middleware.WithCORS(cfg, h.Handle)))), st
+	return middleware.NoIndex(middleware.Recovery(middleware.RequestLogger(requestbody.Middleware(requestbody.DefaultReadIdleTimeout, middleware.WithCORS(cfg, h.Handle))))), st
 }
 
 func TestHandlerPutAuthenticatesBeforeBodyDecodeAndAbortsStalledOversizedHTTP11(t *testing.T) {
@@ -65,6 +66,8 @@ func TestHandlerPutAuthenticatesBeforeBodyDecodeAndAbortsStalledOversizedHTTP11(
 	spy := &failIfReadBody{}
 	req := httptest.NewRequest(http.MethodPut, "/usage-service/config", spy)
 	req.ContentLength = 8 << 20
+	req.Header.Set("Content-Encoding", "gzip")
+	req.Header.Add("Connection", "Content-Encoding")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
@@ -93,7 +96,7 @@ func TestHandlerPutAuthenticatesBeforeBodyDecodeAndAbortsStalledOversizedHTTP11(
 	spyPostAuthOverCL := &failIfReadBody{}
 	reqPostAuthOverCL := httptest.NewRequest(http.MethodPut, "/usage-service/config", spyPostAuthOverCL)
 	reqPostAuthOverCL.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
-	reqPostAuthOverCL.ContentLength = maxManagerConfigPutBodyBytes + 1
+	reqPostAuthOverCL.ContentLength = MaxPutBodyBytes + 1
 	recPostAuthOverCL := httptest.NewRecorder()
 	h.ServeHTTP(recPostAuthOverCL, reqPostAuthOverCL)
 	if recPostAuthOverCL.Code != http.StatusRequestEntityTooLarge {
@@ -204,7 +207,7 @@ func TestHandlerPutAuthenticatesBeforeBodyDecodeAndAbortsStalledOversizedHTTP11(
 		http.StatusRequestEntityTooLarge,
 	)
 
-	overCapChunk := `{"config":{"enabled":false},"padding":"` + strings.Repeat("b", int(maxManagerConfigPutBodyBytes)+128)
+	overCapChunk := `{"config":{"enabled":false},"padding":"` + strings.Repeat("b", int(MaxPutBodyBytes)+128)
 	assertPromptSocketAbort(
 		"authenticated stalled chunked PUT exceeding 64KiB cap",
 		http.MethodPut,
@@ -216,6 +219,19 @@ func TestHandlerPutAuthenticatesBeforeBodyDecodeAndAbortsStalledOversizedHTTP11(
 			overCapChunk,
 		),
 		http.StatusRequestEntityTooLarge,
+	)
+
+	oversizedPatchPrefix := `{"collector":{"queue":"` + strings.Repeat("p", 5000)
+	assertPromptSocketAbort(
+		"authenticated stalled oversized PATCH",
+		http.MethodPatch,
+		fmt.Sprintf(
+			"PATCH /usage-service/config HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\nContent-Type: application/json\r\nContent-Length: 32768\r\n\r\n%s",
+			addr,
+			testutil.AdminKey,
+			oversizedPatchPrefix,
+		),
+		http.StatusBadRequest,
 	)
 }
 
@@ -231,14 +247,24 @@ func TestHandlerPutBodyCapAndJSONValidation(t *testing.T) {
 		t.Fatalf("nil-body PUT status = %d, want 400 (body=%s)", recNilBody.Code, recNilBody.Body.String())
 	}
 
-	oversized := `{"config":{"enabled":false},"pad":"` + strings.Repeat("x", int(maxManagerConfigPutBodyBytes)) + `"}`
+	reqNilPatchBody := httptest.NewRequest(http.MethodPatch, "/usage-service/config", nil)
+	reqNilPatchBody.Body = nil
+	reqNilPatchBody.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+	recNilPatchBody := httptest.NewRecorder()
+	h.ServeHTTP(recNilPatchBody, reqNilPatchBody)
+	if recNilPatchBody.Code != http.StatusBadRequest {
+		t.Fatalf("nil-body PATCH status = %d, want 400 (body=%s)", recNilPatchBody.Code, recNilPatchBody.Body.String())
+	}
+
+	oversized := `{"config":{"enabled":false},"pad":"` + strings.Repeat("x", int(MaxPutBodyBytes)) + `"}`
 	reqOver := httptest.NewRequest(http.MethodPut, "/usage-service/config", strings.NewReader(oversized))
+	reqOver.ContentLength = -1
 	reqOver.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
 	reqOver.Header.Set("Content-Type", "application/json")
 	recOver := httptest.NewRecorder()
 	h.ServeHTTP(recOver, reqOver)
 	if recOver.Code != http.StatusRequestEntityTooLarge {
-		t.Fatalf("authenticated oversized PUT status = %d, want 413 (body=%s)", recOver.Code, recOver.Body.String())
+		t.Fatalf("authenticated oversized PUT via MaxBytesError status = %d, want 413 (body=%s)", recOver.Code, recOver.Body.String())
 	}
 
 	reqTrailing := httptest.NewRequest(http.MethodPut, "/usage-service/config", strings.NewReader(`{"config":{"enabled":false}}{"extra":true}`))
@@ -276,7 +302,29 @@ func TestHandlerPutBodyCapAndJSONValidation(t *testing.T) {
 }
 
 func TestHandlerHTTP2RejectionsReuseSingleMultiplexedConnection(t *testing.T) {
-	h, _ := newControllerTestHandler(t)
+	h, st := newControllerTestHandler(t)
+	if err := st.SaveSetup(context.Background(), store.Setup{
+		CPAUpstreamURL: "http://127.0.0.1:8317",
+		ManagementKey:  "cpa-mgmt-key",
+	}); err != nil {
+		t.Fatalf("save setup: %v", err)
+	}
+
+	// Direct HTTP/2 request check: closeUnreadManagerConfigBody must not emit
+	// Connection: close when r.ProtoAtLeast(2, 0) is true.
+	h2DirectReq := httptest.NewRequest(http.MethodPut, "/usage-service/config", strings.NewReader(`{"config":{"enabled":false}}`))
+	h2DirectReq.Proto = "HTTP/2.0"
+	h2DirectReq.ProtoMajor = 2
+	h2DirectReq.ProtoMinor = 0
+	h2DirectRec := httptest.NewRecorder()
+	h.ServeHTTP(h2DirectRec, h2DirectReq)
+	if h2DirectRec.Code != http.StatusUnauthorized {
+		t.Fatalf("direct HTTP/2 unauthenticated PUT status = %d, want 401", h2DirectRec.Code)
+	}
+	if got := h2DirectRec.Header().Get("Connection"); got != "" {
+		t.Fatalf("HTTP/2 rejection emitted illegal Connection header %q", got)
+	}
+
 	var newConns atomic.Int32
 	ts := httptest.NewUnstartedServer(h)
 	ts.EnableHTTP2 = true
@@ -309,7 +357,7 @@ func TestHandlerHTTP2RejectionsReuseSingleMultiplexedConnection(t *testing.T) {
 	}
 
 	// 2. Authenticated oversized PUT over HTTP/2 -> 413 on the exact same TCP/TLS connection.
-	req2, err := http.NewRequest(http.MethodPut, ts.URL+"/usage-service/config", strings.NewReader(strings.Repeat("b", int(maxManagerConfigPutBodyBytes)+64)))
+	req2, err := http.NewRequest(http.MethodPut, ts.URL+"/usage-service/config", strings.NewReader(strings.Repeat("b", int(MaxPutBodyBytes)+64)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -323,67 +371,230 @@ func TestHandlerHTTP2RejectionsReuseSingleMultiplexedConnection(t *testing.T) {
 	if resp2.ProtoMajor != 2 || resp2.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Fatalf("resp2 = (HTTP/%d, %d), want (HTTP/2, 413)", resp2.ProtoMajor, resp2.StatusCode)
 	}
+
+	// 3. Authenticated unsupported Content-Encoding PUT over HTTP/2 -> 415 on the same connection.
+	req3, err := http.NewRequest(http.MethodPut, ts.URL+"/usage-service/config", strings.NewReader(`{"config":{"enabled":false}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req3.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+	req3.Header.Set("Content-Encoding", "gzip")
+	resp3, err := client.Do(req3)
+	if err != nil {
+		t.Fatalf("HTTP/2 unsupported Content-Encoding PUT: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp3.Body)
+	_ = resp3.Body.Close()
+	if resp3.ProtoMajor != 2 || resp3.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("resp3 = (HTTP/%d, %d), want (HTTP/2, 415)", resp3.ProtoMajor, resp3.StatusCode)
+	}
+
+	// 4. Unauthenticated GET with body over HTTP/2 -> 401 on the same connection.
+	req4, err := http.NewRequest(http.MethodGet, ts.URL+"/usage-service/config", strings.NewReader("ignored"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp4, err := client.Do(req4)
+	if err != nil {
+		t.Fatalf("HTTP/2 unauthenticated GET: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp4.Body)
+	_ = resp4.Body.Close()
+	if resp4.ProtoMajor != 2 || resp4.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("resp4 = (HTTP/%d, %d), want (HTTP/2, 401)", resp4.ProtoMajor, resp4.StatusCode)
+	}
+
+	// 5. Authenticated oversized PATCH over HTTP/2 -> 400 on the same connection.
+	req5, err := http.NewRequest(http.MethodPatch, ts.URL+"/usage-service/config", strings.NewReader(`{"collector":{"queue":"`+strings.Repeat("p", int(MaxPatchBodyBytes)+64)+`"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req5.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+	resp5, err := client.Do(req5)
+	if err != nil {
+		t.Fatalf("HTTP/2 authenticated oversized PATCH: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp5.Body)
+	_ = resp5.Body.Close()
+	if resp5.ProtoMajor != 2 || resp5.StatusCode != http.StatusBadRequest {
+		t.Fatalf("resp5 = (HTTP/%d, %d), want (HTTP/2, 400)", resp5.ProtoMajor, resp5.StatusCode)
+	}
+
+	// 6. Authenticated unsupported Content-Encoding PATCH over HTTP/2 -> 415 on the same connection.
+	req6, err := http.NewRequest(http.MethodPatch, ts.URL+"/usage-service/config", strings.NewReader(`{"enabled":false}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req6.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+	req6.Header.Set("Content-Encoding", "gzip")
+	resp6, err := client.Do(req6)
+	if err != nil {
+		t.Fatalf("HTTP/2 unsupported Content-Encoding PATCH: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp6.Body)
+	_ = resp6.Body.Close()
+	if resp6.ProtoMajor != 2 || resp6.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("resp6 = (HTTP/%d, %d), want (HTTP/2, 415)", resp6.ProtoMajor, resp6.StatusCode)
+	}
+
 	if got := newConns.Load(); got != 1 {
 		t.Fatalf("HTTP/2 rejections opened %d TCP connections, want 1 reused connection", got)
 	}
 }
 
 func TestHandlerGetAndValidateAbortStalledChunkedBodyWhenReadTimeoutZero(t *testing.T) {
-	cfg := testutil.NewConfig(t)
-	st := testutil.NewStore(t, cfg)
-	colSvc := collectorservice.New(collectorpkg.NewManager(cfg, st))
-	h := &Handler{
-		App: &app.Context{
-			Config:               cfg,
-			Store:                st,
-			AdminAuthService:     adminauth.New(cfg, st),
-			ManagerConfigService: managerconfigservice.New(cfg, st, colSvc),
-		},
+	startRawServer := func(t *testing.T, withSetup bool, withAdmin bool) string {
+		t.Helper()
+		cfg := testutil.NewConfig(t)
+		var st *store.Store
+		if withAdmin {
+			st = testutil.NewStore(t, cfg)
+		} else {
+			var err error
+			st, err = store.Open(cfg.DBPath)
+			if err != nil {
+				t.Fatalf("open uninitialized store: %v", err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+		}
+		if withSetup {
+			cpaStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}))
+			t.Cleanup(cpaStub.Close)
+			if err := st.SaveSetup(context.Background(), store.Setup{
+				CPAUpstreamURL: cpaStub.URL,
+				ManagementKey:  "cpa-mgmt-key",
+			}); err != nil {
+				t.Fatalf("save setup: %v", err)
+			}
+		}
+		colSvc := collectorservice.New(collectorpkg.NewManager(cfg, st))
+		h := &Handler{
+			App: &app.Context{
+				Config:               cfg,
+				Store:                st,
+				AdminAuthService:     adminauth.New(cfg, st),
+				ManagerConfigService: managerconfigservice.New(cfg, st, colSvc),
+			},
+		}
+		mux := http.NewServeMux()
+		mux.HandleFunc("/usage-service/config", middleware.WithCORS(cfg, h.Handle))
+		mux.HandleFunc("/v0/management/cpa-connection/validate", middleware.WithCORS(cfg, h.ValidateCPAConnection))
+		wrapped := middleware.NoIndex(middleware.Recovery(middleware.RequestLogger(mux)))
+
+		ts := httptest.NewUnstartedServer(wrapped)
+		ts.Config.ReadTimeout = 0
+		ts.Start()
+		t.Cleanup(ts.Close)
+		return ts.Listener.Addr().String()
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/usage-service/config", middleware.WithCORS(cfg, h.Handle))
-	mux.HandleFunc("/v0/management/cpa-connection/validate", middleware.WithCORS(cfg, h.ValidateCPAConnection))
-	wrapped := middleware.NoIndex(middleware.Recovery(middleware.RequestLogger(mux)))
 
-	ts := httptest.NewUnstartedServer(wrapped)
-	ts.Config.ReadTimeout = 0
-	ts.Start()
-	t.Cleanup(ts.Close)
-
-	addr := ts.Listener.Addr().String()
 	cases := []struct {
 		name       string
-		rawHeaders string
-		wantStatus string
+		withSetup  bool
+		withAdmin  bool
+		rawHeaders func(addr string) string
+		wantStatus int
 	}{
 		{
-			name: "pre_setup_unauthenticated_get_with_stalled_chunked_body",
-			rawHeaders: "GET /usage-service/config HTTP/1.1\r\n" +
-				"Host: " + addr + "\r\n" +
-				"Transfer-Encoding: chunked\r\n\r\n" +
-				"10\r\npartial",
-			wantStatus: "200",
+			name:      "pre_setup_unauthenticated_get_with_stalled_chunked_body",
+			withSetup: false,
+			withAdmin: true,
+			rawHeaders: func(addr string) string {
+				return "GET /usage-service/config HTTP/1.1\r\n" +
+					"Host: " + addr + "\r\n" +
+					"Transfer-Encoding: chunked\r\n\r\n" +
+					"10\r\npartial"
+			},
+			wantStatus: http.StatusOK,
 		},
 		{
-			name: "authenticated_validate_with_stalled_chunked_body",
-			rawHeaders: "POST /v0/management/cpa-connection/validate HTTP/1.1\r\n" +
-				"Host: " + addr + "\r\n" +
-				"Authorization: Bearer " + testutil.AdminKey + "\r\n" +
-				"Transfer-Encoding: chunked\r\n\r\n" +
-				"10\r\npartial",
-			wantStatus: "409",
+			name:      "post_setup_unauthenticated_get_with_stalled_chunked_body",
+			withSetup: true,
+			withAdmin: true,
+			rawHeaders: func(addr string) string {
+				return "GET /usage-service/config HTTP/1.1\r\n" +
+					"Host: " + addr + "\r\n" +
+					"Transfer-Encoding: chunked\r\n\r\n" +
+					"10\r\npartial"
+			},
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name:      "post_setup_authenticated_get_with_stalled_chunked_body",
+			withSetup: true,
+			withAdmin: true,
+			rawHeaders: func(addr string) string {
+				return "GET /usage-service/config HTTP/1.1\r\n" +
+					"Host: " + addr + "\r\n" +
+					"Authorization: Bearer " + testutil.AdminKey + "\r\n" +
+					"Transfer-Encoding: chunked\r\n\r\n" +
+					"10\r\npartial"
+			},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:      "uninitialized_admin_get_authorize_read_error_with_stalled_chunked_body",
+			withSetup: false,
+			withAdmin: false,
+			rawHeaders: func(addr string) string {
+				return "GET /usage-service/config HTTP/1.1\r\n" +
+					"Host: " + addr + "\r\n" +
+					"Transfer-Encoding: chunked\r\n\r\n" +
+					"10\r\npartial"
+			},
+			wantStatus: http.StatusInternalServerError,
+		},
+		{
+			name:      "wrong_method_validate_with_stalled_chunked_body",
+			withSetup: false,
+			withAdmin: true,
+			rawHeaders: func(addr string) string {
+				return "GET /v0/management/cpa-connection/validate HTTP/1.1\r\n" +
+					"Host: " + addr + "\r\n" +
+					"Transfer-Encoding: chunked\r\n\r\n" +
+					"10\r\npartial"
+			},
+			wantStatus: http.StatusMethodNotAllowed,
+		},
+		{
+			name:      "unauthenticated_validate_with_stalled_chunked_body",
+			withSetup: false,
+			withAdmin: true,
+			rawHeaders: func(addr string) string {
+				return "POST /v0/management/cpa-connection/validate HTTP/1.1\r\n" +
+					"Host: " + addr + "\r\n" +
+					"Transfer-Encoding: chunked\r\n\r\n" +
+					"10\r\npartial"
+			},
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name:      "authenticated_validate_with_stalled_chunked_body",
+			withSetup: false,
+			withAdmin: true,
+			rawHeaders: func(addr string) string {
+				return "POST /v0/management/cpa-connection/validate HTTP/1.1\r\n" +
+					"Host: " + addr + "\r\n" +
+					"Authorization: Bearer " + testutil.AdminKey + "\r\n" +
+					"Transfer-Encoding: chunked\r\n\r\n" +
+					"10\r\npartial"
+			},
+			wantStatus: http.StatusConflict,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			addr := startRawServer(t, tc.withSetup, tc.withAdmin)
 			conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer conn.Close()
 			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
-			if _, err := io.WriteString(conn, tc.rawHeaders); err != nil {
+			if _, err := io.WriteString(conn, tc.rawHeaders(addr)); err != nil {
 				t.Fatal(err)
 			}
 			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
@@ -392,8 +603,8 @@ func TestHandlerGetAndValidateAbortStalledChunkedBodyWhenReadTimeoutZero(t *test
 			}
 			_, _ = io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
-			if fmt.Sprintf("%d", resp.StatusCode) != tc.wantStatus {
-				t.Fatalf("status = %d, want %s", resp.StatusCode, tc.wantStatus)
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, tc.wantStatus)
 			}
 			if !resp.Close {
 				t.Fatalf("expected Connection: close on HTTP/1.1 stalled-body response")
@@ -402,40 +613,55 @@ func TestHandlerGetAndValidateAbortStalledChunkedBodyWhenReadTimeoutZero(t *test
 	}
 }
 
-func TestHandlerPutRejectsUnsupportedContentEncoding(t *testing.T) {
+func TestHandlerPutAndPatchRejectUnsupportedContentEncoding(t *testing.T) {
 	h, _ := newControllerTestHandler(t)
 	cpaStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{}`))
 	}))
 	t.Cleanup(cpaStub.Close)
-	validBody := `{"config":{"cpaConnection":{"cpaBaseUrl":"` + cpaStub.URL + `","managementKey":"test-key"},"collector":{"enabled":false,"collectorMode":"auto","queue":"usage","popSide":"right","batchSize":100,"pollIntervalMs":500,"queryLimit":50000}}}`
+	validPutBody := `{"config":{"cpaConnection":{"cpaBaseUrl":"` + cpaStub.URL + `","managementKey":"test-key"},"collector":{"enabled":false,"collectorMode":"auto","queue":"usage","popSide":"right","batchSize":100,"pollIntervalMs":500,"queryLimit":50000}}}`
+	validPatchBody := `{"enabled":false}`
 
 	for _, tc := range []struct {
-		name      string
-		encodings []string
-		want      int
+		name        string
+		method      string
+		connections []string
+		encodings   []string
+		want        int
 	}{
-		{name: "identity_allowed", encodings: []string{"identity"}, want: http.StatusOK},
-		{name: "identity_uppercase_allowed", encodings: []string{"IDENTITY"}, want: http.StatusOK},
-		{name: "gzip_rejected", encodings: []string{"gzip"}, want: http.StatusUnsupportedMediaType},
-		{name: "deflate_rejected", encodings: []string{"deflate"}, want: http.StatusUnsupportedMediaType},
-		{name: "br_rejected", encodings: []string{"br"}, want: http.StatusUnsupportedMediaType},
-		{name: "zstd_rejected", encodings: []string{"zstd"}, want: http.StatusUnsupportedMediaType},
-		{name: "mixed_identity_gzip_rejected", encodings: []string{"identity, gzip"}, want: http.StatusUnsupportedMediaType},
-		{name: "multi_header_identity_gzip_rejected", encodings: []string{"identity", "gzip"}, want: http.StatusUnsupportedMediaType},
-		{name: "blank_content_encoding_rejected", encodings: []string{"   "}, want: http.StatusUnsupportedMediaType},
+		{name: "put_identity_allowed", method: http.MethodPut, encodings: []string{"identity"}, want: http.StatusOK},
+		{name: "put_identity_uppercase_allowed", method: http.MethodPut, encodings: []string{"IDENTITY"}, want: http.StatusOK},
+		{name: "put_gzip_rejected", method: http.MethodPut, encodings: []string{"gzip"}, want: http.StatusUnsupportedMediaType},
+		{name: "put_deflate_rejected", method: http.MethodPut, encodings: []string{"deflate"}, want: http.StatusUnsupportedMediaType},
+		{name: "put_br_rejected", method: http.MethodPut, encodings: []string{"br"}, want: http.StatusUnsupportedMediaType},
+		{name: "put_zstd_rejected", method: http.MethodPut, encodings: []string{"zstd"}, want: http.StatusUnsupportedMediaType},
+		{name: "put_mixed_identity_gzip_rejected", method: http.MethodPut, encodings: []string{"identity, gzip"}, want: http.StatusUnsupportedMediaType},
+		{name: "put_multi_header_identity_gzip_rejected", method: http.MethodPut, encodings: []string{"identity", "gzip"}, want: http.StatusUnsupportedMediaType},
+		{name: "put_blank_content_encoding_rejected", method: http.MethodPut, encodings: []string{"   "}, want: http.StatusUnsupportedMediaType},
+		{name: "put_connection_nominated_token_rejected", method: http.MethodPut, encodings: []string{"connection-nominated"}, want: http.StatusUnsupportedMediaType},
+		{name: "put_connection_nominates_content_encoding_rejected", method: http.MethodPut, connections: []string{"Content-Encoding"}, want: http.StatusUnsupportedMediaType},
+		{name: "put_connection_nominates_content_encoding_with_identity_rejected", method: http.MethodPut, connections: []string{"keep-alive, content-encoding"}, encodings: []string{"identity"}, want: http.StatusUnsupportedMediaType},
+		{name: "patch_identity_allowed", method: http.MethodPatch, encodings: []string{"identity"}, want: http.StatusOK},
+		{name: "patch_gzip_rejected", method: http.MethodPatch, encodings: []string{"gzip"}, want: http.StatusUnsupportedMediaType},
+		{name: "patch_connection_nominated_rejected", method: http.MethodPatch, connections: []string{"Content-Encoding"}, encodings: []string{"identity"}, want: http.StatusUnsupportedMediaType},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var body io.Reader = strings.NewReader(validBody)
+			var body io.Reader = strings.NewReader(validPutBody)
+			if tc.method == http.MethodPatch {
+				body = strings.NewReader(validPatchBody)
+			}
 			var spy *failIfReadBody
 			if tc.want != http.StatusOK {
 				spy = &failIfReadBody{}
 				body = spy
 			}
-			req := httptest.NewRequest(http.MethodPut, "/usage-service/config", body)
+			req := httptest.NewRequest(tc.method, "/usage-service/config", body)
 			req.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
 			req.Header.Set("Content-Type", "application/json")
+			for _, conn := range tc.connections {
+				req.Header.Add("Connection", conn)
+			}
 			for _, enc := range tc.encodings {
 				req.Header.Add("Content-Encoding", enc)
 			}
@@ -449,6 +675,58 @@ func TestHandlerPutRejectsUnsupportedContentEncoding(t *testing.T) {
 			}
 			if spy != nil && spy.reads.Load() != 0 {
 				t.Fatalf("rejected Content-Encoding read body %d times, want 0", spy.reads.Load())
+			}
+		})
+	}
+}
+
+func TestHandlerPatchRejectsKnownOversizedContentLengthWithoutReading(t *testing.T) {
+	h, _ := newControllerTestHandler(t)
+
+	for _, tc := range []struct {
+		name           string
+		protoMajor     int
+		proto          string
+		wantConnection string
+	}{
+		{
+			name:           "http11_sets_connection_close",
+			protoMajor:     1,
+			proto:          "HTTP/1.1",
+			wantConnection: "close",
+		},
+		{
+			name:           "http2_omits_connection_close",
+			protoMajor:     2,
+			proto:          "HTTP/2.0",
+			wantConnection: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spy := &failIfReadBody{}
+			req := httptest.NewRequest(http.MethodPatch, "/usage-service/config", spy)
+			req.Proto = tc.proto
+			req.ProtoMajor = tc.protoMajor
+			req.ProtoMinor = 0
+			if tc.protoMajor == 1 {
+				req.ProtoMinor = 1
+			}
+			req.ContentLength = MaxPatchBodyBytes + 1
+			req.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400 (body=%q)", rec.Code, rec.Body.String())
+			}
+			if !strings.Contains(rec.Body.String(), "exactly one of enabled, collector, or retention is required") {
+				t.Fatalf("unexpected error body: %q", rec.Body.String())
+			}
+			if got := spy.reads.Load(); got != 0 {
+				t.Fatalf("read body %d times, want 0", got)
+			}
+			if got := rec.Header().Get("Connection"); got != tc.wantConnection {
+				t.Fatalf("Connection = %q, want %q", got, tc.wantConnection)
 			}
 		})
 	}
