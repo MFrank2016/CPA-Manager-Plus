@@ -931,6 +931,8 @@ vi.mock('@/features/authFiles/components/OAuthModelAliasCard', () => ({
     hasLoaded?: boolean;
     loadState: string;
     modelAlias: Record<string, unknown[]>;
+    viewMode?: 'list' | 'diagram';
+    onViewModeChange?: (mode: 'list' | 'diagram') => void;
   }) => {
     mocks.lastOAuthModelAliasCardProps = props as unknown as Record<string, unknown>;
     return (
@@ -5266,6 +5268,47 @@ describe('AccountsPage replacement flows', () => {
       });
       expect(getPlanSelect().props.values).toEqual([]);
       expect(getAccountListItemTexts(renderer)).toHaveLength(3);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('restores and persists the OAuth alias view mode through workspace storage', async () => {
+    const windowEvents = new EventTarget();
+    const location = { hash: '#/accounts?view=oauth' };
+    const storage = new Map<string, string>([
+      ['cpamp_accounts_workspace_ui_v1', JSON.stringify({ oauthViewMode: 'diagram' })],
+    ]);
+    vi.stubGlobal('window', {
+      location,
+      localStorage: {
+        getItem: (key: string) => storage.get(key) ?? null,
+        setItem: (key: string, value: string) => storage.set(key, value),
+        removeItem: (key: string) => storage.delete(key),
+        clear: () => storage.clear(),
+      },
+      addEventListener: windowEvents.addEventListener.bind(windowEvents),
+      removeEventListener: windowEvents.removeEventListener.bind(windowEvents),
+    });
+    mocks.location = { pathname: '/accounts', search: '?view=oauth' };
+
+    try {
+      await renderAccountsPage();
+      expect(mocks.lastOAuthModelAliasCardProps?.viewMode).toBe('diagram');
+
+      const changeViewMode = mocks.lastOAuthModelAliasCardProps?.onViewModeChange as
+        | ((mode: 'list' | 'diagram') => void)
+        | undefined;
+      expect(changeViewMode).toBeTypeOf('function');
+      await act(async () => {
+        changeViewMode?.('list');
+        await Promise.resolve();
+      });
+
+      expect(mocks.lastOAuthModelAliasCardProps?.viewMode).toBe('list');
+      expect(JSON.parse(storage.get('cpamp_accounts_workspace_ui_v1') ?? '{}').oauthViewMode).toBe(
+        'list'
+      );
     } finally {
       vi.unstubAllGlobals();
     }

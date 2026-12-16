@@ -69,6 +69,46 @@ const MANAGER_COLLECTOR_DEFAULT = {
 const CONFIG_TAB_STORAGE_KEY = 'config-management:tab';
 const YAML_EFFECTIVE_PARSE_OPTIONS = { merge: true } as const;
 
+const getConfigTabStorage = (): Pick<Storage, 'getItem' | 'setItem'> | null => {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage;
+    }
+  } catch {
+    // Fall through to the global binding when window.localStorage is inaccessible.
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      return localStorage;
+    }
+  } catch {
+    // Ignore inaccessible global localStorage.
+  }
+  return null;
+};
+
+const readStoredConfigTab = (): ConfigEditorTab => {
+  const storage = getConfigTabStorage();
+  if (!storage) return 'visual';
+  try {
+    const saved = storage.getItem(CONFIG_TAB_STORAGE_KEY);
+    if (saved === 'visual' || saved === 'source' || saved === 'manager') return saved;
+  } catch {
+    // Ignore storage read failures and use the default tab.
+  }
+  return 'visual';
+};
+
+const writeStoredConfigTab = (tab: ConfigEditorTab): void => {
+  const storage = getConfigTabStorage();
+  if (!storage) return;
+  try {
+    storage.setItem(CONFIG_TAB_STORAGE_KEY, tab);
+  } catch {
+    // Ignore storage quota or private-browsing failures.
+  }
+};
+
 // eslint-disable-next-line react-refresh/only-export-components
 export function resolveManagerRequestAuthKey({
   panelHostedByUsageService,
@@ -468,11 +508,7 @@ export function ConfigPage() {
     commitApiKeysText,
   } = useVisualConfig({ serverVersion, serverCommit });
 
-  const [activeTab, setActiveTab] = useState<ConfigEditorTab>(() => {
-    const saved = localStorage.getItem(CONFIG_TAB_STORAGE_KEY);
-    if (saved === 'visual' || saved === 'source' || saved === 'manager') return saved;
-    return 'visual';
-  });
+  const [activeTab, setActiveTab] = useState<ConfigEditorTab>(() => readStoredConfigTab());
 
   const [content, setContent] = useState('');
   const [sourceConfigLoaded, setSourceConfigLoaded] = useState(false);
@@ -707,6 +743,7 @@ export function ConfigPage() {
   const disableControls = connectionStatus !== 'connected';
   const showManagerTab = panelHostedByUsageService === true;
   const isManagerTab = activeTab === 'manager' && showManagerTab;
+  const showManagerTabPlaceholder = activeTab === 'manager' && !showManagerTab;
   const sourceDirty = dirty || visualDirty;
   const hasVisualModeError = !!visualParseError;
   const hasVisualValidationErrors =
@@ -849,7 +886,6 @@ export function ConfigPage() {
     if (panelHostedByUsageService !== false || activeTab !== 'manager') return;
     tabSwitchSeqRef.current += 1;
     setActiveTab('visual');
-    localStorage.setItem(CONFIG_TAB_STORAGE_KEY, 'visual');
   }, [activeTab, panelHostedByUsageService]);
 
   const resolveManagerServiceBase = useCallback(() => {
@@ -1218,7 +1254,7 @@ export function ConfigPage() {
 
     tabSwitchSeqRef.current += 1;
     setActiveTab('source');
-    localStorage.setItem(CONFIG_TAB_STORAGE_KEY, 'source');
+    writeStoredConfigTab('source');
     showNotification(
       t('config_management.visual_mode_unavailable_detail', { message: visualParseError }),
       'error'
@@ -1657,7 +1693,7 @@ export function ConfigPage() {
         tabSwitchSeqRef.current += 1;
         loadingRef.current = false;
         setActiveTab(tab);
-        localStorage.setItem(CONFIG_TAB_STORAGE_KEY, tab);
+        writeStoredConfigTab(tab);
         return;
       }
       if (loadingRef.current) {
@@ -1668,7 +1704,7 @@ export function ConfigPage() {
 
       if (!sourceConfigLoaded) {
         setActiveTab(tab);
-        localStorage.setItem(CONFIG_TAB_STORAGE_KEY, tab);
+        writeStoredConfigTab(tab);
         return;
       }
 
@@ -1780,7 +1816,7 @@ export function ConfigPage() {
       }
 
       setActiveTab(tab);
-      localStorage.setItem(CONFIG_TAB_STORAGE_KEY, tab);
+      writeStoredConfigTab(tab);
     },
     [
       activeTab,
@@ -1916,6 +1952,11 @@ export function ConfigPage() {
       if (managerDirty) return t('config_management.status_dirty');
       return t('config_management.status_loaded');
     }
+    if (showManagerTabPlaceholder) {
+      return disableControls
+        ? t('config_management.status_disconnected')
+        : t('config_management.status_loading');
+    }
     if (disableControls) return t('config_management.status_disconnected');
     if (loading) return t('config_management.status_loading');
     if (error) return t('config_management.status_load_failed');
@@ -1934,6 +1975,7 @@ export function ConfigPage() {
       if (!managerLoading && !managerSaving) return styles.saved;
       return '';
     }
+    if (showManagerTabPlaceholder) return '';
     if (error || hasVisualModeError || hasVisualValidationErrors) return styles.error;
     if (isDirty) return styles.modified;
     if (!loading && !saving) return styles.saved;
@@ -1954,6 +1996,12 @@ export function ConfigPage() {
       if (managerDirty)
         return t('config_management.status_dirty_short', { defaultValue: 'Unsaved' });
       return t('config_management.status_loaded_short', { defaultValue: 'Loaded' });
+    }
+    if (showManagerTabPlaceholder) {
+      if (!isMobile) return getStatusText();
+      return disableControls
+        ? t('config_management.status_disconnected_short', { defaultValue: 'Disconnected' })
+        : t('config_management.status_loading_short', { defaultValue: 'Loading' });
     }
     if (!isMobile) return getStatusText();
     if (disableControls)
@@ -2260,7 +2308,7 @@ export function ConfigPage() {
               onApiKeyOperationStart={beginApiKeyOperation}
               onApiKeyOperationEnd={endApiKeyOperation}
             />
-          ) : (
+          ) : activeTab === 'source' ? (
             <div className={styles.sourceWorkspace}>
 
               <div className={styles.editorWrapper}>
@@ -2283,7 +2331,9 @@ export function ConfigPage() {
                 </Suspense>
               </div>
             </div>
-          )}
+          ) : showManagerTabPlaceholder ? (
+            <div role="status">{t('common.loading')}</div>
+          ) : null}
         </div>
       </div>
 

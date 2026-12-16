@@ -2128,3 +2128,98 @@ describe('ConfigPage online /api-keys hydration and lifecycle consistency', () =
     ).toBe(false);
   });
 });
+
+describe('ConfigPage tab preference persistence', () => {
+  it('falls back to Visual on a non-manager host without overwriting the saved Manager tab preference', async () => {
+    const savedTabs: Record<string, string> = { 'config-management:tab': 'manager' };
+    const setItem = vi.fn((key: string, value: string) => {
+      savedTabs[key] = value;
+    });
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (key: string) =>
+          Object.prototype.hasOwnProperty.call(savedTabs, key) ? savedTabs[key] : null,
+        setItem,
+      },
+    });
+
+    await mountPage();
+
+    expect(renderer?.root.findByProps({ 'data-tab': 'visual' }).props['data-active']).toBe(true);
+    expect(renderer?.root.findAllByProps({ 'data-test': 'source-editor' })).toHaveLength(0);
+    expect(renderer?.root.findAllByProps({ 'data-test': 'visual-editor' })).toHaveLength(1);
+    expect(savedTabs['config-management:tab']).toBe('manager');
+    expect(setItem).not.toHaveBeenCalledWith('config-management:tab', 'visual');
+  });
+
+  it('shows a loading placeholder instead of the YAML source editor while a saved Manager tab host probe is pending', async () => {
+    const savedTabs: Record<string, string> = { 'config-management:tab': 'manager' };
+    const setItem = vi.fn((key: string, value: string) => {
+      savedTabs[key] = value;
+    });
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (key: string) =>
+          Object.prototype.hasOwnProperty.call(savedTabs, key) ? savedTabs[key] : null,
+        setItem,
+      },
+    });
+    const hostProbe = createDeferred<{ service: string }>();
+    mocks.getInfo.mockReturnValueOnce(hostProbe.promise);
+
+    await mountPage();
+
+    expect(JSON.stringify(renderer?.toJSON())).toContain('common.loading');
+    expect(renderer?.root.findAllByProps({ 'data-test': 'source-editor' })).toHaveLength(0);
+    expect(renderer?.root.findAllByProps({ 'data-test': 'manager-panel' })).toHaveLength(0);
+    expect(savedTabs['config-management:tab']).toBe('manager');
+
+    await act(async () => {
+      hostProbe.resolve({ service: 'test-manager' });
+      await hostProbe.promise;
+    });
+    await flush();
+
+    expect(renderer?.root.findAllByProps({ 'data-test': 'manager-panel' })).toHaveLength(1);
+    expect(renderer?.root.findAllByProps({ 'data-test': 'source-editor' })).toHaveLength(0);
+    expect(savedTabs['config-management:tab']).toBe('manager');
+    expect(setItem).not.toHaveBeenCalledWith('config-management:tab', 'visual');
+  });
+
+  it('degrades safely when localStorage reads and writes throw or storage is missing', async () => {
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: () => {
+          throw new Error('storage denied');
+        },
+        setItem: () => {
+          throw new Error('quota exceeded');
+        },
+      },
+    });
+
+    await mountPage();
+
+    expect(renderer?.root.findAllByProps({ 'data-test': 'visual-editor' })).toHaveLength(1);
+    await clickTab('source');
+    expect(renderer?.root.findByProps({ 'data-tab': 'source' }).props['data-active']).toBe(true);
+    expect(renderer?.root.findAllByProps({ 'data-test': 'source-editor' })).toHaveLength(1);
+
+    if (renderer) {
+      act(() => renderer?.unmount());
+      renderer = null;
+    }
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: undefined,
+    });
+
+    await mountPage();
+
+    const remounted = renderer as ReactTestRenderer | null;
+    expect(remounted?.root.findAllByProps({ 'data-test': 'visual-editor' })).toHaveLength(1);
+  });
+});
