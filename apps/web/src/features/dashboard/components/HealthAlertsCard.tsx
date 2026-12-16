@@ -1,10 +1,13 @@
 import { useMemo } from 'react';
+import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import type { DashboardChannelHealth, DashboardRecentFailure } from '@/services/api/usageService';
 import type { CredentialInfo } from '@/types/sourceInfo';
 import type { MonitoringAuthMeta, MonitoringChannelMeta } from '@/features/monitoring/model/types';
+import type { ApiKeyDisplayInfo } from '@/features/monitoring/model/apiKeys';
 import {
   buildMonitoringSourceDisplay,
+  isRedundantMonitoringLabel,
   type MonitoringSourceDisplay,
 } from '@/features/monitoring/model/sourceDisplay';
 import { buildSourceInfoMap } from '@/utils/sourceResolver';
@@ -22,6 +25,7 @@ interface HealthAlertsCardProps {
   sourceInfoMap: ReturnType<typeof buildSourceInfoMap>;
   channelByAuthIndex: Map<string, MonitoringChannelMeta>;
   apiKeyAliasMap: Map<string, string>;
+  apiKeyDisplayMap?: ReadonlyMap<string, ApiKeyDisplayInfo>;
 }
 
 export function HealthAlertsCard({
@@ -33,6 +37,7 @@ export function HealthAlertsCard({
   sourceInfoMap,
   channelByAuthIndex,
   apiKeyAliasMap,
+  apiKeyDisplayMap,
 }: HealthAlertsCardProps) {
   const { t, i18n } = useTranslation();
 
@@ -51,6 +56,8 @@ export function HealthAlertsCard({
     sourceInfoMap,
     channelByAuthIndex,
     apiKeyAliasMap,
+    apiKeyDisplayMap,
+    language: i18n.language,
   };
 
   const channelRows = channelHealth.slice(0, 5).map((channel, index) => ({
@@ -89,11 +96,17 @@ export function HealthAlertsCard({
         authLabel: failure.auth_label,
         account: failure.account,
         apiKeyAlias: failure.api_key_alias,
+        apiKeyMasked: failure.api_key_masked,
+        apiKeyOrigin: failure.api_key_origin,
       },
       sourceDisplayContext
     );
 
-  const buildFailureTooltip = (failure: DashboardRecentFailure, provider: string) => {
+  const buildFailureTooltip = (
+    failure: DashboardRecentFailure,
+    provider: string,
+    apiKeyLabel?: string
+  ) => {
     const statusCode = failure.fail_status_code;
     const summary = maskSensitiveText(failure.fail_summary || '');
     const quotaPlanLabel = getPlanPresentation({
@@ -102,6 +115,7 @@ export function HealthAlertsCard({
       t,
     })?.fullLabel;
     const diagnostics = [
+      apiKeyLabel ? `API Key: ${apiKeyLabel}` : '',
       failure.header_error_code || failure.header_error_kind
         ? `${t('monitoring.header_error')}: ${[failure.header_error_kind, failure.header_error_code]
             .filter(Boolean)
@@ -139,7 +153,11 @@ export function HealthAlertsCard({
       tabIndex={tooltip ? 0 : undefined}
       title={tooltip ? undefined : display.title}
     >
-      <span className={styles.failureSourceText}>{display.primary}</span>
+      <span className={styles.failureSourceText}>
+        {display.apiKeyLabel && !isRedundantMonitoringLabel(display.apiKeyLabel, display.primary)
+          ? `${display.primary} · ${display.apiKeyLabel}`
+          : display.primary}
+      </span>
       {tooltip ? (
         <span role="tooltip" className={styles.failureTooltip}>
           {tooltip.statusText ? (
@@ -164,6 +182,9 @@ export function HealthAlertsCard({
       <section className={styles.dataCard}>
         <div className={styles.cardHeader}>
           <h3>{t('dashboard.channel_health_status')}</h3>
+          <Link to="/monitoring?tab=accounts" className={styles.moreBtn}>
+            {t('dashboard.view_all_channels')}
+          </Link>
         </div>
         <div className={styles.list}>
           {channelRows.map(({ channel, key, display }) => {
@@ -174,17 +195,28 @@ export function HealthAlertsCard({
                 : isDuplicateName && display.meta
                   ? `${display.primary} · ${display.meta}`
                   : display.primary;
+            const rateText = formatPercent(channel.success_rate);
+            const summaryTitle = t('dashboard.health_channel_failure_summary', {
+              failures: channel.failures,
+              calls: channel.calls,
+              rate: rateText,
+            });
 
             return (
-              <div key={key} className={styles.listItem}>
+              <div key={key} className={styles.listItem} title={summaryTitle}>
                 <span className={`${styles.statusDot} ${styles[channel.tone] || ''}`} />
                 <span
                   className={styles.label}
-                  title={channel.auth_index === '-' ? undefined : display.title}
+                  title={channel.auth_index === '-' ? summaryTitle : `${display.title} · ${summaryTitle}`}
                 >
                   {label}
                 </span>
-                <span className={styles.value}>{formatPercent(channel.success_rate)}</span>
+                {channel.failures > 0 ? (
+                  <span className={styles.channelFailures}>
+                    {`${channel.failures}/${channel.calls}`}
+                  </span>
+                ) : null}
+                <span className={styles.value}>{rateText}</span>
               </div>
             );
           })}
@@ -200,25 +232,41 @@ export function HealthAlertsCard({
       <section className={styles.dataCard}>
         <div className={styles.cardHeader}>
           <h3>{t('dashboard.recent_failed_requests')}</h3>
+          <Link to="/monitoring?tab=realtime" className={styles.moreBtn}>
+            {t('dashboard.view_all_failures')}
+          </Link>
         </div>
         <div className={styles.list}>
-          {recentFailures.slice(0, 3).map((failure) => {
+          {recentFailures.slice(0, 5).map((failure) => {
             const display = buildRecentFailureDisplay(failure);
-            const tooltip = buildFailureTooltip(failure, display.provider);
+            const tooltip = buildFailureTooltip(failure, display.provider, display.apiKeyLabel);
             return (
               <div
                 key={`${failure.timestamp_ms}-${failure.source_hash}-${failure.model}`}
                 className={styles.failureItem}
               >
                 <div className={styles.failureMeta}>
-                  <span className={styles.time}>
-                    {new Date(failure.timestamp_ms).toLocaleTimeString(i18n.language)}
+                  <span className={styles.failureMetaLeft}>
+                    <span className={styles.time}>
+                      {new Date(failure.timestamp_ms).toLocaleTimeString(i18n.language)}
+                    </span>
+                    {typeof failure.fail_status_code === 'number' && failure.fail_status_code > 0 ? (
+                      <span className={styles.statusCodeBadge}>{failure.fail_status_code}</span>
+                    ) : failure.header_error_code || failure.endpoint ? (
+                      <span className={styles.endpointBadge} title={failure.endpoint || undefined}>
+                        {failure.header_error_code || failure.endpoint}
+                      </span>
+                    ) : null}
                   </span>
-                  <span className={styles.model}>{failure.model}</span>
+                  <span className={styles.model} title={failure.model}>
+                    {failure.model}
+                  </span>
                 </div>
                 <div className={styles.failureDetail}>
                   {renderFailureName(display, tooltip)}
-                  <span>{formatDurationMs(failure.duration_ms, { locale: i18n.language })}</span>
+                  <span className={styles.failureDuration}>
+                    {formatDurationMs(failure.duration_ms, { locale: i18n.language })}
+                  </span>
                 </div>
               </div>
             );

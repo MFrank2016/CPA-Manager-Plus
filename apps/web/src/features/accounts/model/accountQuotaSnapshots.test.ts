@@ -5,6 +5,8 @@ import type {
 } from '@/services/api/usageService';
 import { CODEX_SPARK_MODEL_ID } from '@/utils/quota/codexQuota';
 import { shouldAutoFetchCodexResetCreditDetails } from '@/utils/quota/resetCredits';
+import { CODEX_CONFIG } from '@/components/quota/quotaConfigs';
+import type { CodexQuotaData } from '@/utils/quota/providerRequests';
 import type {
   AccountQuotaCycleDefinition,
   AccountQuotaWindowDefinition,
@@ -12,18 +14,19 @@ import type {
 import {
   buildAccountQuotaSnapshotQueryAccounts,
   buildAccountQuotaSnapshotWriteEntries,
+  extractPlanTypeFromQuotaSnapshots,
   mergeCodexResetCreditsFromQuotaSnapshots,
   mergeAccountQuotaSnapshotWindows,
 } from './accountQuotaSnapshots';
-import { CODEX_CONFIG } from '@/components/quota/quotaConfigs';
-import type { CodexQuotaData } from '@/utils/quota/providerRequests';
 import type { AccountRow } from './accountRows';
 import {
   buildAccountQuotaDisplayWindow,
+  buildGenericQuotaDisplayWindows,
   getAccountQuotaSemanticGroup,
   type AccountQuotaDisplayWindow,
 } from './accountQuotaDisplayWindows';
 import { buildAccountQuotaWindowDefinitions } from './accountQuotaWindowDefinitions';
+import { buildAccountSubscriptionPresentation } from './accountSubscriptionPresentation';
 
 const makeDefinition = (
   overrides: Partial<AccountQuotaWindowDefinition> = {}
@@ -116,9 +119,7 @@ const makeDefinitionCycle = (
   ...overrides,
 });
 
-const makeSnapshotRow = (
-  provider: 'codex' | 'antigravity' | 'meta' | 'devin' = 'codex'
-): AccountRow =>
+const makeSnapshotRow = (provider: 'codex' | 'antigravity' = 'codex'): AccountRow =>
   ({
     selectionKey: `${provider}.json\u0000auth-1`,
     fileName: `${provider}.json`,
@@ -2703,9 +2704,7 @@ describe('account quota snapshots', () => {
     ]);
 
     expect(merged?.rateLimitResetCreditsAvailableCount).toBe(1);
-    expect(merged?.rateLimitResetCredits).toEqual([
-      expect.objectContaining({ id: 'new-credit' }),
-    ]);
+    expect(merged?.rateLimitResetCredits).toEqual([expect.objectContaining({ id: 'new-credit' })]);
     expect(merged?.resetCreditsCountEvidenceAtMs).toBe(40_000);
     expect(merged?.resetCreditsDetailEvidenceAtMs).toBe(40_000);
     expect(merged?.resetCreditsDetailStale).toBe(false);
@@ -2992,6 +2991,86 @@ describe('account quota snapshots', () => {
     expect(merged?.resetCreditsDetailStale).toBe(false);
   });
 
+  it.each([undefined, 1_500])(
+    'invalidates older details when snapshot count changes (detail source %s)',
+    (snapshotDetailAt) => {
+      const credit = {
+        id: 'old',
+        status: 'available',
+        grantedAt: '',
+        expiresAt: new Date(100_000).toISOString(),
+      };
+      const prior = {
+        status: 'success' as const,
+        windows: [],
+        rateLimitResetCreditsAvailableCount: 2,
+        rateLimitResetCredits: [credit, { ...credit, id: 'old-2' }],
+        resetCreditsCountEvidenceAtMs: 1_000,
+        resetCreditsDetailEvidenceAtMs: 1_000,
+        resetCreditsDetailStale: false,
+      };
+      const merged = mergeCodexResetCreditsFromQuotaSnapshots(prior, [
+        makeSnapshot({
+          observed_at_ms: 2_000,
+          reset_credits_available: 1,
+          ...(snapshotDetailAt
+            ? { reset_credits: [{ id: 'old-snapshot', expires_at_ms: 100_000 }] }
+            : {}),
+          field_sources: {
+            reset_credits_available: { source: 'api_query', observed_at_ms: 2_000 },
+            ...(snapshotDetailAt
+              ? {
+                  reset_credits: { source: 'api_query' as const, observed_at_ms: snapshotDetailAt },
+                }
+              : {}),
+          },
+        }),
+      ]);
+      expect(merged).toMatchObject({
+        rateLimitResetCreditsAvailableCount: 1,
+        resetCreditsCountEvidenceAtMs: 2_000,
+        rateLimitResetCredits: [],
+        resetCreditsDetailStale: true,
+      });
+      expect(shouldAutoFetchCodexResetCreditDetails(merged, 2_001)).toBe(true);
+      const replayed = mergeCodexResetCreditsFromQuotaSnapshots(merged, [
+        makeSnapshot({
+          observed_at_ms: 1_900,
+          reset_credits: [{ id: 'replay', expires_at_ms: 100_000 }],
+          field_sources: { reset_credits: { source: 'api_query', observed_at_ms: 1_900 } },
+        }),
+      ]);
+      expect(replayed?.rateLimitResetCredits).toEqual([]);
+      expect(replayed?.resetCreditsDetailStale).toBe(true);
+    }
+  );
+
+  it.each([2_000, 3_000])(
+    'keeps independently fresh detail after count changes (detail clock %s)',
+    (detailAt) => {
+      const prior = {
+        status: 'success' as const,
+        windows: [],
+        rateLimitResetCreditsAvailableCount: 2,
+        resetCreditsCountEvidenceAtMs: 1_000,
+      };
+      const merged = mergeCodexResetCreditsFromQuotaSnapshots(prior, [
+        makeSnapshot({
+          observed_at_ms: 3_000,
+          reset_credits_available: 1,
+          reset_credits: [{ id: 'fresh', expires_at_ms: 100_000 }],
+          field_sources: {
+            reset_credits_available: { source: 'api_query', observed_at_ms: 2_000 },
+            reset_credits: { source: 'api_query', observed_at_ms: detailAt },
+          },
+        }),
+      ]);
+      expect(merged?.rateLimitResetCredits?.[0].id).toBe('fresh');
+      expect(merged?.resetCreditsDetailEvidenceAtMs).toBe(detailAt);
+      expect(merged?.resetCreditsDetailStale).toBe(false);
+    }
+  );
+
   it('derives effective count from detail when count evidence is absent (no count, only detail)', () => {
     const snapshot = makeSnapshot({
       observed_at_ms: 20_000,
@@ -3014,378 +3093,397 @@ describe('account quota snapshots', () => {
     expect(merged?.resetCreditsDetailStale).toBe(false);
   });
 
-  describe('Devin snapshot pipeline contract', () => {
-    const observedAtMs = Date.parse('2026-09-15T14:00:00Z');
-    const dailyResetAtMs = Date.parse('2026-09-16T12:00:00Z');
-    const weeklyResetAtMs = Date.parse('2026-09-22T12:00:00Z');
-    const devinRow = {
-      selectionKey: 'devin.json\u0000d-1',
-      fileName: 'devin.json',
-      provider: 'devin',
-      authIndex: 'd-1',
-      accountLabel: 'devin-user@example.com',
+  const makeCustomSnapshotRow = (overrides: {
+    selectionKey: string;
+    provider: string;
+    authIndex: string;
+    runtimeOnly?: boolean;
+    supportsQuota?: boolean;
+    quotaProvider?: string;
+    quotaPluginId?: string;
+  }): AccountRow =>
+    ({
+      selectionKey: overrides.selectionKey,
+      fileName: `${overrides.provider}.json`,
+      provider: overrides.provider,
+      authIndex: overrides.authIndex,
+      accountLabel: 'user@example.com',
+      runtimeOnly: overrides.runtimeOnly ?? false,
+      supportsQuota: overrides.supportsQuota,
+      quotaProvider: overrides.quotaProvider,
+      quotaPluginId: overrides.quotaPluginId,
       raw: {
-        name: 'devin.json',
-        provider: 'devin',
-        type: 'devin',
-        auth_index: 'd-1',
-        account: 'devin-user@example.com',
-        token: 'secret-token-must-not-leak',
-        access_token: 'secret-access-token',
-        session_token: 'secret-session',
+        name: `${overrides.provider}.json`,
+        provider: overrides.provider,
+        type: overrides.provider,
+        auth_index: overrides.authIndex,
+        account: 'user@example.com',
+        runtime_only: overrides.runtimeOnly ?? false,
+        supports_quota: overrides.supportsQuota,
+        quota_provider: overrides.quotaProvider,
+        quota_plugin_id: overrides.quotaPluginId,
       },
-    } as unknown as AccountRow;
+    }) as unknown as AccountRow;
 
-    it('builds secure query account entries for Devin', () => {
-      const queryAccounts = buildAccountQuotaSnapshotQueryAccounts([devinRow]);
+  it('includes compliant generic plugin rows and excludes unsupported or reserved providers in snapshot queries', () => {
+    const rows: AccountRow[] = [
+      makeCustomSnapshotRow({ selectionKey: 'codex-1', provider: 'codex', authIndex: '1' }),
+      makeCustomSnapshotRow({
+        selectionKey: 'plugin-1',
+        provider: 'acme-ai',
+        authIndex: '2',
+        supportsQuota: true,
+        quotaPluginId: 'acme-quota',
+      }),
+      makeCustomSnapshotRow({
+        selectionKey: 'plugin-reserved',
+        provider: 'summary',
+        authIndex: '3',
+        supportsQuota: true,
+        quotaPluginId: 'bad-quota',
+      }),
+      makeCustomSnapshotRow({
+        selectionKey: 'plugin-missing-id',
+        provider: 'acme-ai',
+        authIndex: '4',
+        supportsQuota: true,
+      }),
+      makeCustomSnapshotRow({
+        selectionKey: 'ordinary-gemini',
+        provider: 'gemini',
+        authIndex: '5',
+      }),
+      makeCustomSnapshotRow({
+        selectionKey: 'runtime-only-plugin',
+        provider: 'acme-ai',
+        authIndex: '6',
+        runtimeOnly: true,
+        supportsQuota: true,
+        quotaPluginId: 'acme-quota',
+      }),
+    ];
 
-      expect(queryAccounts).toHaveLength(1);
-      expect(queryAccounts[0]).toMatchObject({
-        row_key: devinRow.selectionKey,
-        provider: 'devin',
-        account: {
-          auth_provider_snapshot: 'devin',
-          auth_file_snapshot: 'devin.json',
-          auth_index: 'd-1',
-          account_snapshot: 'devin-user@example.com',
+    const queryAccounts = buildAccountQuotaSnapshotQueryAccounts(rows);
+    expect(queryAccounts.map((entry) => entry.row_key)).toEqual(['codex-1', 'plugin-1']);
+    expect(queryAccounts.map((entry) => entry.provider)).toEqual(['codex', 'acme-ai']);
+  });
+
+  it('round-trips generic plugin buckets, summary metrics, and plan_type through write and restore', () => {
+    const observedAtMs = Date.parse('2026-12-08T10:00:00Z');
+    const cycleEndMs = Date.parse('2026-12-08T15:00:00Z');
+    const row = makeCustomSnapshotRow({
+      selectionKey: 'acme-row',
+      provider: 'acme-ai',
+      authIndex: 'auth-acme',
+      supportsQuota: true,
+      quotaProvider: 'acme-ai',
+      quotaPluginId: 'acme-quota',
+    });
+    const genericState = {
+      status: 'success' as const,
+      pluginId: 'acme-quota',
+      provider: 'acme-ai',
+      fetchedAtMs: observedAtMs,
+      subscription: { plan: 'pro', tierName: 'Pro', tierId: 'pro-1' },
+      groups: [
+        {
+          displayName: 'Chat',
+          buckets: [
+            {
+              window: '5h',
+              remainingFraction: 0.75,
+              resetTime: new Date(cycleEndMs).toISOString(),
+              description: '5-hour rolling',
+            },
+          ],
         },
-      });
-      const serialized = JSON.stringify(queryAccounts);
-      expect(serialized).not.toContain('secret-token-must-not-leak');
-      expect(serialized).not.toContain('secret-access-token');
-      expect(serialized).not.toContain('secret-session');
+      ],
+      summary: [
+        {
+          key: 'balance',
+          label: 'Balance',
+          value: 12.5,
+          unit: 'USD',
+          format: 'currency',
+          currency: 'USD',
+        },
+      ],
+    };
+    const displayWindows = buildGenericQuotaDisplayWindows(genericState, { locale: 'en-US' });
+    const definitions = buildAccountQuotaWindowDefinitions(displayWindows);
+    const [writeEntry] = buildAccountQuotaSnapshotWriteEntries(
+      [row],
+      new Map([[row.selectionKey, definitions]]),
+      {
+        getGenericQuota: () => genericState,
+        getObservation: () => ({
+          source: 'api_query',
+          source_observation_id: `accounts-provider-query:${observedAtMs}`,
+          observed_at_ms: observedAtMs,
+          inventory_scope_key: 'generic-plugin:acme-quota',
+          inventory_mode: 'complete',
+        }),
+      }
+    );
+
+    expect(writeEntry.provider).toBe('acme-ai');
+    expect(writeEntry.observation).toMatchObject({
+      source: 'api_query',
+      inventory_scope_key: 'generic-plugin:acme-quota',
+      inventory_mode: 'complete',
+    });
+    expect(writeEntry.windows).toHaveLength(2);
+    expect(writeEntry.windows[0]).toMatchObject({
+      provider_window_id: 'generic:bucket:Chat:5h',
+      window_mode: 'fixed',
+      model_scope_kind: 'family',
+      model_scope_key: 'Chat',
+      remaining_percent: 75,
+      used_percent: 25,
+      cycle_end_ms: cycleEndMs,
+      plan_type: 'Pro',
+    });
+    expect(writeEntry.windows[1]).toMatchObject({
+      provider_window_id: 'generic:summary:balance',
+      window_kind: 'summary',
+      window_mode: 'non_window',
+      boundary_accuracy: 'unknown',
+      model_scope_kind: 'feature',
+      model_scope_key: 'Balance',
+      used_value: 12.5,
+      quota_unit: 'currency:USD',
+      plan_type: 'Pro',
     });
 
-    it('writes Devin fixed daily and weekly snapshot entries under complete observation and restores them', () => {
-      const dailyDisplay = buildAccountQuotaDisplayWindow({
-        key: 'devin:daily',
-        label: 'Daily limit',
-        kind: 'daily',
-        remainingPercent: 20,
-        usedPercent: 80,
-        resetLabel: '2026-09-15T12:00:00Z',
-        resetAtMs: dailyResetAtMs,
-        resetAccuracy: 'exact',
-        limitWindowSeconds: 24 * 3600,
-        source: 'devin',
-        modelScope: { kind: 'all', complete: true },
-        observedAtMs,
-        nowMs: observedAtMs,
-      });
-      const weeklyDisplay = buildAccountQuotaDisplayWindow({
-        key: 'devin:weekly',
-        label: 'Weekly limit',
-        kind: 'weekly',
+    const persistedSnapshots = writeEntry.windows.map(
+      (window) => ({ ...window, stale: false }) as AccountQuotaSnapshotWindow
+    );
+    const restored = mergeAccountQuotaSnapshotWindows([], persistedSnapshots, {
+      provider: 'acme-ai',
+      locale: 'en-US',
+    });
+
+    expect(restored).toHaveLength(2);
+    expect(restored[0]).toMatchObject({
+      provider: 'generic',
+      providerWindowId: 'generic:bucket:Chat:5h',
+      remainingPercent: 75,
+      usedPercent: 25,
+      display: {
+        source: 'generic',
+        groupLabel: 'Chat',
+        label: '5h',
         remainingPercent: 75,
-        usedPercent: 25,
-        resetLabel: '2026-09-22T12:00:00Z',
-        resetAtMs: weeklyResetAtMs,
-        resetAccuracy: 'exact',
-        limitWindowSeconds: 168 * 3600,
-        source: 'devin',
-        modelScope: { kind: 'all', complete: true },
-        observedAtMs,
-        nowMs: observedAtMs,
-      });
-      const [dailyDef, weeklyDef] = buildAccountQuotaWindowDefinitions(
-        [dailyDisplay, weeklyDisplay],
-        observedAtMs
-      );
+        planType: 'Pro',
+      },
+    });
+    expect(restored[1]).toMatchObject({
+      provider: 'generic',
+      providerWindowId: 'generic:summary:balance',
+      kind: 'summary',
+      windowMode: 'non_window',
+      remainingPercent: null,
+      modelScope: { kind: 'feature', key: 'Balance', complete: true },
+      display: {
+        source: 'generic',
+        label: 'Balance',
+        remainingPercent: null,
+        amountLabel: '$12.50',
+        usedValue: 12.5,
+        quotaUnit: 'currency:USD',
+        planType: 'Pro',
+      },
+    });
 
-      const observation = {
-        source: 'api_query' as const,
-        source_observation_id: 'devin-obs-1',
-        observed_at_ms: observedAtMs,
-        inventory_scope_key: 'devin:quota-windows',
-        inventory_mode: 'complete' as const,
-      };
+    const restoredPlanType = extractPlanTypeFromQuotaSnapshots(persistedSnapshots);
+    expect(restoredPlanType).toBe('Pro');
+    const subscriptionPresentation = buildAccountSubscriptionPresentation({
+      row,
+      snapshotPlanType: restoredPlanType,
+    });
+    expect(subscriptionPresentation.planPresentation?.shortLabel).toBe('Pro');
+  });
 
-      const [entry] = buildAccountQuotaSnapshotWriteEntries(
-        [devinRow],
-        new Map([[devinRow.selectionKey, [dailyDef, weeklyDef]]]),
+  it('round-trips monthly/session reset boundaries as unknown+exact, signed balances, and lossless colliding/CJK labels regardless of order', () => {
+    const observedAtMs = 1_773_100_000_000;
+    const resetIso = '2026-12-31T00:00:00Z';
+    const resetMs = Date.parse(resetIso);
+    const row = makeCustomSnapshotRow({
+      selectionKey: 'acme-edge-row',
+      provider: 'acme-ai',
+      authIndex: 'auth-acme-edge',
+      supportsQuota: true,
+      quotaProvider: 'acme-ai',
+      quotaPluginId: 'acme-quota',
+    });
+    const genericState = {
+      status: 'success' as const,
+      pluginId: 'acme-quota',
+      provider: 'acme-ai',
+      fetchedAtMs: observedAtMs,
+      subscription: { plan: 'Pro', tierName: 'Pro', tierId: 'pro' },
+      groups: [
         {
-          getObservation: () => observation,
-          nowMs: observedAtMs,
-        }
-      );
-
-      expect(entry).toBeDefined();
-      expect(entry.row_key).toBe(devinRow.selectionKey);
-      expect(entry.provider).toBe('devin');
-      expect(entry.observation).toEqual(observation);
-      expect(entry.windows).toHaveLength(2);
-
-      const dailyWindow = entry.windows.find((w) => w.provider_window_id === 'devin:daily');
-      expect(dailyWindow).toMatchObject({
-        provider_window_id: 'devin:daily',
-        window_kind: 'daily',
-        window_mode: 'fixed',
-        model_scope_kind: 'all',
-        source: 'api_query',
-        source_observation_id: 'devin-obs-1',
-        observed_at_ms: observedAtMs,
-        boundary_accuracy: 'exact',
-        cycle_start_ms: dailyResetAtMs - 24 * 3600 * 1000,
-        cycle_end_ms: dailyResetAtMs,
-        duration_seconds: 86400,
-        used_percent: 80,
-        remaining_percent: 20,
-      });
-
-      const weeklyWindow = entry.windows.find((w) => w.provider_window_id === 'devin:weekly');
-      expect(weeklyWindow).toMatchObject({
-        provider_window_id: 'devin:weekly',
-        window_kind: 'weekly',
-        window_mode: 'fixed',
-        model_scope_kind: 'all',
-        source: 'api_query',
-        source_observation_id: 'devin-obs-1',
-        observed_at_ms: observedAtMs,
-        boundary_accuracy: 'exact',
-        cycle_start_ms: weeklyResetAtMs - 168 * 3600 * 1000,
-        cycle_end_ms: weeklyResetAtMs,
-        duration_seconds: 604800,
-        used_percent: 25,
-        remaining_percent: 75,
-      });
-
-      const serialized = JSON.stringify(entry);
-      expect(serialized).not.toContain('secret-token-must-not-leak');
-      expect(serialized).not.toContain('secret-access-token');
-
-      // Restore / merge verification
-      const dailySnapshot = makeSnapshot({
-        provider_window_id: 'devin:daily',
-        window_kind: 'daily',
-        window_mode: 'fixed',
-        model_scope_kind: 'all',
-        source: 'api_query',
-        observed_at_ms: observedAtMs + 1000,
-        boundary_accuracy: 'exact',
-        cycle_start_ms: dailyResetAtMs - 24 * 3600 * 1000,
-        cycle_end_ms: dailyResetAtMs,
-        duration_seconds: 86400,
-        used_percent: 85,
-        remaining_percent: 15,
-        field_sources: {
-          quota: { source: 'api_query', observed_at_ms: observedAtMs + 1000 },
+          displayName: 'A B',
+          buckets: [
+            { window: 'monthly', remainingFraction: 0.8, resetTime: resetIso },
+            { window: 'Session Window', remainingFraction: 0.6, resetTime: resetIso },
+          ],
         },
-      });
-      const weeklySnapshot = makeSnapshot({
-        provider_window_id: 'devin:weekly',
-        window_kind: 'weekly',
-        window_mode: 'fixed',
-        model_scope_kind: 'all',
-        source: 'api_query',
-        observed_at_ms: observedAtMs + 1000,
-        boundary_accuracy: 'exact',
-        cycle_start_ms: weeklyResetAtMs - 168 * 3600 * 1000,
-        cycle_end_ms: weeklyResetAtMs,
-        duration_seconds: 604800,
-        used_percent: 30,
-        remaining_percent: 70,
-        field_sources: {
-          quota: { source: 'api_query', observed_at_ms: observedAtMs + 1000 },
+        {
+          displayName: 'A-B',
+          buckets: [{ window: 'A B', remainingFraction: 0.4, resetTime: resetIso }],
         },
-      });
+        {
+          displayName: '对话额度',
+          buckets: [{ window: '每5小时', remainingFraction: 0.5 }],
+        },
+      ],
+      summary: [
+        { key: 'balance', label: 'Balance', value: -5.25, currency: 'USD' },
+        { key: 'credits', label: 'Credits', value: 120, unit: 'credits' },
+      ],
+    };
+    const displayWindows = buildGenericQuotaDisplayWindows(genericState, { locale: 'en-US' });
+    const definitions = buildAccountQuotaWindowDefinitions(displayWindows);
+    const [writeEntry] = buildAccountQuotaSnapshotWriteEntries(
+      [row],
+      new Map([[row.selectionKey, definitions]]),
+      {
+        getGenericQuota: () => genericState,
+        getObservation: () => ({
+          source: 'api_query',
+          source_observation_id: `accounts-provider-query:${observedAtMs}`,
+          observed_at_ms: observedAtMs,
+          inventory_scope_key: 'generic-plugin:acme-quota',
+          inventory_mode: 'complete',
+        }),
+      }
+    );
 
-      const merged = mergeAccountQuotaSnapshotWindows(
-        [dailyDef, weeklyDef],
-        [dailySnapshot, weeklySnapshot],
-        { provider: 'devin' }
-      );
+    const byId = new Map(writeEntry.windows.map((w) => [w.provider_window_id, w]));
+    expect(byId.get('generic:bucket:A%20B:monthly')).toMatchObject({
+      window_mode: 'unknown',
+      boundary_accuracy: 'exact',
+      cycle_end_ms: resetMs,
+      duration_seconds: undefined,
+    });
+    expect(byId.get('generic:bucket:A%20B:Session%20Window')).toMatchObject({
+      window_mode: 'unknown',
+      boundary_accuracy: 'exact',
+      cycle_end_ms: resetMs,
+    });
+    expect(byId.get('generic:summary:balance')).toMatchObject({
+      window_kind: 'summary',
+      window_mode: 'non_window',
+      used_value: -5.25,
+      quota_unit: 'currency:USD',
+    });
+    expect(byId.get('generic:summary:balance')?.limit_value).toBeUndefined();
 
-      expect(merged).toHaveLength(2);
-      expect(merged[0]).toMatchObject({
-        providerWindowId: 'devin:daily',
-        windowMode: 'fixed',
-        cycleStartMs: dailyResetAtMs - 24 * 3600 * 1000,
-        cycleEndMs: dailyResetAtMs,
-        durationSeconds: 86400,
-        modelScope: { kind: 'all', complete: true },
-        usedPercent: 85,
-        remainingPercent: 15,
-      });
-      expect(merged[1]).toMatchObject({
-        providerWindowId: 'devin:weekly',
-        windowMode: 'fixed',
-        cycleStartMs: weeklyResetAtMs - 168 * 3600 * 1000,
-        cycleEndMs: weeklyResetAtMs,
-        durationSeconds: 604800,
-        modelScope: { kind: 'all', complete: true },
-        usedPercent: 30,
-        remainingPercent: 70,
-      });
+    const persistedSnapshots = writeEntry.windows.map(
+      (window) => ({ ...window, stale: false }) as AccountQuotaSnapshotWindow
+    );
+    const restored = mergeAccountQuotaSnapshotWindows([], persistedSnapshots, {
+      provider: 'acme-ai',
+      locale: 'en-US',
+    });
+    const restoredById = new Map(restored.map((item) => [item.providerWindowId, item]));
+    expect(restoredById.get('generic:bucket:A%20B:Session%20Window')?.display).toMatchObject({
+      label: 'Session Window',
+      groupLabel: 'A B',
+      resetAtMs: resetMs,
+    });
+    expect(restoredById.get('generic:bucket:A-B:A%20B')?.display).toMatchObject({
+      label: 'A B',
+      groupLabel: 'A-B',
+    });
+    expect(
+      restoredById.get('generic:bucket:%E5%AF%B9%E8%AF%9D%E9%A2%9D%E5%BA%A6:%E6%AF%8F5%E5%B0%8F%E6%97%B6')
+        ?.display
+    ).toMatchObject({
+      label: '每5小时',
+      groupLabel: '对话额度',
+    });
+    expect(restoredById.get('generic:summary:balance')?.display).toMatchObject({
+      label: 'Balance',
+      amountLabel: '-$5.25',
+      usedValue: -5.25,
     });
   });
 
-  describe('Meta quota snapshot lifecycle and Freshness Guard', () => {
-    it('includes meta accounts in buildAccountQuotaSnapshotQueryAccounts', () => {
-      const metaRow = makeSnapshotRow('meta');
-      const accounts = buildAccountQuotaSnapshotQueryAccounts([metaRow]);
-      expect(accounts).toEqual([
-        {
-          row_key: metaRow.selectionKey,
-          provider: 'meta',
-          account: expect.objectContaining({
-            auth_file_snapshot: 'meta.json',
-            auth_index: 'auth-1',
-            auth_provider_snapshot: 'meta',
-          }),
-        },
-      ]);
+  it('preserves original bucket display labels independently of explicit group/bucket ids across snapshot-only restoration', () => {
+    const observedAtMs = 1_773_200_000_000;
+    const row = makeCustomSnapshotRow({
+      selectionKey: 'acme-explicit-ids',
+      provider: 'acme-ai',
+      authIndex: 'auth-acme-explicit',
+      supportsQuota: true,
+      quotaProvider: 'acme-ai',
+      quotaPluginId: 'acme-quota',
     });
-
-    it('builds write entries for Meta quota display windows', () => {
-      const metaRow = makeSnapshotRow('meta');
-      const metaDef: AccountQuotaWindowDefinition = makeDefinition({
-        key: 'meta:window',
-        providerWindowId: 'meta:window',
-        provider: 'meta',
-        remainingPercent: 75,
-        usedPercent: 25,
-        durationSeconds: 3600,
-        observedAtMs: 18_000,
-        quotaProgressObservedAtMs: 18_000,
-      });
-      const entries = buildAccountQuotaSnapshotWriteEntries(
-        [metaRow],
-        new Map([[metaRow.selectionKey, [metaDef]]]),
+    const genericState = {
+      status: 'success' as const,
+      pluginId: 'acme-quota',
+      provider: 'acme-ai',
+      fetchedAtMs: observedAtMs,
+      groups: [
         {
-          getObservation: () => ({
-            source: 'api_query',
-            inventory_scope_key: 'meta:quota',
-            inventory_mode: 'complete',
-            observed_at_ms: 18_000,
-          }),
-        }
-      );
-      expect(entries).toHaveLength(1);
-      expect(entries[0]).toMatchObject({
-        account: expect.objectContaining({
-          auth_file_snapshot: 'meta.json',
-          auth_index: 'auth-1',
-          auth_provider_snapshot: 'meta',
+          id: 'grp:1',
+          displayName: 'Pro Tier',
+          buckets: [
+            { id: 'bkt#1', window: 'monthly', remainingFraction: 0.75 },
+            { id: 'bkt#2', window: 'Monthly Fast Lane', remainingFraction: 0.5 },
+          ],
+        },
+      ],
+      summary: [],
+    };
+    const definitions = buildAccountQuotaWindowDefinitions(
+      buildGenericQuotaDisplayWindows(genericState, { locale: 'en-US' })
+    );
+    const [writeEntry] = buildAccountQuotaSnapshotWriteEntries(
+      [row],
+      new Map([[row.selectionKey, definitions]]),
+      {
+        getGenericQuota: () => genericState,
+        getObservation: () => ({
+          source: 'api_query',
+          source_observation_id: `accounts-provider-query:${observedAtMs}`,
+          observed_at_ms: observedAtMs,
+          inventory_scope_key: 'generic-plugin:acme-quota',
+          inventory_mode: 'complete',
         }),
-        provider: 'meta',
-        windows: [
-          expect.objectContaining({
-            provider_window_id: 'meta:window',
-            remaining_percent: 75,
-            used_percent: 25,
-            source: 'api_query',
-          }),
-        ],
-      });
+      }
+    );
+    expect(writeEntry.windows).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          provider_window_id: 'generic:bucket:id=grp%3A1:id=bkt%231',
+          window_label: 'monthly',
+        }),
+        expect.objectContaining({
+          provider_window_id: 'generic:bucket:id=grp%3A1:id=bkt%232',
+          window_label: 'Monthly Fast Lane',
+        }),
+      ])
+    );
+
+    const persistedSnapshots = writeEntry.windows.map(
+      (window) => ({ ...window, stale: false }) as AccountQuotaSnapshotWindow
+    );
+    const restored = mergeAccountQuotaSnapshotWindows([], persistedSnapshots, {
+      provider: 'acme-ai',
+      locale: 'en-US',
     });
-
-    it('prevents older snapshot from overwriting newer live unknown (Freshness Guard)', () => {
-      // Live observation has quotaProgressObservedAtMs = null (authoritative unknown) at observedAtMs = 20_000
-      const liveMetaDef: AccountQuotaWindowDefinition = makeDefinition({
-        key: 'meta:window',
-        providerWindowId: 'meta:window',
-        provider: 'meta',
-        remainingPercent: null,
-        usedPercent: null,
-        observedAtMs: 20_000,
-        quotaProgressObservedAtMs: null,
-        display: {
-          key: 'meta:window',
-          label: 'Window limit',
-          kind: 'unknown',
-          remainingPercent: null,
-          usedPercent: null,
-          resetLabel: '-',
-          resetAccuracy: 'unknown',
-          limitWindowSeconds: 3600,
-          resetAtMs: null,
-          fromMs: null,
-          toMs: null,
-          source: 'meta',
-          observedAtMs: 20_000,
-          quotaProgressObservedAtMs: null,
-        },
-      });
-
-      // Older snapshot has remaining_percent = 70 at observed_at_ms = 10_000
-      const olderSnapshot: AccountQuotaSnapshotWindow = makeSnapshot({
-        provider_window_id: 'meta:window',
-        remaining_percent: 70,
-        used_percent: 30,
-        observed_at_ms: 10_000,
-        field_sources: {
-          quota: {
-            source: 'api_query',
-            observed_at_ms: 10_000,
-          },
-        },
-      });
-
-      const merged = mergeAccountQuotaSnapshotWindows(
-        [liveMetaDef],
-        [olderSnapshot],
-        { provider: 'meta' }
-      );
-
-      expect(merged).toHaveLength(1);
-      // Crucial: live unknown must NOT be overwritten by older 70%
-      expect(merged[0].remainingPercent).toBeNull();
-      expect(merged[0].usedPercent).toBeNull();
-      expect(merged[0].display.remainingPercent).toBeNull();
-      expect(merged[0].display.usedPercent).toBeNull();
+    const restoredById = new Map(restored.map((item) => [item.providerWindowId, item]));
+    expect(restoredById.get('generic:bucket:id=grp%3A1:id=bkt%231')?.display).toMatchObject({
+      label: 'monthly',
+      groupLabel: 'Pro Tier',
     });
-
-    it('allows newer snapshot to overlay older live unknown', () => {
-      // Live observation at 10_000 with unknown
-      const liveMetaDef: AccountQuotaWindowDefinition = makeDefinition({
-        key: 'meta:window',
-        providerWindowId: 'meta:window',
-        provider: 'meta',
-        remainingPercent: null,
-        usedPercent: null,
-        observedAtMs: 10_000,
-        quotaProgressObservedAtMs: null,
-        display: {
-          key: 'meta:window',
-          label: 'Window limit',
-          kind: 'unknown',
-          remainingPercent: null,
-          usedPercent: null,
-          resetLabel: '-',
-          resetAccuracy: 'unknown',
-          limitWindowSeconds: 3600,
-          resetAtMs: null,
-          fromMs: null,
-          toMs: null,
-          source: 'meta',
-          observedAtMs: 10_000,
-          quotaProgressObservedAtMs: null,
-        },
-      });
-
-      // Newer snapshot at 20_000 with remaining_percent = 85
-      const newerSnapshot: AccountQuotaSnapshotWindow = makeSnapshot({
-        provider_window_id: 'meta:window',
-        remaining_percent: 85,
-        used_percent: 15,
-        observed_at_ms: 20_000,
-        field_sources: {
-          quota: {
-            source: 'api_query',
-            observed_at_ms: 20_000,
-          },
-        },
-      });
-
-      const merged = mergeAccountQuotaSnapshotWindows(
-        [liveMetaDef],
-        [newerSnapshot],
-        { provider: 'meta' }
-      );
-
-      expect(merged).toHaveLength(1);
-      expect(merged[0].remainingPercent).toBe(85);
-      expect(merged[0].usedPercent).toBe(15);
+    expect(restoredById.get('generic:bucket:id=grp%3A1:id=bkt%232')?.display).toMatchObject({
+      label: 'Monthly Fast Lane',
+      groupLabel: 'Pro Tier',
     });
   });
 });

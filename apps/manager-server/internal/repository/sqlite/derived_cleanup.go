@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	quotasnapshotrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/quotasnapshot"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usageidentity"
 )
@@ -127,6 +128,10 @@ var derivedIndexStatements = []struct {
 	tableName string
 	sql       string
 }{
+	{"idx_gateway_api_key_binding_history_hash", GatewayAPIKeySourceBindingsTable,
+		`create index if not exists idx_gateway_api_key_binding_history_hash on gateway_api_key_source_bindings(api_key_hash)`},
+	{"idx_gateway_credential_binding_history_auth_id", GatewayCredentialSourceBindingsTable,
+		`create index if not exists idx_gateway_credential_binding_history_auth_id on gateway_credential_source_bindings(source_auth_id)`},
 	{"idx_usage_events_timestamp", "usage_events", `create index if not exists idx_usage_events_timestamp on usage_events(timestamp_ms)`},
 	{"idx_usage_events_ts_latency_ttft_cover", "usage_events", `create index if not exists idx_usage_events_ts_latency_ttft_cover on usage_events(timestamp_ms, latency_ms, ttft_ms)`},
 	{"idx_usage_events_request_id", "usage_events", `create index if not exists idx_usage_events_request_id on usage_events(request_id)`},
@@ -272,11 +277,32 @@ func StartDerivedMaintenance(ctx context.Context, db *sql.DB) {
 	go runDerivedMaintenance(ctx, db)
 }
 
+// StartDerivedMaintenanceTracked launches the periodic derived cleanup loop and
+// returns a wait function that blocks until that goroutine exits.
+func StartDerivedMaintenanceTracked(ctx context.Context, db *sql.DB) func() {
+	if db == nil {
+		return func() {}
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runDerivedMaintenance(ctx, db)
+	}()
+	return func() { <-done }
+}
+
 func runDerivedMaintenance(ctx context.Context, db *sql.DB) {
 	ticker := time.NewTicker(derivedCheckInterval)
 	defer ticker.Stop()
+	var holdRetryTimer *time.Timer
+	var holdRetryC <-chan time.Time
+	defer func() {
+		if holdRetryTimer != nil {
+			holdRetryTimer.Stop()
+		}
+	}()
 	for {
-		processed, err := cleanupDerivedUntilIdle(ctx, db)
+		processed, held, err := cleanupDerivedUntilIdleOnline(ctx, db)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -285,20 +311,58 @@ func runDerivedMaintenance(ctx context.Context, db *sql.DB) {
 		} else if processed > 0 {
 			log.Printf("[derived-migration] periodic cleanup completed processed=%d", processed)
 		}
+		if held {
+			if holdRetryTimer == nil {
+				holdRetryTimer = time.NewTimer(250 * time.Millisecond)
+			} else {
+				holdRetryTimer.Reset(250 * time.Millisecond)
+			}
+			holdRetryC = holdRetryTimer.C
+		} else if holdRetryTimer != nil {
+			if !holdRetryTimer.Stop() {
+				select {
+				case <-holdRetryTimer.C:
+				default:
+				}
+			}
+			holdRetryC = nil
+		}
 		select {
 		case <-ctx.Done():
 			return
+		case <-holdRetryC:
+			holdRetryC = nil
 		case <-ticker.C:
 		}
 	}
 }
 
 func cleanupDerivedUntilIdle(ctx context.Context, db *sql.DB) (int64, error) {
+	processed, _, err := cleanupDerivedUntilIdleInternal(ctx, db, false)
+	return processed, err
+}
+
+func cleanupDerivedUntilIdleOnline(ctx context.Context, db *sql.DB) (int64, bool, error) {
+	return cleanupDerivedUntilIdleInternal(ctx, db, true)
+}
+
+func cleanupDerivedUntilIdleInternal(ctx context.Context, db *sql.DB, leasePerBatch bool) (int64, bool, error) {
 	processed := int64(0)
 	for {
+		var done func()
+		if leasePerBatch {
+			var blocked bool
+			done, blocked = middleware.BeginBackgroundMutation()
+			if blocked {
+				return processed, true, nil
+			}
+		}
 		batchProcessed, pending, err := cleanupDerivedBatch(ctx, db, derivedCleanupBatchLimit)
+		if done != nil {
+			done()
+		}
 		if err != nil {
-			return processed, err
+			return processed, false, err
 		}
 		processed += batchProcessed
 		if batchProcessed > 0 && processed == batchProcessed {
@@ -308,10 +372,10 @@ func cleanupDerivedUntilIdle(ctx context.Context, db *sql.DB) (int64, error) {
 			log.Printf("[derived-migration] cleanup progress processed=%d", processed)
 		}
 		if !pending {
-			return processed, nil
+			return processed, false, nil
 		}
 		if !waitDerivedMaintenance(ctx, derivedCleanupPause) {
-			return processed, ctx.Err()
+			return processed, false, ctx.Err()
 		}
 	}
 }
@@ -695,6 +759,9 @@ func CleanupDerivedOffline(ctx context.Context, db *sql.DB) (OfflineCleanupResul
 	var result OfflineCleanupResult
 	if err := ctx.Err(); err != nil {
 		return result, err
+	}
+	if err := CheckSchemaCompatibility(db); err != nil {
+		return OfflineCleanupResult{}, err
 	}
 	if err := ensureDerivedCleanupJobSchema(db); err != nil {
 		return result, err

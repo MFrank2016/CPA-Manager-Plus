@@ -27,9 +27,21 @@ vi.mock('./client', () => ({
     headers: { Authorization: `Bearer ${scope.managementKey}` },
     cpampScopedRequest: true,
   }),
+  createScopedV8ApiRequestConfig: (scope: { apiBase: string; managementKey: string }) => ({
+    baseURL: `${scope.apiBase.replace(/\/+$/, '')}/v8/management`,
+    headers: { Authorization: `Bearer ${scope.managementKey}` },
+    cpampScopedRequest: true,
+    cpampV8Namespace: true,
+  }),
 }));
 
-import { applyAuthFileFieldsPatchToRecord, authFilesApi } from './authFiles';
+import {
+  applyAuthFileFieldsPatchToRecord,
+  assertValidAuthFilesResponse,
+  authFilesApi,
+  isValidAuthFileRecord,
+  isValidAuthFilesResponse,
+} from './authFiles';
 import { sha256RawTextHex } from '@/utils/apiKeyHash';
 
 beforeEach(() => {
@@ -50,6 +62,10 @@ describe('authFilesApi OAuth excluded model normalization', () => {
     { items: {} },
     {},
     null,
+    { 'oauth-excluded-models': [] },
+    { 'oauth-excluded-models': 'bad' },
+    { 'oauth-excluded-models': 123 },
+    { items: [] },
   ])('returns an empty map for %j', async (payload) => {
     mocks.get.mockResolvedValue(payload);
 
@@ -82,6 +98,17 @@ describe('authFilesApi OAuth excluded model normalization', () => {
 
   it('does not fall through an explicit null items wrapper to provider keys', async () => {
     mocks.get.mockResolvedValue({ items: null, codex: ['model-a'] });
+
+    await expect(authFilesApi.getOauthExcludedModels()).resolves.toEqual({});
+  });
+
+  it.each([
+    { 'oauth-excluded-models': [], items: { codex: ['model-a'] }, codex: ['model-b'] },
+    { 'oauth-excluded-models': 'bad', items: { codex: ['model-a'] }, codex: ['model-b'] },
+    { 'oauth-excluded-models': 123, items: { codex: ['model-a'] }, codex: ['model-b'] },
+    { items: [], codex: ['model-a'] },
+  ])('does not fall through invalid non-object wrappers %j', async (payload) => {
+    mocks.get.mockResolvedValue(payload);
 
     await expect(authFilesApi.getOauthExcludedModels()).resolves.toEqual({});
   });
@@ -257,7 +284,7 @@ describe('authFilesApi model endpoints', () => {
 });
 
 describe('authFilesApi list normalization', () => {
-  it('pins list requests to the captured CPA connection', async () => {
+  it('pins list requests to the captured CPA v8 connection', async () => {
     mocks.get.mockResolvedValue({ files: [] });
     const requestScope = {
       apiBase: 'http://old-cpa.local:8317',
@@ -266,14 +293,44 @@ describe('authFilesApi list normalization', () => {
 
     await authFilesApi.list(requestScope);
 
-    expect(mocks.get).toHaveBeenCalledWith('/auth-files', {
-      baseURL: 'http://old-cpa.local:8317/v0/management',
+    expect(mocks.get).toHaveBeenCalledWith('/credentials', {
+      baseURL: 'http://old-cpa.local:8317/v8/management',
       headers: { Authorization: 'Bearer old-cpa-key' },
       cpampScopedRequest: true,
+      cpampV8Namespace: true,
     });
   });
 
-  it('scopes credential lookups and filters full responses from older CPA builds', async () => {
+  it('falls back to /auth-files on pre-v8 404/405 responses and propagates other errors', async () => {
+    const requestScope = {
+      apiBase: 'http://legacy-cpa.local:8317',
+      managementKey: 'legacy-key',
+    };
+    mocks.get
+      .mockRejectedValueOnce(Object.assign(new Error('Not Found'), { status: 404 }))
+      .mockResolvedValueOnce({ files: [{ name: 'codex-legacy.json', type: 'codex' }] });
+
+    const fallback = await authFilesApi.list(requestScope);
+    expect(fallback.files.map((item) => item.name)).toEqual(['codex-legacy.json']);
+    expect(mocks.get).toHaveBeenNthCalledWith(1, '/credentials', {
+      baseURL: 'http://legacy-cpa.local:8317/v8/management',
+      headers: { Authorization: 'Bearer legacy-key' },
+      cpampScopedRequest: true,
+      cpampV8Namespace: true,
+    });
+    expect(mocks.get).toHaveBeenNthCalledWith(2, '/auth-files', {
+      baseURL: 'http://legacy-cpa.local:8317/v0/management',
+      headers: { Authorization: 'Bearer legacy-key' },
+      cpampScopedRequest: true,
+    });
+
+    mocks.get.mockReset();
+    mocks.get.mockRejectedValueOnce(Object.assign(new Error('Unauthorized'), { status: 401 }));
+    await expect(authFilesApi.list()).rejects.toThrow('Unauthorized');
+    expect(mocks.get).toHaveBeenCalledTimes(1);
+  });
+
+  it('scopes credential lookups over v8 /credentials and filters full responses from older CPA builds', async () => {
     mocks.get.mockResolvedValue({
       files: [
         {
@@ -287,6 +344,7 @@ describe('authFilesApi list normalization', () => {
           id: 'runtime-2',
           auth_index: 'auth-2',
           type: 'codex',
+          siwc_bound: true,
         },
         {
           name: 'unrelated.json',
@@ -306,10 +364,11 @@ describe('authFilesApi list normalization', () => {
       requestScope
     );
 
-    expect(mocks.get).toHaveBeenCalledWith('/auth-files', {
-      baseURL: 'http://old-cpa.local:8317/v0/management',
+    expect(mocks.get).toHaveBeenCalledWith('/credentials', {
+      baseURL: 'http://old-cpa.local:8317/v8/management',
       headers: { Authorization: 'Bearer old-cpa-key' },
       cpampScopedRequest: true,
+      cpampV8Namespace: true,
       params: { name: 'shared.json', auth_index: 'auth-2' },
     });
     expect(result).toEqual([
@@ -317,8 +376,187 @@ describe('authFilesApi list normalization', () => {
         name: 'shared.json',
         id: 'runtime-2',
         auth_index: 'auth-2',
+        siwc_bound: true,
       }),
     ]);
+  });
+
+  it('falls back to /auth-files for scoped lookups on pre-v8 404/405 responses and propagates other errors', async () => {
+    const requestScope = {
+      apiBase: 'http://legacy-cpa.local:8317',
+      managementKey: 'legacy-key',
+    };
+    mocks.get
+      .mockRejectedValueOnce(Object.assign(new Error('Not Found'), { status: 404 }))
+      .mockResolvedValueOnce({
+        files: [
+          {
+            name: 'shared.json',
+            id: 'runtime-1',
+            auth_index: 'auth-1',
+            type: 'codex',
+          },
+          {
+            name: 'unrelated.json',
+            id: 'runtime-2',
+            auth_index: 'auth-2',
+            type: 'codex',
+          },
+        ],
+      });
+
+    const fallback = await authFilesApi.lookup(
+      { name: 'shared.json', authIndex: 'auth-1' },
+      requestScope
+    );
+
+    expect(mocks.get).toHaveBeenNthCalledWith(1, '/credentials', {
+      baseURL: 'http://legacy-cpa.local:8317/v8/management',
+      headers: { Authorization: 'Bearer legacy-key' },
+      cpampScopedRequest: true,
+      cpampV8Namespace: true,
+      params: { name: 'shared.json', auth_index: 'auth-1' },
+    });
+    expect(mocks.get).toHaveBeenNthCalledWith(2, '/auth-files', {
+      baseURL: 'http://legacy-cpa.local:8317/v0/management',
+      headers: { Authorization: 'Bearer legacy-key' },
+      cpampScopedRequest: true,
+      params: { name: 'shared.json', auth_index: 'auth-1' },
+    });
+    expect(fallback).toEqual([
+      expect.objectContaining({
+        name: 'shared.json',
+        id: 'runtime-1',
+        auth_index: 'auth-1',
+      }),
+    ]);
+
+    mocks.get.mockReset();
+    mocks.get.mockRejectedValueOnce(Object.assign(new Error('Unauthorized'), { status: 401 }));
+    await expect(authFilesApi.lookup({ name: 'shared.json' })).rejects.toThrow('Unauthorized');
+    expect(mocks.get).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns an empty array for blank lookup names and valid empty payloads', async () => {
+    await expect(authFilesApi.lookup({ name: '   ' })).resolves.toEqual([]);
+    expect(mocks.get).not.toHaveBeenCalled();
+
+    mocks.get.mockResolvedValueOnce({ files: [] });
+    await expect(authFilesApi.lookup({ name: 'shared.json' })).resolves.toEqual([]);
+  });
+
+  it.each([
+    null,
+    undefined,
+    '',
+    'bad',
+    123,
+    true,
+    [],
+    {},
+    { files: null },
+    { files: undefined },
+    { files: 'bad' },
+    { files: {} },
+    { files: 123 },
+    { files: [null] },
+    { files: [[]] },
+    { files: [{ name: 'shared.json' }, 'bad'] },
+    { files: [{}] },
+    { files: [{ name: '' }] },
+    { files: [{ name: '   ' }] },
+    { files: [{ name: 123 }] },
+    { files: [{ name: null }] },
+    { files: [{ name: 'shared.json', type: 'codex' }, {}] },
+    { files: [{ name: 'shared.json', type: 'codex' }, { name: '' }] },
+    { files: [{ name: 'shared.json', type: 'codex' }, { name: '   ' }] },
+    { files: [{ name: 'shared.json', type: 'codex' }, { name: 123 }] },
+    { files: [{ name: 'shared.json', type: 'codex' }, { name: null }] },
+  ])(
+    'rejects invalid list, listStrict, and lookup response %j without treating it as empty',
+    async (payload) => {
+      expect(isValidAuthFilesResponse(payload)).toBe(false);
+      expect(() => assertValidAuthFilesResponse(payload)).toThrow(
+        'Invalid auth-files list response'
+      );
+
+      mocks.get.mockResolvedValueOnce(payload);
+      await expect(authFilesApi.list()).rejects.toThrow('Invalid auth-files list response');
+
+      mocks.get.mockResolvedValueOnce(payload);
+      await expect(authFilesApi.lookup({ name: 'shared.json' })).rejects.toThrow(
+        'Invalid auth-files lookup response'
+      );
+
+      mocks.get.mockResolvedValueOnce(payload);
+      await expect(authFilesApi.listStrict()).rejects.toThrow('Invalid auth-files list response');
+    }
+  );
+
+  it('enforces the minimal valid credential record contract while preserving legacy compatibility', () => {
+    expect(isValidAuthFileRecord({ name: 'legacy.json' })).toBe(true);
+    expect(isValidAuthFileRecord({ name: '  spaced.json  ' })).toBe(true);
+    expect(isValidAuthFileRecord({ name: 'codex.json', type: 'codex' })).toBe(true);
+
+    for (const invalid of [
+      null,
+      undefined,
+      '',
+      'legacy.json',
+      123,
+      [],
+      {},
+      { name: '' },
+      { name: '   ' },
+      { name: 123 },
+      { name: null },
+    ]) {
+      expect(isValidAuthFileRecord(invalid)).toBe(false);
+    }
+
+    expect(isValidAuthFilesResponse({ files: [] })).toBe(true);
+    expect(assertValidAuthFilesResponse({ files: [] })).toEqual({ files: [] });
+    expect(isValidAuthFilesResponse({ files: [{ name: 'legacy.json' }] })).toBe(true);
+    expect(assertValidAuthFilesResponse({ files: [{ name: 'legacy.json' }] })).toEqual({
+      files: [{ name: 'legacy.json' }],
+    });
+  });
+
+  it('validates listStrict responses across v8 /credentials and v0 /auth-files fallback', async () => {
+    expect(isValidAuthFilesResponse({ files: [] })).toBe(true);
+    expect(isValidAuthFilesResponse({ files: [{ name: 'shared.json' }] })).toBe(true);
+
+    mocks.get.mockResolvedValueOnce({ files: [] });
+    await expect(authFilesApi.list()).resolves.toEqual({ files: [], total: 0 });
+
+    mocks.get.mockResolvedValueOnce({ files: [] });
+    await expect(authFilesApi.listStrict()).resolves.toEqual({ files: [], total: 0 });
+    const requestScope = {
+      apiBase: 'http://legacy-cpa.local:8317',
+      managementKey: 'legacy-key',
+    };
+    mocks.get
+      .mockRejectedValueOnce(Object.assign(new Error('Not Found'), { status: 404 }))
+      .mockResolvedValueOnce({ files: [{ name: 'legacy.json', type: 'codex' }] });
+    const fallback = await authFilesApi.listStrict(requestScope);
+    expect(fallback.files.map((item) => item.name)).toEqual(['legacy.json']);
+
+    mocks.get
+      .mockRejectedValueOnce(Object.assign(new Error('Method Not Allowed'), { status: 405 }))
+      .mockResolvedValueOnce({});
+    await expect(authFilesApi.listStrict(requestScope)).rejects.toThrow(
+      'Invalid auth-files list response'
+    );
+
+    mocks.get
+      .mockRejectedValueOnce(Object.assign(new Error('Not Found'), { status: 404 }))
+      .mockResolvedValueOnce(null);
+    await expect(authFilesApi.lookup({ name: 'legacy.json' }, requestScope)).rejects.toThrow(
+      'Invalid auth-files lookup response'
+    );
+
+    mocks.get.mockRejectedValueOnce(Object.assign(new Error('Unauthorized'), { status: 401 }));
+    await expect(authFilesApi.listStrict()).rejects.toThrow('Unauthorized');
   });
 
   it('preserves same-name auth file rows when authIndex differs', async () => {
@@ -341,7 +579,7 @@ describe('authFilesApi list normalization', () => {
 
     const result = await authFilesApi.list();
 
-    expect(mocks.get).toHaveBeenCalledWith('/auth-files');
+    expect(mocks.get).toHaveBeenCalledWith('/credentials', { cpampV8Namespace: true });
     expect(result.files).toEqual([
       expect.objectContaining({
         name: 'sub2api-codex-accounts.codex.json',

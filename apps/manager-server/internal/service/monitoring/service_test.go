@@ -2274,7 +2274,7 @@ func TestAnalyticsChannelShareAndProviderStatsRawProjectionAndStoredParity(t *te
 	if len(storedAgResp.ProviderStats) != 0 {
 		t.Fatalf("stored filtered antigravity provider_stats = %#v, want empty", storedAgResp.ProviderStats)
 	}
- }
+}
 
 func TestAnalyticsWhitespaceProviderSnapshotFallsBackToProviderAcrossRawProjectionAndStored(t *testing.T) {
 	db, sqlDB := openMonitoringTestStoreWithSQL(t)
@@ -3450,6 +3450,167 @@ func TestAccountHistoryIncludesLatestCredentialRequestWithoutExposingRawFailureD
 	}
 	if !strings.Contains(encodedText, "[redacted]") {
 		t.Fatalf("history response did not retain sanitized diagnostics: %s", encodedText)
+	}
+}
+
+func TestAccountHistorySupportsAPIKeyAuthIndexTotalsAndRecentRequests(t *testing.T) {
+	db := newMonitoringTestStore(t)
+	ctx := context.Background()
+	baseMS := int64(1_700_600_000_000)
+	ev1 := monitoringEvent("apikey-ok", baseMS+1_000, "claude-sonnet-4-5", "a26021ea73d8d103", "Claude Official", false, 100, 50, 0, 0, 150, nil)
+	ev1.AuthType = "api-key"
+	ev1.Provider = "claude"
+	ev1.AuthProviderSnapshot = "claude"
+	ev2 := monitoringEvent("apikey-fail", baseMS+2_000, "claude-sonnet-4-5", "a26021ea73d8d103", "Claude Official", true, 20, 0, 0, 0, 20, nil)
+	ev2.AuthType = "api-key"
+	ev2.Provider = "claude"
+	ev2.AuthProviderSnapshot = "claude"
+	ev2.FailStatusCode = 502
+	ev2.HeaderErrorKind = "upstream_error"
+	if _, err := db.InsertEvents(ctx, []usage.Event{ev1, ev2}); err != nil {
+		t.Fatalf("insert events: %v", err)
+	}
+
+	resp, err := New(db).AccountHistory(ctx, AccountHistoryRequest{
+		CatchUp: true,
+		Accounts: []AccountHistoryTarget{{
+			RowKey:               "claude:a26021ea73d8d103",
+			AuthIndex:            "a26021ea73d8d103",
+			AuthProviderSnapshot: "claude",
+		}},
+	})
+	if err != nil {
+		t.Fatalf("AccountHistory failed: %v", err)
+	}
+	if len(resp.Items) != 1 || !resp.Items[0].Matched || resp.Items[0].TotalRequests != 2 ||
+		resp.Items[0].SuccessCalls != 1 || resp.Items[0].FailureCalls != 1 || resp.Items[0].TotalTokens != 170 {
+		t.Fatalf("unexpected item = %#v", resp.Items)
+	}
+	if len(resp.Items[0].RecentRequests) != 2 || resp.Items[0].LatestRequest == nil || !resp.Items[0].LatestRequest.Failed {
+		t.Fatalf("unexpected recent requests = %#v", resp.Items[0].RecentRequests)
+	}
+}
+
+func TestAccountHistoryResolvesMaskedSourceAPIKeyAndOpenAICompatibleBuckets(t *testing.T) {
+	db := newMonitoringTestStore(t)
+	ctx := context.Background()
+	nowMS := time.Now().UnixMilli()
+	currentBucketStart := (nowMS / (10 * 60 * 1000)) * (10 * 60 * 1000)
+	prevBucketStart := currentBucketStart - 10*60*1000
+
+	mkOpenAICompat := func(id string, ts int64, failed bool) usage.Event {
+		ev := monitoringEvent(id, ts, "MiniMax-M3.1-Flash", "b375c6488dddc736", "m:sk-c...Zz9o", failed, 1000, 200, 0, 0, 1200, nil)
+		ev.AuthType = "apikey"
+		ev.Provider = "openai-compatible-minimax"
+		ev.AuthProviderSnapshot = ""
+		ev.AuthFileSnapshot = ""
+		ev.Source = "m:sk-c...Zz9o"
+		ev.AccountSnapshot = ""
+		ev.AuthLabelSnapshot = ""
+		ev.AuthAccountIDSnapshot = ""
+		return ev
+	}
+
+	evOld := mkOpenAICompat("mm-old", nowMS-4*60*60*1000, false)
+	evPrev := mkOpenAICompat("mm-prev", prevBucketStart+60_000, false)
+	evCur1 := mkOpenAICompat("mm-cur-1", currentBucketStart+5_000, false)
+	evCur2 := mkOpenAICompat("mm-cur-2", currentBucketStart+25_000, false)
+
+	evInteractions := monitoringEvent("gi-1", currentBucketStart+10_000, "gemini-2.5-flash", "aa11bb22cc33dd44", "m:AIza...9999", false, 500, 100, 0, 0, 600, nil)
+	evInteractions.AuthType = "apikey"
+	evInteractions.Provider = "gemini-interactions"
+	evInteractions.AuthProviderSnapshot = ""
+	evInteractions.Source = "m:AIza...9999"
+	evInteractions.AuthFileSnapshot = ""
+	evInteractions.AccountSnapshot = ""
+	evInteractions.AuthLabelSnapshot = ""
+
+	if _, err := db.InsertEvents(ctx, []usage.Event{evOld, evPrev, evCur1, evCur2, evInteractions}); err != nil {
+		t.Fatalf("insert events: %v", err)
+	}
+
+	resp, err := New(db).AccountHistory(ctx, AccountHistoryRequest{
+		CatchUp: true,
+		Accounts: []AccountHistoryTarget{
+			{
+				RowKey:               "openai:minimax",
+				AuthIndex:            "b375c6488dddc736",
+				AuthProviderSnapshot: "openai-compatibility",
+			},
+			{
+				RowKey:               "interactions:gi",
+				AuthIndex:            "aa11bb22cc33dd44",
+				AuthProviderSnapshot: "gemini-interactions",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("AccountHistory failed: %v", err)
+	}
+	if len(resp.Items) != 2 {
+		t.Fatalf("expected 2 items, got %#v", resp.Items)
+	}
+	mm := resp.Items[0]
+	if !mm.Matched || mm.TotalRequests != 4 || mm.SuccessCalls != 4 || mm.FailureCalls != 0 || mm.TotalTokens != 4800 {
+		t.Fatalf("unexpected minimax history item = %#v", mm)
+	}
+	if len(mm.RecentRequests) != 4 {
+		t.Fatalf("expected 4 recent requests for minimax, got %#v", mm.RecentRequests)
+	}
+	if len(mm.RecentBuckets) != 20 {
+		t.Fatalf("expected 20 recent buckets, got %d", len(mm.RecentBuckets))
+	}
+	var bucketSuccessTotal int64
+	for _, b := range mm.RecentBuckets {
+		bucketSuccessTotal += b.Success
+	}
+	if bucketSuccessTotal != 3 {
+		t.Fatalf("expected 3 requests inside 200-minute buckets (excluding 4h-old event), got %d: %#v", bucketSuccessTotal, mm.RecentBuckets)
+	}
+
+	gi := resp.Items[1]
+	if !gi.Matched || gi.TotalRequests != 1 || gi.SuccessCalls != 1 || len(gi.RecentRequests) != 1 {
+		t.Fatalf("unexpected interactions history item = %#v", gi)
+	}
+	if len(gi.RecentBuckets) != 20 {
+		t.Fatalf("expected 20 recent buckets for matched interactions target, got %d", len(gi.RecentBuckets))
+	}
+
+	// Matched provider with only >200-minute old history must still emit 20 zero-filled recent_buckets.
+	evOldOnly := monitoringEvent("old-only-1", nowMS-5*60*60*1000, "claude-sonnet-4", "oldonly00112233", "m:sk-ant...1111", false, 500, 100, 0, 0, 600, nil)
+	evOldOnly.AuthType = "apikey"
+	evOldOnly.Provider = "claude"
+	evOldOnly.AuthProviderSnapshot = ""
+	evOldOnly.Source = "m:sk-ant...1111"
+	evOldOnly.AuthFileSnapshot = ""
+	evOldOnly.AccountSnapshot = ""
+	evOldOnly.AuthLabelSnapshot = ""
+	if _, err := db.InsertEvents(ctx, []usage.Event{evOldOnly}); err != nil {
+		t.Fatalf("insert old-only event: %v", err)
+	}
+	oldResp, err := New(db).AccountHistory(ctx, AccountHistoryRequest{
+		CatchUp: true,
+		Accounts: []AccountHistoryTarget{
+			{
+				RowKey:               "claude:old",
+				AuthIndex:            "oldonly00112233",
+				AuthProviderSnapshot: "claude",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("AccountHistory old-only failed: %v", err)
+	}
+	if len(oldResp.Items) != 1 || !oldResp.Items[0].Matched || oldResp.Items[0].TotalRequests != 1 {
+		t.Fatalf("unexpected old-only item: %#v", oldResp.Items)
+	}
+	if len(oldResp.Items[0].RecentBuckets) != 20 {
+		t.Fatalf("expected 20 zero-filled recent_buckets for matched old-only account, got %d", len(oldResp.Items[0].RecentBuckets))
+	}
+	for _, b := range oldResp.Items[0].RecentBuckets {
+		if b.Success != 0 || b.Failed != 0 {
+			t.Fatalf("expected zero counts in recent_buckets for >200m-old account, got %#v", b)
+		}
 	}
 }
 
@@ -4738,6 +4899,100 @@ func TestAnalyticsReportsComparisonCoverageSeparately(t *testing.T) {
 	}
 }
 
+// TestAnalyticsCarriesIncompleteMarksIntoComparisonAndAuxiliaryRanges reads the
+// response as JSON, so it fails on the pre-fix builder, which copied the marks of
+// the requested range only and presented a marked day as complete everywhere
+// else.
+func TestAnalyticsCarriesIncompleteMarksIntoComparisonAndAuxiliaryRanges(t *testing.T) {
+	sqlDB, err := sqliterepo.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	if err != nil {
+		t.Fatalf("open coverage store: %v", err)
+	}
+	db := store.New(sqlDB)
+	t.Cleanup(func() {
+		_ = db.Close()
+	})
+	ctx := context.Background()
+	baseMS := time.Date(2026, time.August, 10, 0, 0, 0, 0, time.UTC).UnixMilli()
+	currentFromMS := baseMS + time.Hour.Milliseconds()
+	currentToMS := currentFromMS + time.Hour.Milliseconds()
+	if _, err := db.InsertEvents(ctx, []usage.Event{
+		monitoringEvent("marked-archived", baseMS+1_000, "gpt-a", "auth-1", "source-a", false, 10, 2, 0, 0, 12, nil),
+		monitoringEvent("marked-current", currentFromMS+1_000, "gpt-b", "auth-2", "source-b", false, 20, 3, 0, 0, 23, nil),
+	}); err != nil {
+		t.Fatalf("insert marked events: %v", err)
+	}
+	catchUpMonitoringArchiveDeleteReadiness(t, ctx, db)
+	archiveMonitoringEventsThrough(t, ctx, db, currentFromMS)
+	if _, err := sqlDB.ExecContext(ctx, `insert into usage_coverage_incomplete_days
+		(day, reason, source, recorded_at_ms) values ('2026-08-10', 'reconcile_mismatch', 'upgrade_reconcile', 1)`); err != nil {
+		t.Fatalf("mark the day: %v", err)
+	}
+
+	response, err := New(db, true).Analytics(ctx, Request{
+		FromMS: currentFromMS,
+		ToMS:   currentToMS,
+		Include: Include{
+			Summary:           true,
+			SummaryProfile:    "compact",
+			SummaryComparison: true,
+			Granularity:       "hour",
+			DrilldownPreview: &DrilldownPreview{
+				FromMS: baseMS,
+				ToMS:   currentFromMS,
+				Limit:  10,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marked coverage analytics: %v", err)
+	}
+	if response.Coverage == nil || !response.Coverage.Incomplete ||
+		len(response.Coverage.IncompleteDays) != 1 || response.Coverage.IncompleteDays[0].Day != "2026-08-10" {
+		t.Fatalf("requested coverage = %#v, want the marked day", response.Coverage)
+	}
+
+	payload, err := json.Marshal(response.Coverage)
+	if err != nil {
+		t.Fatalf("encode coverage: %v", err)
+	}
+	type coverageDay struct {
+		Day    string `json:"day"`
+		Reason string `json:"reason"`
+	}
+	var decoded struct {
+		ComparisonIncomplete     bool          `json:"comparison_incomplete"`
+		ComparisonIncompleteDays []coverageDay `json:"comparison_incomplete_days"`
+		AuxiliaryRanges          []struct {
+			Scope          string        `json:"scope"`
+			Incomplete     bool          `json:"incomplete"`
+			IncompleteDays []coverageDay `json:"incomplete_days"`
+		} `json:"auxiliary_ranges"`
+	}
+	if err := json.Unmarshal(payload, &decoded); err != nil {
+		t.Fatalf("decode coverage: %v", err)
+	}
+	if !decoded.ComparisonIncomplete || len(decoded.ComparisonIncompleteDays) != 1 ||
+		decoded.ComparisonIncompleteDays[0].Day != "2026-08-10" ||
+		decoded.ComparisonIncompleteDays[0].Reason != "reconcile_mismatch" {
+		t.Fatalf("comparison coverage = %s, want the marked day beside the current range", payload)
+	}
+	drilldownMarked := false
+	for _, item := range decoded.AuxiliaryRanges {
+		if item.Scope != "drilldown_preview" {
+			continue
+		}
+		if !item.Incomplete || len(item.IncompleteDays) != 1 ||
+			item.IncompleteDays[0].Day != "2026-08-10" {
+			t.Fatalf("drilldown range = %+v, want the marked day", item)
+		}
+		drilldownMarked = true
+	}
+	if !drilldownMarked {
+		t.Fatalf("coverage = %s, want a drilldown_preview range", payload)
+	}
+}
+
 func TestAnalyticsReportsIndependentRollingAndDrilldownCoverage(t *testing.T) {
 	sqlDB, err := sqliterepo.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
 	if err != nil {
@@ -5339,6 +5594,18 @@ func archiveMonitoringEventsThrough(t *testing.T, ctx context.Context, db *store
 
 func catchUpMonitoringArchiveDeleteReadiness(t *testing.T, ctx context.Context, db *store.Store) {
 	t.Helper()
+	for attempt := 0; attempt < 100; attempt++ {
+		result, err := db.IdentityProjections.CatchUp(ctx, 100, time.Now().UnixMilli())
+		if err != nil {
+			t.Fatalf("catch up canonical identity: %v", err)
+		}
+		if !result.Pending {
+			break
+		}
+		if attempt == 99 {
+			t.Fatal("canonical identity catch-up remained pending")
+		}
+	}
 	catchUpMonitoringHourlyRollup(t, ctx, db)
 	for _, catchUp := range []struct {
 		name string

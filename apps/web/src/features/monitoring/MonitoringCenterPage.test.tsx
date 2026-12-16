@@ -473,20 +473,21 @@ describe('MonitoringCenterPage account card', () => {
   it('keeps the provider metadata line when it matches the realtime primary label', () => {
     const display = buildRealtimeSourceDisplay(
       {
-        account: '',
-        accountMasked: '',
-        authLabel: '',
+        account: 'Edge Experiments',
+        accountMasked: 'Edge Experiments',
+        authLabel: 'DeepSeek Ops',
         channel: 'deepseek',
         channelHost: '-',
         provider: 'deepseek',
-        source: 'deepseek',
-        sourceMasked: 'deepseek',
+        source: 'Edge Experiments',
+        sourceMasked: 'Edge Experiments',
       },
       t
     );
 
     expect(display.primary).toBe('deepseek');
     expect(display.meta).toBe('Provider: deepseek');
+    expect(display.meta).not.toContain('Edge Experiments');
   });
 
   it('shows one realtime source meta value by priority', () => {
@@ -1022,7 +1023,6 @@ describe('MonitoringCenterPage account card', () => {
       <AccountOverviewPanel
         mode="table"
         accountDisplayMode="full"
-        searchInput=""
         rows={[accountRow]}
         columns={[
           { key: 'account', label: 'Account' },
@@ -1048,12 +1048,9 @@ describe('MonitoringCenterPage account card', () => {
         accountOverviewScopeText="Scope: current filters"
         hasPrices
         pricingUnavailable
-        overallLoading={false}
         locale="en"
         emptyState="Empty"
         t={t}
-        onSearchChange={() => {}}
-        onRefreshAll={() => {}}
         onAccountSortKeyChange={() => {}}
         onModeChange={() => {}}
         onAccountDisplayModeChange={() => {}}

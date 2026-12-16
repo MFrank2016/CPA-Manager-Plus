@@ -2,7 +2,13 @@
  * 认证文件与 OAuth 排除模型相关 API
  */
 
-import { apiClient, createScopedApiRequestConfig, type ApiClientRequestScope } from './client';
+import {
+  apiClient,
+  createScopedApiRequestConfig,
+  createScopedV8ApiRequestConfig,
+  type ApiClientRequestScope,
+  type ScopedApiRequestConfig,
+} from './client';
 import type { AuthFilesResponse } from '@/types/authFile';
 import type { AuthFileItem, OAuthModelAliasEntry } from '@/types';
 import {
@@ -19,6 +25,13 @@ import {
 } from '@/utils/authFileStatusMutation';
 import { sha256RawTextHex } from '@/utils/apiKeyHash';
 import { parseTimestampMs } from '@/utils/timestamp';
+import {
+  AUTH_FILES_INVALID_LIST_RESPONSE_ERROR,
+  AUTH_FILES_INVALID_LOOKUP_RESPONSE_ERROR,
+  assertValidAuthFilesResponse,
+  isValidAuthFileRecord,
+  isValidAuthFilesResponse,
+} from '@/utils/authFileRecordValidation';
 
 type StatusError = { status?: number };
 export type AuthFilesApiRequestScope = ApiClientRequestScope;
@@ -57,6 +70,7 @@ export type AuthFileFieldsPatch = {
   baseUrl?: null;
   'base-url'?: null;
   websockets?: boolean;
+  use_siwc?: boolean;
   using_api?: boolean;
   usingApi?: null;
   'using-api'?: null;
@@ -531,8 +545,20 @@ const mergeAuthFileEntries = (entries: AuthFileEntry[]): AuthFileEntry => {
   return merged;
 };
 
-const dedupeAuthFilesResponse = (payload: AuthFilesResponse): AuthFilesResponse => {
-  const files = Array.isArray(payload?.files) ? payload.files : [];
+export {
+  AUTH_FILES_INVALID_LIST_RESPONSE_ERROR,
+  AUTH_FILES_INVALID_LOOKUP_RESPONSE_ERROR,
+  assertValidAuthFilesResponse,
+  isValidAuthFileRecord,
+  isValidAuthFilesResponse,
+};
+
+const dedupeAuthFilesResponse = (
+  payload: unknown,
+  invalidMessage = AUTH_FILES_INVALID_LIST_RESPONSE_ERROR
+): AuthFilesResponse => {
+  const validPayload = assertValidAuthFilesResponse(payload, invalidMessage);
+  const files = validPayload.files;
   const grouped = new Map<string, AuthFileEntry[]>();
 
   files.forEach((entry) => {
@@ -563,7 +589,7 @@ const dedupeAuthFilesResponse = (payload: AuthFilesResponse): AuthFilesResponse 
   });
 
   return {
-    ...payload,
+    ...validPayload,
     files: normalizedFiles,
     total: normalizedFiles.length,
   };
@@ -824,6 +850,10 @@ export const applyAuthFileFieldsPatchToRecord = (
   if (fields.websockets !== undefined) {
     delete next.websocket;
     next.websockets = fields.websockets;
+  }
+
+  if (fields.use_siwc !== undefined) {
+    next.use_siwc = fields.use_siwc;
   }
 
   if (fields.using_api !== undefined) {
@@ -1160,15 +1190,45 @@ const buildAuthFileStatusPayload = (
   };
 };
 
+const readAuthFilesEndpoint = async (
+  requestScope?: AuthFilesApiRequestScope,
+  params?: Record<string, string>
+): Promise<unknown> => {
+  const v8Config: ScopedApiRequestConfig = {
+    ...(requestScope
+      ? createScopedV8ApiRequestConfig(requestScope)
+      : { cpampV8Namespace: true }),
+    ...(params ? { params } : {}),
+  };
+  try {
+    return await apiClient.get<AuthFilesResponse>('/credentials', v8Config);
+  } catch (err: unknown) {
+    const status = typeof err === 'object' && err !== null && 'status' in err ? err.status : undefined;
+    if (status !== 404 && status !== 405) {
+      throw err;
+    }
+    const fallbackConfig =
+      requestScope || params
+        ? {
+            ...(requestScope ? createScopedApiRequestConfig(requestScope) : {}),
+            ...(params ? { params } : {}),
+          }
+        : undefined;
+    return fallbackConfig
+      ? await apiClient.get<AuthFilesResponse>('/auth-files', fallbackConfig)
+      : await apiClient.get<AuthFilesResponse>('/auth-files');
+  }
+};
+
 export const authFilesApi = {
   list: async (requestScope?: AuthFilesApiRequestScope) => {
-    const response = requestScope
-      ? await apiClient.get<AuthFilesResponse>(
-          '/auth-files',
-          createScopedApiRequestConfig(requestScope)
-        )
-      : await apiClient.get<AuthFilesResponse>('/auth-files');
-    return dedupeAuthFilesResponse(response);
+    const response = await readAuthFilesEndpoint(requestScope);
+    return dedupeAuthFilesResponse(response, AUTH_FILES_INVALID_LIST_RESPONSE_ERROR);
+  },
+
+  listStrict: async (requestScope?: AuthFilesApiRequestScope) => {
+    const response = await readAuthFilesEndpoint(requestScope);
+    return dedupeAuthFilesResponse(response, AUTH_FILES_INVALID_LIST_RESPONSE_ERROR);
   },
 
   lookup: async (
@@ -1181,17 +1241,15 @@ export const authFilesApi = {
       target.authIndex === undefined || target.authIndex === null
         ? ''
         : String(target.authIndex).trim();
-    const config = {
-      ...(requestScope ? createScopedApiRequestConfig(requestScope) : {}),
-      params: {
-        name,
-        ...(authIndex ? { auth_index: authIndex } : {}),
-      },
+    const params = {
+      name,
+      ...(authIndex ? { auth_index: authIndex } : {}),
     };
-    const response = await apiClient.get<AuthFilesResponse>('/auth-files', config);
+    const response = await readAuthFilesEndpoint(requestScope, params);
+    const normalized = dedupeAuthFilesResponse(response, AUTH_FILES_INVALID_LOOKUP_RESPONSE_ERROR);
     // Older CPA builds may ignore lookup parameters. Always filter the response
     // locally so a caller cannot mistake a full inventory for a scoped result.
-    return filterAuthFileLookupResponse(dedupeAuthFilesResponse(response).files, {
+    return filterAuthFileLookupResponse(normalized.files, {
       name,
       ...(authIndex ? { authIndex } : {}),
     });

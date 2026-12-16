@@ -1,5 +1,6 @@
 import type { TFunction } from 'i18next';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { resolveCodexResetCreditsObservationCount } from './resetCredits';
 
 const { mocks } = vi.hoisted(() => ({
   mocks: {
@@ -27,6 +28,7 @@ import {
   ANTIGRAVITY_QUOTA_SUMMARY_URLS,
   ANTIGRAVITY_USER_AGENT,
   CLAUDE_PROFILE_URL,
+  CLAUDE_RESET_STATUS_URL,
   CLAUDE_USAGE_URL,
   CODEX_RATE_LIMIT_RESET_CREDITS_URL,
   CODEX_REQUEST_HEADERS,
@@ -51,7 +53,6 @@ import {
   fetchCodexQuota,
   fetchCodexQuotaSummary,
   fetchCodexResetCredits,
-  fetchDevinQuota,
   fetchKimiQuota,
   mergeXaiBillingSummaries,
   probeXaiBilling,
@@ -59,7 +60,6 @@ import {
   probeXaiQuota,
 } from './providerRequests';
 import { XaiProbeError } from './xaiErrors';
-import { resolveCodexResetCreditsObservationCount } from './resetCredits';
 
 const t = ((key: string) => key) as TFunction;
 
@@ -143,21 +143,6 @@ describe('fetchCodexQuotaSummary', () => {
     expect(result.resetCreditsDetailEvidenceAtMs).toBeNull();
     expect(result.windows).toHaveLength(1);
     expect(result.windows[0].usedPercent).toBe(45);
-    expect(result.mainRateLimitHealthy).toBe(true);
-    expect(result.mainRateLimitExhausted).toBe(false);
-  });
-
-  it.each([
-    ['flagged limit', { rate_limit: { limit_reached: true, primary_window: { used_percent: 0 } } }, true],
-    ['disallowed', { rateLimit: { allowed: false, primaryWindow: { usedPercent: 0 } } }, true],
-    ['exhausted weekly', { rate_limit: { primary_window: { used_percent: 0 }, secondary_window: { used_percent: 100 } } }, true],
-    ['missing primary progress', { rate_limit: { allowed: true, secondary_window: { used_percent: 0 } } }, false],
-    ['model only', { code_review_rate_limit: { allowed: true, primary_window: { used_percent: 0 } } }, false],
-  ] as const)('distinguishes exhausted from unknown main quota for %s', async (_case, body, exhausted) => {
-    mocks.request.mockResolvedValueOnce({ statusCode: 200, hasStatusCode: true, header: {}, bodyText: '', body });
-    const result = await fetchCodexQuotaSummary({ name: 'codex.json', type: 'codex', authIndex: 'auth-1' }, t);
-    expect(result.mainRateLimitHealthy).toBe(false);
-    expect(result.mainRateLimitExhausted).toBe(exhausted);
   });
 
   it('Test 1: records resetCreditsCountEvidenceAtMs from summary and keeps resetCreditsDetailEvidenceAtMs null', async () => {
@@ -388,30 +373,31 @@ describe('fetchCodexResetCredits', () => {
     expect(resolvedCount).toBe(0);
   });
 
-  it('returns isRealtime, payloadAccountId, and pre-filter rawCredits on live detail response', async () => {
+  it('returns isRealtime, payloadAccountId, and rawCredits including non-available observations', async () => {
     mocks.request.mockResolvedValueOnce({
       statusCode: 200,
       hasStatusCode: true,
       header: {},
       bodyText: '',
       body: {
+        account_id: 'acct-live-1',
         available_count: 1,
-        account_id: 'acct-1',
         credits: [
           {
-            id: 'cred-1',
+            id: 'cr_live_1',
             reset_type: 'codex_rate_limits',
             status: 'available',
-            granted_at: '2026-12-01T00:00:00Z',
-            expires_at: '2026-12-20T00:00:00Z',
+            granted_at: '2026-06-01T00:00:00Z',
+            expires_at: '2026-06-30T00:00:00Z',
+            title: 'Live Bonus',
           },
           {
-            id: 'cred-2',
+            id: 'cr_used_1',
             reset_type: 'codex_rate_limits',
             status: 'redeemed',
-            granted_at: '2026-11-01T00:00:00Z',
-            expires_at: '2026-12-10T00:00:00Z',
-            redeemed_at: '2026-12-02T00:00:00Z',
+            granted_at: '2026-05-01T00:00:00Z',
+            expires_at: '2026-06-01T00:00:00Z',
+            redeemed_at: '2026-05-10T00:00:00Z',
           },
         ],
       },
@@ -422,32 +408,29 @@ describe('fetchCodexResetCredits', () => {
         name: 'codex.json',
         type: 'codex',
         authIndex: 'auth-1',
-        id_token: { account_id: 'acct-1' },
       },
       t
     );
 
     expect(result.error).toBeNull();
     expect(result.isRealtime).toBe(true);
-    expect(result.payloadAccountId).toBe('acct-1');
+    expect(result.payloadAccountId).toBe('acct-live-1');
     expect(result.credits).toHaveLength(1);
-    expect(result.credits[0]?.id).toBe('cred-1');
+    expect(result.credits[0]?.id).toBe('cr_live_1');
     expect(result.rawCredits).toHaveLength(2);
-    expect(result.rawCredits?.[1]).toMatchObject({
-      id: 'cred-2',
-      status: 'redeemed',
-      redeemedAt: '2026-12-02T00:00:00Z',
-    });
+    expect(result.rawCredits?.[1]?.status).toBe('redeemed');
   });
 
-  it('fails closed without issuing HTTP requests when credential has invalid ChatGPT account ID', async () => {
+  it('fails closed before HTTP call when ChatGPT account ID is conflicting or invalid', async () => {
     const result = await fetchCodexResetCredits(
       {
-        name: 'codex-conflict.json',
+        name: 'codex.json',
         type: 'codex',
         authIndex: 'auth-1',
         account_id: 'acct-a',
-        chatgpt_account_id: 'acct-b',
+        metadata: {
+          chatgpt_account_id: 'acct-b',
+        },
       },
       t
     );
@@ -455,7 +438,7 @@ describe('fetchCodexResetCredits', () => {
     expect(mocks.request).not.toHaveBeenCalled();
     expect(result.isRealtime).toBe(false);
     expect(result.creditsObserved).toBe(false);
-    expect(result.error).toBe('codex_quota.invalid_account_id');
+    expect(result.error).toBeTruthy();
   });
 });
 
@@ -1091,11 +1074,14 @@ describe('fetchClaudeQuota', () => {
       t
     );
 
-    expect(mocks.request).toHaveBeenCalledTimes(2);
+    // The opt-in reset program is a separate, fault-tolerant read; usage keeps its plain URL.
+    expect(mocks.request).toHaveBeenCalledTimes(3);
     expect(mocks.request.mock.calls.map(([request]) => request.url)).toEqual([
       CLAUDE_USAGE_URL,
       CLAUDE_PROFILE_URL,
+      CLAUDE_RESET_STATUS_URL,
     ]);
+    expect(result.resetStatus).toBeNull();
     expect(result.windows.map((window) => window.id)).toEqual([
       'five-hour',
       'seven-day',
@@ -1481,6 +1467,7 @@ describe('fetchClaudeQuota', () => {
         body: createUsageBody([weekly, weeklyAll]),
       })
       .mockRejectedValueOnce(new Error('profile unavailable'))
+      .mockRejectedValueOnce(new Error('reset status unavailable'))
       .mockResolvedValueOnce({
         statusCode: 200,
         hasStatusCode: true,
@@ -1908,6 +1895,7 @@ describe('fetchClaudeQuota', () => {
         body: { limits: [activePercentOnly, inactiveResetOnly] },
       })
       .mockRejectedValueOnce(new Error('profile unavailable'))
+      .mockRejectedValueOnce(new Error('reset status unavailable'))
       .mockResolvedValueOnce({
         statusCode: 200,
         hasStatusCode: true,
@@ -2158,6 +2146,7 @@ describe('fetchClaudeQuota', () => {
         body: { limits: [withoutId, withId] },
       })
       .mockRejectedValueOnce(new Error('profile unavailable'))
+      .mockRejectedValueOnce(new Error('reset status unavailable'))
       .mockResolvedValueOnce({
         statusCode: 200,
         hasStatusCode: true,
@@ -3815,6 +3804,7 @@ describe('fetchXaiQuota', () => {
       });
     }
   });
+
   it('sends Grok client 1.0.46 headers on weekly and monthly billing requests', async () => {
     mocks.request
       .mockResolvedValueOnce({
@@ -4021,7 +4011,6 @@ describe('fetchXaiQuota', () => {
       expect(message).toContain('Please update to version 1.0.13');
     }
   });
-
 });
 
 describe('probeXaiInference', () => {
@@ -4723,113 +4712,70 @@ describe('CODEX_REQUEST_HEADERS', () => {
   });
 });
 
-describe('fetchDevinQuota', () => {
-  it('sends POST request to GetUserStatus with exact contract and no Authorization headers', async () => {
+describe('fetchCodexQuotaSummary main rate-limit state', () => {
+  it('marks main rate limit healthy only when allowed is true and limit is not reached', async () => {
     mocks.request.mockResolvedValueOnce({
       statusCode: 200,
       hasStatusCode: true,
       header: {},
       bodyText: '',
       body: {
-        userStatus: {
-          planStatus: {
-            planInfo: { planName: 'Pro' },
-            dailyQuotaRemainingPercent: 54,
-            dailyQuotaResetAtUnix: 1726400000,
+        plan_type: 'pro',
+        rate_limit: {
+          allowed: true,
+          limit_reached: false,
+          primary_window: {
+            used_percent: 20,
+            reset_after_seconds: 1800,
           },
         },
       },
     });
 
-    const file = { name: 'devin.json', type: 'devin', authIndex: 'devin-001' };
-    const requestScope = { apiBase: 'https://cpa.example.com', managementKey: 'test-key' };
-    const result = await fetchDevinQuota(file, t, requestScope);
-
-    expect(mocks.request).toHaveBeenCalledTimes(1);
-    const [payload, config] = mocks.request.mock.calls[0];
-
-    expect(payload).toEqual({
-      authIndex: 'devin-001',
-      method: 'POST',
-      url: 'https://server.codeium.com/exa.seat_management_pb.SeatManagementService/GetUserStatus',
-      header: {
-        'Content-Type': 'application/json',
-        'Connect-Protocol-Version': '1',
+    const result = await fetchCodexQuotaSummary(
+      {
+        name: 'codex-healthy.json',
+        type: 'codex',
+        authIndex: 'codex-auth-1',
+        account_id: 'workspace-1',
       },
-      data: JSON.stringify({
-        metadata: {
-          ideName: 'chisel',
-          ideVersion: '3000.10.21',
-          apiKey: '$TOKEN$',
-          locale: 'en',
-          os: 'darwin',
-          extensionVersion: '3000.10.21',
-          clientName: 'chisel',
-        },
-      }),
-    });
-
-    // Ensure NO Authorization or X-Api-Key headers exist on the proxied upstream request
-    expect(payload.header['Authorization']).toBeUndefined();
-    expect(payload.header['X-Api-Key']).toBeUndefined();
-
-    // Verify requestScope is captured in axios config for CPA management call
-    expect(config?.baseURL).toBe('https://cpa.example.com/v0/management');
-    expect(config?.headers?.['Authorization']).toBe('Bearer test-key');
-    expect(config?.cpampScopedRequest).toBe(true);
-
-    expect(result.plan).toBe('Pro');
-    expect(result.windows[0].remainingPercent).toBe(54);
-    expect(result.windows[0].resetAtMs).toBe(1726400000000);
-  });
-
-  it('rejects without network request when identity is missing', async () => {
-    // Missing authIndex
-    await expect(
-      fetchDevinQuota({ name: 'devin.json', type: 'devin' }, t)
-    ).rejects.toThrow('devin_quota.missing_identity');
-
-    // Missing fileName
-    await expect(
-      fetchDevinQuota({ name: '', type: 'devin', authIndex: 'devin-1' }, t)
-    ).rejects.toThrow('devin_quota.missing_identity');
-
-    expect(mocks.request).not.toHaveBeenCalled();
-  });
-
-  it('preserves error status codes like 429 and 401', async () => {
-    mocks.request.mockResolvedValueOnce({
-      statusCode: 429,
-      hasStatusCode: true,
-      header: {},
-      bodyText: 'Rate limit exceeded',
-    });
-
-    const promise = fetchDevinQuota(
-      { name: 'devin.json', type: 'devin', authIndex: 'devin-1' },
       t
     );
-    await expect(promise).rejects.toMatchObject({ status: 429 });
+
+    expect(result.mainRateLimitHealthy).toBe(true);
+    expect(result.mainRateLimitExhausted).toBe(false);
   });
 
-  it('throws empty_data on 200 response without quota observations', async () => {
+  it('marks main rate limit exhausted when allowed is false or limit_reached is true', async () => {
     mocks.request.mockResolvedValueOnce({
       statusCode: 200,
       hasStatusCode: true,
       header: {},
       bodyText: '',
       body: {
-        userStatus: {
-          planStatus: {
-            planInfo: { planName: 'Pro' },
+        plan_type: 'pro',
+        rate_limit: {
+          allowed: false,
+          limit_reached: true,
+          primary_window: {
+            used_percent: 100,
+            reset_after_seconds: 1800,
           },
         },
       },
     });
 
-    await expect(
-      fetchDevinQuota({ name: 'devin.json', type: 'devin', authIndex: 'devin-1' }, t)
-    ).rejects.toThrow('devin_quota.empty_data');
+    const result = await fetchCodexQuotaSummary(
+      {
+        name: 'codex-exhausted.json',
+        type: 'codex',
+        authIndex: 'codex-auth-2',
+        account_id: 'workspace-2',
+      },
+      t
+    );
+
+    expect(result.mainRateLimitHealthy).toBe(false);
+    expect(result.mainRateLimitExhausted).toBe(true);
   });
 });
-

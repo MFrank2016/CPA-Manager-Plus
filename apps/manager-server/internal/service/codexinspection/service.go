@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/codexquota"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	codexinspectionrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/codexinspection"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
@@ -67,6 +68,7 @@ var (
 	ErrActionIDsRequired          = errors.New("codex inspection action result ids are required")
 	ErrNoActionableResults        = errors.New("codex inspection has no actionable results")
 	ErrInvalidActionOverride      = errors.New("codex inspection action override is invalid")
+	ErrTrialHoldActive            = errors.New("codex inspection blocked during upgrade trial verification")
 	errCPAAPICallResponseTooLarge = errors.New("CPA api-call response too large")
 )
 
@@ -461,6 +463,17 @@ func (s *Service) startRun(ctx context.Context, req RunRequest, detach bool) (*l
 	if triggerType == model.CodexInspectionTriggerScheduled && (settings.Enabled == nil || !*settings.Enabled) {
 		return nil, RunDetail{}, ErrScheduledRunDisabled
 	}
+	bgDone, blocked := middleware.BeginBackgroundMutation()
+	if blocked {
+		return nil, RunDetail{}, ErrTrialHoldActive
+	}
+	handedToTask := false
+	defer func() {
+		if !handedToTask {
+			bgDone()
+		}
+	}()
+
 	triggerKey := strings.TrimSpace(req.TriggerKey)
 	acquired, err := s.store.AcquireCodexInspectionRun(acquireCtx, model.CodexInspectionRun{
 		TriggerType:  triggerType,
@@ -508,8 +521,9 @@ func (s *Service) startRun(ctx context.Context, req RunRequest, detach bool) (*l
 		return nil, RunDetail{}, ErrRunAlreadyActive
 	}
 	s.active = task
+	handedToTask = true
 	s.mu.Unlock()
-	go s.runTask(task, executionCtx, req, run, settings, setup)
+	go s.runTask(task, executionCtx, req, run, settings, setup, bgDone)
 	initial := RunDetail{
 		Run:     run,
 		Results: []model.CodexInspectionResult{},
@@ -579,7 +593,11 @@ func (s *Service) executeRun(ctx context.Context, req RunRequest, run model.Code
 		"targetTypes":   settings.TargetProviders(),
 	})
 
-	results := s.inspectAccounts(ctx, setup, settings, sampled, logger)
+	results, inspectErr := s.inspectAccounts(ctx, setup, settings, sampled, logger)
+	if inspectErr != nil {
+		logger.error(persistCtx, "凭证健康巡检探测中断", map[string]any{"error": inspectErr.Error()})
+		return s.failRun(persistCtx, run, inspectErr)
+	}
 	if err := ctx.Err(); err != nil {
 		// Persist the partial probe set once, with a bounded budget, before the
 		// lifecycle transition below. Avoid a second full pass here: a large
@@ -610,8 +628,12 @@ func (s *Service) executeRun(ctx context.Context, req RunRequest, run model.Code
 	}
 
 	results = resolveAutoActionResults(settings.AutoActionMode, results)
-	actionOutcomes := s.executeAutoActions(ctx, setup, settings, results, logger)
+	actionOutcomes, autoGateErr := s.executeAutoActionsWithBlocker(ctx, setup, settings, results, logger)
 	actionSummary := summarizeActionOutcomes(actionOutcomes)
+	if autoGateErr != nil && actionSummary.Success == 0 {
+		logger.error(persistCtx, "凭证健康巡检自动处理中断", map[string]any{"error": autoGateErr.Error()})
+		return s.failRun(persistCtx, run, autoGateErr)
+	}
 	results = applyActionOutcomes(results, actionOutcomes)
 	resultWriteFailures := 0
 	hasAutoActionMode := model.NormalizeCodexInspectionAutoActionMode(settings.AutoActionMode, model.CodexInspectionAutoActionNone) != model.CodexInspectionAutoActionNone || settings.AutoRecoverEnabled
@@ -681,7 +703,10 @@ func (s *Service) executeRun(ctx context.Context, req RunRequest, run model.Code
 	return detail, nil
 }
 
-func (s *Service) runTask(task *localRun, ctx context.Context, req RunRequest, run model.CodexInspectionRun, settings model.ManagerCodexInspectionConfig, setup store.Setup) {
+func (s *Service) runTask(task *localRun, ctx context.Context, req RunRequest, run model.CodexInspectionRun, settings model.ManagerCodexInspectionConfig, setup store.Setup, bgDone func()) {
+	if bgDone != nil {
+		defer bgDone()
+	}
 	heartbeatCtx, stopHeartbeat := context.WithCancel(context.WithoutCancel(ctx))
 	heartbeatStopped := make(chan struct{})
 	go s.heartbeatRun(task, heartbeatCtx, heartbeatStopped)
@@ -855,6 +880,9 @@ func (s *Service) runTask(task *localRun, ctx context.Context, req RunRequest, r
 		s.active = nil
 	}
 	s.mu.Unlock()
+	if bgDone != nil {
+		bgDone()
+	}
 	close(task.done)
 }
 
@@ -1044,6 +1072,11 @@ func (s *Service) CancelRun(ctx context.Context, runID int64) (RunDetail, error)
 		return RunDetail{}, err
 	}
 	defer s.finishLifecycleOperation(operationDone)
+	bgDone, blocked := middleware.BeginBackgroundMutation()
+	if blocked {
+		return RunDetail{}, ErrTrialHoldActive
+	}
+	defer bgDone()
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1253,6 +1286,11 @@ func (s *Service) Recover(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	done, blocked := middleware.BeginBackgroundMutation()
+	if blocked {
+		return ErrTrialHoldActive
+	}
+	defer done()
 	_, err := s.store.RecoverStaleCodexInspectionRuns(ctx, time.Now().UnixMilli(), "服务重启或任务租约过期，巡检已中断")
 	return err
 }
@@ -1398,13 +1436,17 @@ func (s *Service) GetRun(ctx context.Context, id int64) (RunDetail, error) {
 }
 
 func (s *Service) ExecuteManualActions(ctx context.Context, runID int64, req ExecuteActionsRequest) (ExecuteActionsResult, error) {
+	bgDone, blocked := middleware.BeginBackgroundMutation()
+	if blocked {
+		return ExecuteActionsResult{}, ErrTrialHoldActive
+	}
+	defer bgDone()
 	operationCtx, err := s.acquireAuxiliaryRun(ctx)
 	if err != nil {
 		return ExecuteActionsResult{}, err
 	}
 	defer s.releaseRun()
 	ctx = operationCtx
-
 	if len(req.ResultIDs) == 0 {
 		return ExecuteActionsResult{}, ErrActionIDsRequired
 	}
@@ -1468,9 +1510,13 @@ func (s *Service) ExecuteManualActions(ctx context.Context, runID int64, req Exe
 	outcomes := make([]ActionOutcome, 0, len(preflightOutcomes)+len(validationOutcomes)+len(validItems))
 	outcomes = append(outcomes, preflightOutcomes...)
 	outcomes = append(outcomes, validationOutcomes...)
-	outcomes = append(outcomes, s.executeActionItems(ctx, setup, settings, validItems, sourceFileMembers, logger, "手动处理", false, func(item model.CodexInspectionResult) string {
+	executedOutcomes, gateBlockerErr := s.executeActionItemsWithBlocker(ctx, setup, settings, validItems, sourceFileMembers, logger, "手动处理", false, func(item model.CodexInspectionResult) string {
 		return item.Action
-	})...)
+	})
+	outcomes = append(outcomes, executedOutcomes...)
+	if gateBlockerErr != nil && summarizeActionOutcomes(outcomes).Success == 0 {
+		return ExecuteActionsResult{}, gateBlockerErr
+	}
 	if len(outcomes) == 0 {
 		return ExecuteActionsResult{}, ErrNoActionableResults
 	}
@@ -1685,14 +1731,19 @@ func (s *Service) inspectAccounts(
 	settings model.ManagerCodexInspectionConfig,
 	accounts []account,
 	logger runLogger,
-) []model.CodexInspectionResult {
+) ([]model.CodexInspectionResult, error) {
 	if len(accounts) == 0 {
-		return nil
+		return nil, nil
 	}
 	workers := settings.Workers
 	if workers <= 0 {
 		workers = 1
 	}
+
+	probeCtx, cancelProbes := context.WithCancel(ctx)
+	defer cancelProbes()
+	var gateErrMu sync.Mutex
+	var gateErr error
 
 	jobs := make(chan account)
 	results := make(chan model.CodexInspectionResult, len(accounts))
@@ -1702,7 +1753,16 @@ func (s *Service) inspectAccounts(
 		go func() {
 			defer wg.Done()
 			for item := range jobs {
-				results <- s.inspectSingleAccount(ctx, setup, settings, item, logger)
+				res, probeErr := s.inspectSingleAccount(probeCtx, setup, settings, item, logger)
+				if probeErr != nil {
+					gateErrMu.Lock()
+					if gateErr == nil {
+						gateErr = probeErr
+						cancelProbes()
+					}
+					gateErrMu.Unlock()
+				}
+				results <- res
 			}
 		}()
 	}
@@ -1711,7 +1771,7 @@ func (s *Service) inspectAccounts(
 		defer close(jobs)
 		for _, item := range accounts {
 			select {
-			case <-ctx.Done():
+			case <-probeCtx.Done():
 				return
 			case jobs <- item:
 			}
@@ -1720,6 +1780,10 @@ func (s *Service) inspectAccounts(
 
 	wg.Wait()
 	close(results)
+
+	if gateErr != nil {
+		return nil, gateErr
+	}
 
 	out := make([]model.CodexInspectionResult, 0, len(accounts))
 	for result := range results {
@@ -1731,7 +1795,7 @@ func (s *Service) inspectAccounts(
 		}
 		return out[i].FileName < out[j].FileName
 	})
-	return out
+	return out, nil
 }
 
 func (s *Service) inspectSingleAccount(
@@ -1740,7 +1804,7 @@ func (s *Service) inspectSingleAccount(
 	settings model.ManagerCodexInspectionConfig,
 	item account,
 	logger runLogger,
-) model.CodexInspectionResult {
+) (model.CodexInspectionResult, error) {
 	if item.Provider == "xai" {
 		return s.inspectSingleXAIAccount(ctx, setup, settings, item, logger)
 	}
@@ -1755,18 +1819,21 @@ func (s *Service) inspectSingleAccount(
 			"fileName":       item.FileName,
 			"displayAccount": item.DisplayAccount,
 		})
-		return base
+		return base, nil
 	}
 
 	var response apiCallResponse
 	var err error
 	for attempt := 0; attempt <= settings.Retries; attempt++ {
 		response, err = s.requestCodexUsage(ctx, setup, settings, item)
-		if err == nil {
+		if err == nil || errors.Is(err, cpa.ErrManagementRejected) || errors.Is(err, cpa.ErrExternalTargetMoved) || errors.Is(err, cpa.ErrExternalRejectionUnavailable) {
 			break
 		}
 	}
 	if err != nil {
+		if cpa.HasExternalSavedCredentialGate(ctx) && errors.Is(err, cpa.ErrExternalRejectionUnavailable) {
+			return base, err
+		}
 		base.Action = "keep"
 		base.ActionReason = "探测异常，保留账号"
 		base.Error = truncate(err.Error(), maxStoredBodyText)
@@ -1777,7 +1844,7 @@ func (s *Service) inspectSingleAccount(
 			"displayAccount": item.DisplayAccount,
 			"error":          err.Error(),
 		})
-		return base
+		return base, nil
 	}
 	if !response.HasStatusCode {
 		base.Action = "keep"
@@ -1790,7 +1857,7 @@ func (s *Service) inspectSingleAccount(
 			"displayAccount": item.DisplayAccount,
 			"body":           truncate(response.BodyText, maxStoredBodyText),
 		})
-		return base
+		return base, nil
 	}
 
 	statusCode := response.StatusCode
@@ -1812,7 +1879,7 @@ func (s *Service) inspectSingleAccount(
 		strings.Contains(bodyLower, "payment_required") ||
 		isRateLimitReached(rateLimit) ||
 		(usedPercent != nil && *usedPercent >= settings.UsedPercentThreshold)
-	decision := resolveProbeAction(item, statusCode, response.BodyText, rateLimit, usedPercent, isQuota, settings.UsedPercentThreshold, planType)
+	decision := resolveProbeAction(item, statusCode, response.BodyText, rateLimit, usedPercent, isQuota, settings.UsedPercentThreshold, planType, settings.QuotaWindowMode)
 
 	base.Action = decision.Action
 	base.ActionReason = decision.ActionReason
@@ -1853,7 +1920,7 @@ func (s *Service) inspectSingleAccount(
 		"usedPercent":    nullableFloat(decision.UsedPercent),
 		"isQuota":        decision.IsQuota,
 	})
-	return base
+	return base, nil
 }
 
 func (s *Service) requestCodexUsage(
@@ -1891,48 +1958,67 @@ func (s *Service) requestCodexUsageAt(
 	if err != nil {
 		return apiCallResponse{}, 0, err
 	}
-	requestCtx := ctx
-	cancel := func() {}
-	if settings.Timeout > 0 {
-		requestCtx, cancel = context.WithTimeout(ctx, time.Duration(settings.Timeout)*time.Millisecond)
+	callOnce := func(callCtx context.Context, baseURL, managementKey string) (apiCallResponse, int, error) {
+		reqCtx := callCtx
+		cancel := func() {}
+		if settings.Timeout > 0 {
+			reqCtx, cancel = context.WithTimeout(callCtx, time.Duration(settings.Timeout)*time.Millisecond)
+		}
+		defer cancel()
+		req, err := http.NewRequestWithContext(
+			reqCtx,
+			http.MethodPost,
+			cpa.NormalizeBaseURL(baseURL)+path,
+			bytes.NewReader(data),
+		)
+		if err != nil {
+			return apiCallResponse{}, 0, err
+		}
+		req.Header.Set("Authorization", "Bearer "+managementKey)
+		req.Header.Set("Content-Type", "application/json")
+		res, err := s.client.Do(req)
+		if err != nil {
+			return apiCallResponse{}, 0, err
+		}
+		cpa.ObserveExternalResponseStatus(callCtx, res.StatusCode)
+		defer res.Body.Close()
+		if res.StatusCode < 200 || res.StatusCode >= 300 {
+			body, _ := io.ReadAll(io.LimitReader(res.Body, maxStoredBodyText))
+			msg := fmt.Sprintf("api-call failed: %s %s", res.Status, truncate(string(body), maxStoredBodyText))
+			if res.StatusCode == http.StatusUnauthorized {
+				return apiCallResponse{}, res.StatusCode, fmt.Errorf("%s: %w", msg, cpa.ErrManagementRejected)
+			}
+			if res.StatusCode == http.StatusForbidden {
+				return apiCallResponse{}, res.StatusCode, fmt.Errorf("%s: %w", msg, cpa.ErrManagementClientForbidden)
+			}
+			return apiCallResponse{}, res.StatusCode, errors.New(msg)
+		}
+		var raw map[string]any
+		if err := decodeCPAAPICallResponse(res.Body, maxCPAAPICallResponseSize, &raw); err != nil {
+			return apiCallResponse{}, res.StatusCode, err
+		}
+		statusRaw, hasStatus := firstValue(raw, "status_code", "statusCode")
+		statusCode := int(readFloat(statusRaw, 0))
+		bodyRaw, _ := firstValue(raw, "body")
+		bodyText, bodyValue := normalizeBody(bodyRaw)
+		return apiCallResponse{
+			StatusCode:    statusCode,
+			HasStatusCode: hasStatus && strings.TrimSpace(fmt.Sprint(statusRaw)) != "",
+			BodyText:      bodyText,
+			Body:          bodyValue,
+		}, res.StatusCode, nil
 	}
-	defer cancel()
-
-	req, err := http.NewRequestWithContext(
-		requestCtx,
-		http.MethodPost,
-		cpa.NormalizeBaseURL(setup.CPAUpstreamURL)+path,
-		bytes.NewReader(data),
-	)
-	if err != nil {
-		return apiCallResponse{}, 0, err
+	if gate := cpa.ExternalSavedCredentialGateFromContext(ctx); gate != nil {
+		var out apiCallResponse
+		var status int
+		err := gate(ctx, func(gateCtx context.Context, target cpa.ExternalSavedCredentialTarget) error {
+			var callErr error
+			out, status, callErr = callOnce(gateCtx, target.BaseURL, target.ManagementKey)
+			return callErr
+		})
+		return out, status, err
 	}
-	req.Header.Set("Authorization", "Bearer "+setup.ManagementKey)
-	req.Header.Set("Content-Type", "application/json")
-	res, err := s.client.Do(req)
-	if err != nil {
-		return apiCallResponse{}, 0, err
-	}
-	defer res.Body.Close()
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(res.Body, maxStoredBodyText))
-		return apiCallResponse{}, res.StatusCode, fmt.Errorf("api-call failed: %s %s", res.Status, truncate(string(body), maxStoredBodyText))
-	}
-
-	var raw map[string]any
-	if err := decodeCPAAPICallResponse(res.Body, maxCPAAPICallResponseSize, &raw); err != nil {
-		return apiCallResponse{}, res.StatusCode, err
-	}
-	statusRaw, hasStatus := firstValue(raw, "status_code", "statusCode")
-	statusCode := int(readFloat(statusRaw, 0))
-	bodyRaw, _ := firstValue(raw, "body")
-	bodyText, bodyValue := normalizeBody(bodyRaw)
-	return apiCallResponse{
-		StatusCode:    statusCode,
-		HasStatusCode: hasStatus && strings.TrimSpace(fmt.Sprint(statusRaw)) != "",
-		BodyText:      bodyText,
-		Body:          bodyValue,
-	}, res.StatusCode, nil
+	return callOnce(ctx, setup.CPAUpstreamURL, setup.ManagementKey)
 }
 
 func decodeCPAAPICallResponse(body io.Reader, maxBytes int64, target any) error {
@@ -1974,9 +2060,20 @@ func (s *Service) executeAutoActions(
 	results []model.CodexInspectionResult,
 	logger runLogger,
 ) []ActionOutcome {
+	outcomes, _ := s.executeAutoActionsWithBlocker(ctx, setup, settings, results, logger)
+	return outcomes
+}
+
+func (s *Service) executeAutoActionsWithBlocker(
+	ctx context.Context,
+	setup store.Setup,
+	settings model.ManagerCodexInspectionConfig,
+	results []model.CodexInspectionResult,
+	logger runLogger,
+) ([]ActionOutcome, error) {
 	mode := model.NormalizeCodexInspectionAutoActionMode(settings.AutoActionMode, model.CodexInspectionAutoActionNone)
 	if mode == model.CodexInspectionAutoActionNone && !settings.AutoRecoverEnabled {
-		return nil
+		return nil, nil
 	}
 	items, preflightOutcomes := selectAutoActionItems(mode, settings.AutoRecoverEnabled, results)
 	logCtx := context.WithoutCancel(ctx)
@@ -1985,7 +2082,7 @@ func (s *Service) executeAutoActions(
 		requestedCount = countSuggestedActionResults(results)
 	}
 	if requestedCount == 0 {
-		return nil
+		return nil, nil
 	}
 	logger.info(logCtx, "自动处理账号开始", map[string]any{
 		"requestedCount": requestedCount,
@@ -2006,6 +2103,9 @@ func (s *Service) executeAutoActions(
 		actionFor,
 	)
 	if validationErr != nil {
+		if cpa.HasExternalSavedCredentialGate(ctx) && errors.Is(validationErr, cpa.ErrExternalRejectionUnavailable) {
+			return nil, validationErr
+		}
 		validationOutcomes = completeCanceledActionOutcomes(
 			items,
 			validationOutcomes,
@@ -2021,10 +2121,16 @@ func (s *Service) executeAutoActions(
 	outcomes := make([]ActionOutcome, 0, len(preflightOutcomes)+len(validationOutcomes)+len(validItems))
 	outcomes = append(outcomes, preflightOutcomes...)
 	outcomes = append(outcomes, validationOutcomes...)
+	var execGateErr error
 	if len(validItems) > 0 {
-		outcomes = append(outcomes, s.executeActionItems(ctx, setup, settings, validItems, sourceFileMembers, logger, "自动处理", true, actionFor)...)
+		var executed []ActionOutcome
+		executed, execGateErr = s.executeActionItemsWithBlocker(ctx, setup, settings, validItems, sourceFileMembers, logger, "自动处理", true, actionFor)
+		outcomes = append(outcomes, executed...)
 	}
 	summary := summarizeActionOutcomes(outcomes)
+	if execGateErr != nil && summary.Success == 0 {
+		return outcomes, execGateErr
+	}
 	remainingCount := countPendingActionResults(results, outcomes)
 	completionDetail := map[string]any{
 		"successCount":     summary.Success,
@@ -2038,7 +2144,7 @@ func (s *Service) executeAutoActions(
 	} else {
 		logger.success(logCtx, "自动处理账号完成", completionDetail)
 	}
-	return outcomes
+	return outcomes, nil
 }
 
 func countSuggestedActionResults(results []model.CodexInspectionResult) int {
@@ -2085,7 +2191,26 @@ func (s *Service) executeActionItems(
 	automatic bool,
 	actionFor func(model.CodexInspectionResult) string,
 ) []ActionOutcome {
+	outcomes, _ := s.executeActionItemsWithBlocker(ctx, setup, settings, items, sourceFileMembers, logger, logPrefix, automatic, actionFor)
+	return outcomes
+}
+
+func (s *Service) executeActionItemsWithBlocker(
+	ctx context.Context,
+	setup store.Setup,
+	settings model.ManagerCodexInspectionConfig,
+	items []model.CodexInspectionResult,
+	sourceFileMembers map[string][]model.CodexInspectionResult,
+	logger runLogger,
+	logPrefix string,
+	automatic bool,
+	actionFor func(model.CodexInspectionResult) string,
+) ([]ActionOutcome, error) {
 	logCtx := context.WithoutCancel(ctx)
+	actionCtx, cancelActions := context.WithCancel(ctx)
+	defer cancelActions()
+	var gateErrMu sync.Mutex
+	var gateErr error
 	workers := settings.DeleteWorkers
 	if workers <= 0 {
 		workers = 1
@@ -2106,7 +2231,7 @@ func (s *Service) executeActionItems(
 			defer wg.Done()
 			for {
 				select {
-				case <-ctx.Done():
+				case <-actionCtx.Done():
 					return
 				case item, ok := <-jobs:
 					if !ok {
@@ -2136,9 +2261,17 @@ func (s *Service) executeActionItems(
 							fileLock.Lock()
 							defer fileLock.Unlock()
 						}
-						return s.executeAction(ctx, setup, actionItem, sourceMembers, automatic)
+						return s.executeAction(actionCtx, setup, actionItem, sourceMembers, automatic)
 					}()
 					if executeErr != nil {
+						if cpa.HasExternalSavedCredentialGate(ctx) && (errors.Is(executeErr, cpa.ErrManagementRejected) || errors.Is(executeErr, cpa.ErrExternalTargetMoved) || errors.Is(executeErr, cpa.ErrExternalRejectionUnavailable)) {
+							gateErrMu.Lock()
+							if gateErr == nil {
+								gateErr = executeErr
+								cancelActions()
+							}
+							gateErrMu.Unlock()
+						}
 						outcome.Success = false
 						outcome.Status = model.CodexInspectionActionStatusFailed
 						outcome.Error = executeErr.Error()
@@ -2165,35 +2298,49 @@ func (s *Service) executeActionItems(
 	}
 	for _, item := range items {
 		select {
-		case <-ctx.Done():
+		case <-actionCtx.Done():
 			close(jobs)
 			wg.Wait()
 			close(outcomes)
+			cause := ctx.Err()
+			gateErrMu.Lock()
+			blocker := gateErr
+			gateErrMu.Unlock()
+			if cause == nil {
+				cause = blocker
+			}
 			return completeCanceledActionOutcomes(
 				items,
 				collectActionOutcomes(outcomes, len(items)),
 				actionFor,
-				ctx.Err(),
+				cause,
 				logger,
 				logCtx,
 				logPrefix,
-			)
+			), blocker
 		case jobs <- item:
 		}
 	}
 	close(jobs)
 	wg.Wait()
 	close(outcomes)
+	gateErrMu.Lock()
+	blocker := gateErr
+	gateErrMu.Unlock()
+	cause := ctx.Err()
+	if cause == nil {
+		cause = blocker
+	}
 
 	return completeCanceledActionOutcomes(
 		items,
 		collectActionOutcomes(outcomes, len(items)),
 		actionFor,
-		ctx.Err(),
+		cause,
 		logger,
 		logCtx,
 		logPrefix,
-	)
+	), blocker
 }
 
 func collectActionOutcomes(outcomes <-chan ActionOutcome, capacity int) []ActionOutcome {
@@ -2742,47 +2889,63 @@ func (s *Service) deleteAuthFileOnly(ctx context.Context, setup store.Setup, pat
 }
 
 func (s *Service) deleteAuthFile(ctx context.Context, setup store.Setup, path string, fileName string) (error, int) {
-	endpoint := cpa.NormalizeBaseURL(setup.CPAUpstreamURL) + path + "?name=" + url.QueryEscape(fileName)
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint, nil)
-	if err != nil {
-		return err, 0
-	}
-	return s.doCPAAction(req, setup.ManagementKey)
+	return s.doCPAActionAt(ctx, setup, http.MethodDelete, path+"?name="+url.QueryEscape(fileName), nil)
 }
 
-func (s *Service) patchAuthFile(ctx context.Context, setup store.Setup, path string, payload map[string]any) (error, int) {
-	data, err := json.Marshal(payload)
+func (s *Service) patchAuthFile(ctx context.Context, setup store.Setup, path string, bodyMap map[string]any) (error, int) {
+	data, err := json.Marshal(bodyMap)
 	if err != nil {
 		return err, 0
 	}
-	req, err := http.NewRequestWithContext(
-		ctx,
-		http.MethodPatch,
-		cpa.NormalizeBaseURL(setup.CPAUpstreamURL)+path,
-		bytes.NewReader(data),
-	)
-	if err != nil {
-		return err, 0
-	}
-	req.Header.Set("Content-Type", "application/json")
-	return s.doCPAAction(req, setup.ManagementKey)
+	return s.doCPAActionAt(ctx, setup, http.MethodPatch, path, data)
 }
 
-func (s *Service) doCPAAction(req *http.Request, managementKey string) (error, int) {
-	req.Header.Set("Authorization", "Bearer "+managementKey)
-	res, err := s.client.Do(req)
-	if err != nil {
-		return err, 0
+func (s *Service) doCPAActionAt(ctx context.Context, setup store.Setup, method, pathAndQuery string, data []byte) (error, int) {
+	run := func(callCtx context.Context, baseURL, managementKey string) (error, int) {
+		var bodyReader io.Reader
+		if len(data) > 0 {
+			bodyReader = bytes.NewReader(data)
+		}
+		req, err := http.NewRequestWithContext(callCtx, method, cpa.NormalizeBaseURL(baseURL)+pathAndQuery, bodyReader)
+		if err != nil {
+			return err, 0
+		}
+		if len(data) > 0 {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("Authorization", "Bearer "+managementKey)
+		res, err := s.client.Do(req)
+		if err != nil {
+			return err, 0
+		}
+		cpa.ObserveExternalResponseStatus(callCtx, res.StatusCode)
+		defer res.Body.Close()
+		if res.StatusCode < 200 || res.StatusCode >= 300 {
+			body, _ := io.ReadAll(io.LimitReader(res.Body, maxStoredBodyText))
+			msg := fmt.Sprintf("%s %s", res.Status, truncate(string(body), maxStoredBodyText))
+			if res.StatusCode == http.StatusUnauthorized {
+				return fmt.Errorf("%s: %w", msg, cpa.ErrManagementRejected), res.StatusCode
+			}
+			if res.StatusCode == http.StatusForbidden {
+				return fmt.Errorf("%s: %w", msg, cpa.ErrManagementClientForbidden), res.StatusCode
+			}
+			return errors.New(msg), res.StatusCode
+		}
+		if err := cpaauthfiles.ValidateActionResponse(res.Body); err != nil {
+			return err, res.StatusCode
+		}
+		return nil, res.StatusCode
 	}
-	defer res.Body.Close()
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(res.Body, maxStoredBodyText))
-		return fmt.Errorf("%s %s", res.Status, truncate(string(body), maxStoredBodyText)), res.StatusCode
+	if gate := cpa.ExternalSavedCredentialGateFromContext(ctx); gate != nil {
+		var status int
+		err := gate(ctx, func(gateCtx context.Context, target cpa.ExternalSavedCredentialTarget) error {
+			var actionErr error
+			actionErr, status = run(gateCtx, target.BaseURL, target.ManagementKey)
+			return actionErr
+		})
+		return err, status
 	}
-	if err := cpaauthfiles.ValidateActionResponse(res.Body); err != nil {
-		return err, res.StatusCode
-	}
-	return nil, res.StatusCode
+	return run(ctx, setup.CPAUpstreamURL, setup.ManagementKey)
 }
 
 type runLogger struct {
@@ -2845,15 +3008,19 @@ func (l runLogger) log(ctx context.Context, level string, message string, detail
 	}
 }
 
-func resolveProbeAction(item account, statusCode int, bodyText string, rateLimit *codexRateLimit, usedPercent *float64, isQuota bool, threshold float64, planTypes ...string) inspectionDecision {
+func resolveProbeAction(item account, statusCode int, bodyText string, rateLimit *codexRateLimit, usedPercent *float64, isQuota bool, threshold float64, options ...string) inspectionDecision {
 	if isDeactivatedWorkspaceResponse(statusCode, bodyText) {
 		return resolveDeactivatedWorkspaceProbeAction(usedPercent)
 	}
 	planType := ""
-	if len(planTypes) > 0 {
-		planType = planTypes[0]
+	if len(options) > 0 {
+		planType = options[0]
 	}
-	if decision := resolveWindowAwareProbeAction(item, statusCode, bodyText, rateLimit, threshold, planType); decision != nil {
+	quotaWindowMode := model.CodexInspectionQuotaWindowModeEither
+	if len(options) > 1 {
+		quotaWindowMode = options[1]
+	}
+	if decision := resolveWindowAwareProbeAction(item, statusCode, bodyText, rateLimit, threshold, planType, quotaWindowMode); decision != nil {
 		return *decision
 	}
 	return resolveLegacyProbeAction(item, statusCode, bodyText, usedPercent, isQuota, threshold)
@@ -2873,95 +3040,187 @@ func resolveDeactivatedWorkspaceProbeAction(usedPercent *float64) inspectionDeci
 	}
 }
 
-func resolveWindowAwareProbeAction(item account, statusCode int, bodyText string, rateLimit *codexRateLimit, threshold float64, planType string) *inspectionDecision {
+func resolveWindowAwareProbeAction(item account, statusCode int, bodyText string, rateLimit *codexRateLimit, threshold float64, planType string, quotaWindowMode string) *inspectionDecision {
 	if rateLimit == nil {
 		return nil
 	}
+	mode := model.NormalizeCodexInspectionQuotaWindowMode(quotaWindowMode, model.CodexInspectionQuotaWindowModeEither)
 	classified := classifyWindows(rateLimit, planType)
-	longWindow := classified.longWindow()
 	fiveHour := classified.FiveHour
 	hasFiveHour := fiveHour != nil && fiveHour.UsedPercent != nil
-	fiveHourOverThreshold := hasFiveHour && *fiveHour.UsedPercent >= threshold
+	longWindow := classified.longWindow()
+	hasLongWindow := longWindow != nil && longWindow.UsedPercent != nil
 
-	if longWindow == nil || longWindow.UsedPercent == nil {
-		if fiveHourOverThreshold {
-			fiveHourUsedPercent := *fiveHour.UsedPercent
-			if statusCode == http.StatusUnauthorized {
-				decision := resolveUnauthorizedProbeAction(bodyText, ptrFloat(fiveHourUsedPercent))
-				return &decision
-			}
+	incompleteDecision := func() *inspectionDecision {
+		fallbackUsed := deriveRateLimitUsedPercent(rateLimit)
+		if statusCode == http.StatusUnauthorized {
+			decision := resolveUnauthorizedProbeAction(bodyText, fallbackUsed)
+			return &decision
+		}
+		decision := inspectionDecision{
+			Action:       "keep",
+			ActionReason: "额度信息不完整，保留账号",
+			UsedPercent:  fallbackUsed,
+			IsQuota:      false,
+		}
+		return &decision
+	}
+
+	switch mode {
+	case model.CodexInspectionQuotaWindowModeFiveHour:
+		if !hasFiveHour {
+			return incompleteDecision()
+		}
+		fiveHourUsed := *fiveHour.UsedPercent
+		if statusCode == http.StatusUnauthorized {
+			decision := resolveUnauthorizedProbeAction(bodyText, ptrFloat(fiveHourUsed))
+			return &decision
+		}
+		if fiveHourUsed >= threshold {
 			if item.Disabled {
 				return &inspectionDecision{
 					Action:       "keep",
 					ActionReason: "5 小时额度达到阈值，但账号已禁用",
-					UsedPercent:  ptrFloat(fiveHourUsedPercent),
+					UsedPercent:  ptrFloat(fiveHourUsed),
 					IsQuota:      true,
 				}
 			}
 			return &inspectionDecision{
 				Action:       "disable",
 				ActionReason: "5 小时额度达到阈值，建议禁用账号",
-				UsedPercent:  ptrFloat(fiveHourUsedPercent),
+				UsedPercent:  ptrFloat(fiveHourUsed),
 				IsQuota:      true,
 			}
-		}
-		decision := inspectionDecision{
-			Action:       "keep",
-			ActionReason: "额度信息不完整，保留账号",
-			UsedPercent:  deriveRateLimitUsedPercent(rateLimit),
-			IsQuota:      false,
-		}
-		return &decision
-	}
-	longWindowUsedPercent := *longWindow.UsedPercent
-	longWindowLabel := classified.longWindowLabel(longWindow)
-	longWindowOverThreshold := longWindowUsedPercent >= threshold
-
-	if statusCode == http.StatusUnauthorized {
-		decision := resolveUnauthorizedProbeAction(bodyText, ptrFloat(longWindowUsedPercent))
-		return &decision
-	}
-	if longWindowOverThreshold || fiveHourOverThreshold {
-		triggeredUsedPercent := longWindowUsedPercent
-		triggeredLabel := fmt.Sprintf("%s达到阈值", longWindowLabel)
-		if longWindowOverThreshold && fiveHourOverThreshold {
-			if *fiveHour.UsedPercent > triggeredUsedPercent {
-				triggeredUsedPercent = *fiveHour.UsedPercent
-			}
-			triggeredLabel = fmt.Sprintf("5 小时与%s均达到阈值", longWindowLabel)
-		} else if fiveHourOverThreshold {
-			triggeredUsedPercent = *fiveHour.UsedPercent
-			triggeredLabel = "5 小时额度达到阈值"
 		}
 		if item.Disabled {
 			return &inspectionDecision{
-				Action:       "keep",
-				ActionReason: fmt.Sprintf("%s，但账号已禁用", triggeredLabel),
-				UsedPercent:  ptrFloat(triggeredUsedPercent),
-				IsQuota:      true,
+				Action:       "enable",
+				ActionReason: "5 小时额度仍可用，建议立即启用账号",
+				UsedPercent:  ptrFloat(fiveHourUsed),
+				IsQuota:      false,
 			}
 		}
 		return &inspectionDecision{
-			Action:       "disable",
-			ActionReason: fmt.Sprintf("%s，建议禁用账号", triggeredLabel),
-			UsedPercent:  ptrFloat(triggeredUsedPercent),
-			IsQuota:      true,
-		}
-	}
-	if item.Disabled {
-		reason := fmt.Sprintf("%s仍可用，建议立即启用账号", longWindowLabel)
-		return &inspectionDecision{
-			Action:       "enable",
-			ActionReason: reason,
-			UsedPercent:  ptrFloat(longWindowUsedPercent),
+			Action:       "keep",
+			ActionReason: "5 小时额度仍可用，无需处理",
+			UsedPercent:  ptrFloat(fiveHourUsed),
 			IsQuota:      false,
 		}
-	}
-	return &inspectionDecision{
-		Action:       "keep",
-		ActionReason: fmt.Sprintf("%s仍可用，无需处理", longWindowLabel),
-		UsedPercent:  ptrFloat(longWindowUsedPercent),
-		IsQuota:      false,
+
+	case model.CodexInspectionQuotaWindowModeLong:
+		if !hasLongWindow {
+			return incompleteDecision()
+		}
+		longUsed := *longWindow.UsedPercent
+		longWindowLabel := classified.longWindowLabel(longWindow)
+		if statusCode == http.StatusUnauthorized {
+			decision := resolveUnauthorizedProbeAction(bodyText, ptrFloat(longUsed))
+			return &decision
+		}
+		if longUsed >= threshold {
+			if item.Disabled {
+				return &inspectionDecision{
+					Action:       "keep",
+					ActionReason: fmt.Sprintf("%s达到阈值，但账号已禁用", longWindowLabel),
+					UsedPercent:  ptrFloat(longUsed),
+					IsQuota:      true,
+				}
+			}
+			return &inspectionDecision{
+				Action:       "disable",
+				ActionReason: fmt.Sprintf("%s达到阈值，建议禁用账号", longWindowLabel),
+				UsedPercent:  ptrFloat(longUsed),
+				IsQuota:      true,
+			}
+		}
+		if item.Disabled {
+			return &inspectionDecision{
+				Action:       "enable",
+				ActionReason: fmt.Sprintf("%s仍可用，建议立即启用账号", longWindowLabel),
+				UsedPercent:  ptrFloat(longUsed),
+				IsQuota:      false,
+			}
+		}
+		return &inspectionDecision{
+			Action:       "keep",
+			ActionReason: fmt.Sprintf("%s仍可用，无需处理", longWindowLabel),
+			UsedPercent:  ptrFloat(longUsed),
+			IsQuota:      false,
+		}
+
+	default: // CodexInspectionQuotaWindowModeEither
+		if !hasFiveHour && !hasLongWindow {
+			return incompleteDecision()
+		}
+		var reportedUsed float64
+		switch {
+		case hasFiveHour && hasLongWindow:
+			reportedUsed = math.Max(*fiveHour.UsedPercent, *longWindow.UsedPercent)
+		case hasLongWindow:
+			reportedUsed = *longWindow.UsedPercent
+		default:
+			reportedUsed = *fiveHour.UsedPercent
+		}
+		if statusCode == http.StatusUnauthorized {
+			decision := resolveUnauthorizedProbeAction(bodyText, ptrFloat(reportedUsed))
+			return &decision
+		}
+
+		fiveHourOver := hasFiveHour && *fiveHour.UsedPercent >= threshold
+		longOver := hasLongWindow && *longWindow.UsedPercent >= threshold
+		longWindowLabel := ""
+		if hasLongWindow {
+			longWindowLabel = classified.longWindowLabel(longWindow)
+		}
+
+		if fiveHourOver || longOver {
+			var triggerUsed float64
+			var triggerLabel string
+			switch {
+			case fiveHourOver && longOver:
+				triggerUsed = math.Max(*fiveHour.UsedPercent, *longWindow.UsedPercent)
+				triggerLabel = fmt.Sprintf("5 小时额度与%s均", longWindowLabel)
+			case longOver:
+				triggerUsed = *longWindow.UsedPercent
+				triggerLabel = longWindowLabel
+			default:
+				triggerUsed = *fiveHour.UsedPercent
+				triggerLabel = "5 小时额度"
+			}
+			if item.Disabled {
+				return &inspectionDecision{
+					Action:       "keep",
+					ActionReason: fmt.Sprintf("%s达到阈值，但账号已禁用", triggerLabel),
+					UsedPercent:  ptrFloat(triggerUsed),
+					IsQuota:      true,
+				}
+			}
+			return &inspectionDecision{
+				Action:       "disable",
+				ActionReason: fmt.Sprintf("%s达到阈值，建议禁用账号", triggerLabel),
+				UsedPercent:  ptrFloat(triggerUsed),
+				IsQuota:      true,
+			}
+		}
+
+		availableLabel := "5 小时额度"
+		if hasLongWindow {
+			availableLabel = longWindowLabel
+		}
+		if item.Disabled {
+			return &inspectionDecision{
+				Action:       "enable",
+				ActionReason: fmt.Sprintf("%s仍可用，建议立即启用账号", availableLabel),
+				UsedPercent:  ptrFloat(reportedUsed),
+				IsQuota:      false,
+			}
+		}
+		return &inspectionDecision{
+			Action:       "keep",
+			ActionReason: fmt.Sprintf("%s仍可用，无需处理", availableLabel),
+			UsedPercent:  ptrFloat(reportedUsed),
+			IsQuota:      false,
+		}
 	}
 }
 
@@ -3456,6 +3715,9 @@ func (s *Service) validateActionItems(
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, nil, nil, ctxErr
+		}
+		if cpa.HasExternalSavedCredentialGate(ctx) && (errors.Is(err, cpa.ErrManagementRejected) || errors.Is(err, cpa.ErrExternalTargetMoved) || errors.Is(err, cpa.ErrExternalRejectionUnavailable)) {
+			return nil, nil, nil, err
 		}
 		message := fmt.Sprintf("刷新认证文件失败，已拒绝执行：%v", err)
 		outcomes := make([]ActionOutcome, 0, len(items))

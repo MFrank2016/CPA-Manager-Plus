@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
+import { PageControlBar } from '@/components/common/PageControlBar';
+import { Button } from '@/components/ui/Button';
 import {
+  IconClock,
   IconBot,
   IconFileText,
   IconKey,
@@ -21,6 +24,11 @@ import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import { usePanelFeatureAvailability } from '@/hooks/usePanelFeatureAvailability';
 import { loadMonitoringMetaPayload } from '@/features/monitoring/services/monitoringMetaService';
 import { buildMonitoringAuthMetaMap } from '@/features/monitoring/model/authMeta';
+import {
+  buildApiKeyDisplayMap,
+  isMaskedApiKeyPreview,
+  resolveApiKeyDisplayName,
+} from '@/features/monitoring/model/apiKeys';
 import { buildAuthFileMapFromMeta } from '@/features/monitoring/model/sourceDisplay';
 import type { MonitoringChannelMeta } from '@/features/monitoring/model/types';
 import { buildSourceInfoMap } from '@/utils/sourceResolver';
@@ -28,7 +36,6 @@ import { normalizeRoutingStrategy } from '@/utils/routingStrategy';
 import type { AuthFileItem } from '@/types/authFile';
 import { VersionCard } from './components/VersionCard';
 import { UsageMetricsCard } from './components/UsageMetricsCard';
-import { CollectorStatusCard } from './components/CollectorStatusCard';
 import { HealthAlertsCard } from './components/HealthAlertsCard';
 import { TrafficOverviewCard } from './components/TrafficOverviewCard';
 import { useDashboardUsageSummary } from './hooks/useDashboardUsageSummary';
@@ -37,6 +44,7 @@ import { resolveProviderCount } from './providerStats';
 import styles from './DashboardPage.module.scss';
 
 interface QuickStat {
+  id: string;
   label: string;
   value: number | string;
   icon: React.ReactNode;
@@ -47,9 +55,12 @@ interface QuickStat {
 
 interface ProviderStats {
   gemini: number | null;
+  interactions: number | null;
   codex: number | null;
   xai: number | null;
   claude: number | null;
+  vertex: number | null;
+  meta: number | null;
   openai: number | null;
 }
 
@@ -69,22 +80,36 @@ export function DashboardPage() {
   const useApiBaseAsCpaBase =
     featureAvailability.panelHostConfirmed &&
     featureAvailability.panelHostMode === 'external_panel';
+  const isFullWebHost =
+    featureAvailability.panelHostConfirmed &&
+    featureAvailability.panelHostMode === 'manager_embedded';
 
   return (
     <DashboardPageContent
       key={`${connectionScope}:${featureAvailability.managerServiceBase}`}
       useApiBaseAsCpaBase={useApiBaseAsCpaBase}
+      isFullWebHost={isFullWebHost}
+      modelPricesAvailable={featureAvailability.modelPricesAvailable}
     />
   );
 }
 
-function DashboardPageContent({ useApiBaseAsCpaBase }: { useApiBaseAsCpaBase: boolean }) {
+function DashboardPageContent({
+  useApiBaseAsCpaBase,
+  isFullWebHost,
+  modelPricesAvailable,
+}: {
+  useApiBaseAsCpaBase: boolean;
+  isFullWebHost: boolean;
+  modelPricesAvailable: boolean;
+}) {
   const { t, i18n } = useTranslation();
   const connectionStatus = useAuthStore((state) => state.connectionStatus);
   const serverVersion = useAuthStore((state) => state.serverVersion);
   const serverBuildDate = useAuthStore((state) => state.serverBuildDate);
   const apiBase = useAuthStore((state) => state.apiBase);
   const managementKey = useAuthStore((state) => state.managementKey);
+  const sessionMode = useAuthStore((state) => state.sessionMode);
   const config = useConfigStore((state) => state.config);
   const usageSummary = useDashboardUsageSummary();
   const refreshUsageSummary = usageSummary.refresh;
@@ -105,15 +130,18 @@ function DashboardPageContent({ useApiBaseAsCpaBase }: { useApiBaseAsCpaBase: bo
 
   const [providerStats, setProviderStats] = useState<ProviderStats>({
     gemini: null,
+    interactions: null,
     codex: null,
     xai: null,
     claude: null,
+    vertex: null,
+    meta: null,
     openai: null,
   });
 
   const [loading, setLoading] = useState(true);
 
-  const [currentTime, setCurrentTime] = useState(() => new Date());
+  const [lastRefreshedAt, setLastRefreshedAt] = useState(() => new Date());
   const [cardRefreshSignal, setCardRefreshSignal] = useState(0);
   const [collectorStatus, setCollectorStatus] = useState<UsageServiceStatus | null>(null);
   const [collectorLoading, setCollectorLoading] = useState(false);
@@ -149,13 +177,6 @@ function DashboardPageContent({ useApiBaseAsCpaBase }: { useApiBaseAsCpaBase: bo
     apiKeysCache.current = [];
   }, [apiBase, config?.apiKeys]);
 
-  // Update time every 60 seconds
-  useEffect(() => {
-    const id = setInterval(() => {
-      setCurrentTime(new Date());
-    }, 60_000);
-    return () => clearInterval(id);
-  }, []);
 
   const normalizeApiKeyList = (input: unknown): string[] => {
     if (!Array.isArray(input)) return [];
@@ -174,7 +195,7 @@ function DashboardPageContent({ useApiBaseAsCpaBase }: { useApiBaseAsCpaBase: bo
             ? (record['api-key'] ?? record['apiKey'] ?? record.key ?? record.Key)
             : '';
       const trimmed = String(value ?? '').trim();
-      if (!trimmed || seen.has(trimmed)) return;
+      if (!trimmed || isMaskedApiKeyPreview(trimmed) || seen.has(trimmed)) return;
       seen.add(trimmed);
       keys.push(trimmed);
     });
@@ -212,32 +233,143 @@ function DashboardPageContent({ useApiBaseAsCpaBase }: { useApiBaseAsCpaBase: bo
     }
 
     try {
-      const apiKeys = await resolveApiKeysForModels();
+      const managerCredential =
+        sessionMode === 'manager_embedded' && /\/api\/v2\/cpamp$/i.test(apiBase)
+          ? managementKey
+          : undefined;
+      const apiKeys = managerCredential ? [] : await resolveApiKeysForModels();
       if (requestId !== modelRequestId.current) return;
       const primaryKey = apiKeys[0];
-      await fetchModelsFromStore(apiBase, primaryKey);
+      await fetchModelsFromStore(apiBase, primaryKey, false, managerCredential);
     } catch {
       // The models store retains its last snapshot and exposes the refresh error below.
     }
-  }, [connectionStatus, apiBase, resolveApiKeysForModels, fetchModelsFromStore]);
+  }, [
+    connectionStatus,
+    apiBase,
+    managementKey,
+    sessionMode,
+    resolveApiKeysForModels,
+    fetchModelsFromStore,
+  ]);
+
+  const loadPerFamilyProviderCounts = useCallback(async () => {
+    const [
+      geminiRes,
+      interactionsRes,
+      codexRes,
+      xaiRes,
+      claudeRes,
+      vertexRes,
+      metaRes,
+      openaiRes,
+    ] = await Promise.allSettled([
+      providersApi.getGeminiKeys(),
+      typeof providersApi.getInteractionsKeys === 'function'
+        ? providersApi.getInteractionsKeys()
+        : Promise.resolve([]),
+      providersApi.getCodexConfigs(),
+      providersApi.getXAIConfigs(),
+      providersApi.getClaudeConfigs(),
+      typeof providersApi.getVertexConfigs === 'function'
+        ? providersApi.getVertexConfigs()
+        : Promise.resolve([]),
+      typeof providersApi.getMetaConfigs === 'function'
+        ? providersApi.getMetaConfigs()
+        : Promise.resolve([]),
+      providersApi.getOpenAIProviders(),
+    ]);
+
+    const counts: ProviderStats = {
+      gemini: resolveProviderCount(geminiRes),
+      interactions: resolveProviderCount(interactionsRes, { unsupportedAsZero: true }),
+      codex: resolveProviderCount(codexRes),
+      xai: resolveProviderCount(xaiRes, { unsupportedAsZero: true }),
+      claude: resolveProviderCount(claudeRes),
+      vertex: resolveProviderCount(vertexRes, { unsupportedAsZero: true }),
+      meta: resolveProviderCount(metaRes, { unsupportedAsZero: true }),
+      openai: resolveProviderCount(openaiRes),
+    };
+
+    const hasError = [
+      counts.gemini,
+      counts.interactions,
+      counts.codex,
+      counts.xai,
+      counts.claude,
+      counts.vertex,
+      counts.meta,
+      counts.openai,
+    ].some((count) => count === null);
+
+    return { counts, hasError };
+  }, []);
 
   const refreshStats = useCallback(async () => {
     const requestId = ++statsRequestId.current;
     if (connectionStatus === 'connected') {
       setLoading(true);
       try {
-        const [keysRes, filesRes, geminiRes, codexRes, xaiRes, claudeRes, openaiRes] =
-          await Promise.allSettled([
+        let keysRes: PromiseSettledResult<string[]>;
+        let filesRes: PromiseSettledResult<{ files: AuthFileItem[] }>;
+        let nextProviderStats: ProviderStats;
+        let providerFetchFailed = false;
+
+        if (typeof providersApi.loadAllProvidersV8Snapshot === 'function') {
+          const [keysResult, filesResult, snapshotResult] = await Promise.allSettled([
             apiKeysApi.list(),
             authFilesApi.list(),
-            providersApi.getGeminiKeys(),
-            providersApi.getCodexConfigs(),
-            providersApi.getXAIConfigs(),
-            providersApi.getClaudeConfigs(),
-            providersApi.getOpenAIProviders(),
+            providersApi.loadAllProvidersV8Snapshot(),
           ]);
+          if (requestId !== statsRequestId.current) return;
+          keysRes = keysResult;
+          filesRes = filesResult;
 
-        if (requestId !== statsRequestId.current) return;
+          if (snapshotResult.status === 'fulfilled') {
+            const snapshot = snapshotResult.value;
+            nextProviderStats = {
+              gemini: snapshot.gemini.length,
+              interactions: snapshot.interactions.length,
+              codex: snapshot.codex.length,
+              xai: snapshot.xai.length,
+              claude: snapshot.claude.length,
+              vertex: snapshot.vertex.length,
+              meta: snapshot.meta?.length ?? 0,
+              openai: snapshot.openai.length,
+            };
+          } else {
+            const fallback = await loadPerFamilyProviderCounts();
+            if (requestId !== statsRequestId.current) return;
+            nextProviderStats = fallback.counts;
+            providerFetchFailed = fallback.hasError;
+          }
+        } else {
+          const [keysResult, filesResult, fallbackResult] = await Promise.allSettled([
+            apiKeysApi.list(),
+            authFilesApi.list(),
+            loadPerFamilyProviderCounts(),
+          ]);
+          if (requestId !== statsRequestId.current) return;
+          keysRes = keysResult;
+          filesRes = filesResult;
+          if (fallbackResult.status === 'fulfilled') {
+            nextProviderStats = fallbackResult.value.counts;
+            providerFetchFailed = fallbackResult.value.hasError;
+          } else {
+            nextProviderStats = {
+              gemini: null,
+              interactions: null,
+              codex: null,
+              xai: null,
+              claude: null,
+              vertex: null,
+              meta: null,
+              openai: null,
+            };
+            providerFetchFailed = true;
+          }
+        }
+
         setStats((current) => ({
           apiKeys: keysRes.status === 'fulfilled' ? keysRes.value.length : current.apiKeys,
           authFiles:
@@ -245,16 +377,17 @@ function DashboardPageContent({ useApiBaseAsCpaBase }: { useApiBaseAsCpaBase: bo
         }));
 
         setProviderStats((current) => ({
-          gemini: resolveProviderCount(geminiRes) ?? current.gemini,
-          codex: resolveProviderCount(codexRes) ?? current.codex,
-          xai: resolveProviderCount(xaiRes, { unsupportedAsZero: true }) ?? current.xai,
-          claude: resolveProviderCount(claudeRes) ?? current.claude,
-          openai: resolveProviderCount(openaiRes) ?? current.openai,
+          gemini: nextProviderStats.gemini ?? current.gemini,
+          interactions: nextProviderStats.interactions ?? current.interactions,
+          codex: nextProviderStats.codex ?? current.codex,
+          xai: nextProviderStats.xai ?? current.xai,
+          claude: nextProviderStats.claude ?? current.claude,
+          vertex: nextProviderStats.vertex ?? current.vertex,
+          meta: nextProviderStats.meta ?? current.meta,
+          openai: nextProviderStats.openai ?? current.openai,
         }));
         setStatsError(
-          [keysRes, filesRes, geminiRes, codexRes, xaiRes, claudeRes, openaiRes].some(
-            (result) => result.status === 'rejected'
-          )
+          keysRes.status === 'rejected' || filesRes.status === 'rejected' || providerFetchFailed
             ? t('notification.refresh_failed')
             : ''
         );
@@ -264,7 +397,7 @@ function DashboardPageContent({ useApiBaseAsCpaBase }: { useApiBaseAsCpaBase: bo
     } else {
       setLoading(false);
     }
-  }, [connectionStatus, t]);
+  }, [connectionStatus, loadPerFamilyProviderCounts, t]);
 
   const usageEnabled = usageSummary.enabled;
   const usageServiceBase = usageSummary.serviceBase;
@@ -278,6 +411,7 @@ function DashboardPageContent({ useApiBaseAsCpaBase }: { useApiBaseAsCpaBase: bo
     () =>
       buildSourceInfoMap({
         geminiApiKeys: config?.geminiApiKeys || [],
+        interactionsApiKeys: config?.interactionsApiKeys || [],
         claudeApiKeys: config?.claudeApiKeys || [],
         codexApiKeys: config?.codexApiKeys || [],
         xaiApiKeys: config?.xaiApiKeys || [],
@@ -296,17 +430,20 @@ function DashboardPageContent({ useApiBaseAsCpaBase }: { useApiBaseAsCpaBase: bo
     });
     return map;
   }, [displayMeta.channels]);
+  const apiKeyDisplayMap = useMemo(
+    () => buildApiKeyDisplayMap(config?.apiKeys || [], displayMeta.apiKeyAliases, i18n.language),
+    [config?.apiKeys, displayMeta.apiKeyAliases, i18n.language]
+  );
   const apiKeyAliasMap = useMemo(() => {
     const map = new Map<string, string>();
-    displayMeta.apiKeyAliases.forEach((item) => {
-      const hash = item.apiKeyHash?.trim().toLowerCase();
-      const alias = item.alias?.trim();
-      if (hash && alias) {
-        map.set(hash, alias);
+    apiKeyDisplayMap.forEach((info, hash) => {
+      const display = resolveApiKeyDisplayName(info, i18n.language) || info.label || info.masked;
+      if (hash && display) {
+        map.set(hash, display);
       }
     });
     return map;
-  }, [displayMeta.apiKeyAliases]);
+  }, [apiKeyDisplayMap, i18n.language]);
 
   const refreshHealth = useCallback(async () => {
     const requestId = ++healthRequestId.current;
@@ -391,10 +528,10 @@ function DashboardPageContent({ useApiBaseAsCpaBase }: { useApiBaseAsCpaBase: bo
           ? aliasesResult.value.items
           : current.apiKeyAliases,
     }));
-  }, [apiBase, config, managementKey, t, usageEnabled, usageServiceBase]);
+  }, [config, managementKey, t, usageEnabled, usageServiceBase]);
 
   const refreshDashboard = useCallback(async () => {
-    setCurrentTime(new Date());
+    setLastRefreshedAt(new Date());
     setCardRefreshSignal((value) => value + 1);
     await Promise.all([refreshStats(), fetchModels(), refreshUsageSummary(), refreshHealth()]);
   }, [fetchModels, refreshHealth, refreshStats, refreshUsageSummary]);
@@ -420,50 +557,72 @@ function DashboardPageContent({ useApiBaseAsCpaBase }: { useApiBaseAsCpaBase: bo
   // Calculate total provider keys only when all provider stats are available.
   const providerStatsReady =
     providerStats.gemini !== null &&
+    providerStats.interactions !== null &&
     providerStats.codex !== null &&
     providerStats.xai !== null &&
     providerStats.claude !== null &&
+    providerStats.vertex !== null &&
+    providerStats.meta !== null &&
     providerStats.openai !== null;
   const hasProviderStats =
     providerStats.gemini !== null ||
+    providerStats.interactions !== null ||
     providerStats.codex !== null ||
     providerStats.xai !== null ||
     providerStats.claude !== null ||
+    providerStats.vertex !== null ||
+    providerStats.meta !== null ||
     providerStats.openai !== null;
   const totalProviderKeys = providerStatsReady
     ? (providerStats.gemini ?? 0) +
+      (providerStats.interactions ?? 0) +
       (providerStats.codex ?? 0) +
       (providerStats.xai ?? 0) +
       (providerStats.claude ?? 0) +
+      (providerStats.vertex ?? 0) +
+      (providerStats.meta ?? 0) +
       (providerStats.openai ?? 0)
     : 0;
 
+  const providerSummaryParts = (
+    [
+      ['Gemini', providerStats.gemini],
+      ['Interactions', providerStats.interactions],
+      ['Codex', providerStats.codex],
+      ['xAI', providerStats.xai],
+      ['Claude', providerStats.claude],
+      ['Vertex', providerStats.vertex],
+      ['Meta', providerStats.meta],
+      ['OpenAI', providerStats.openai],
+    ] as const
+  ).filter(([, count]) => typeof count === 'number' && count > 0);
+  const providerSublabel = !hasProviderStats
+    ? undefined
+    : providerSummaryParts.length > 0
+      ? providerSummaryParts.map(([name, count]) => `${name} ${count}`).join(' · ')
+      : '0';
+
   const quickStats: QuickStat[] = [
     {
-      label: t('dashboard.management_keys'),
+      id: 'api-keys',
+      label: isFullWebHost ? t('nav.api_keys') : t('dashboard.management_keys'),
       value: stats.apiKeys ?? '-',
       icon: <IconKey size={24} />,
-      path: '/config',
+      path: '/api-keys',
       loading: loading && stats.apiKeys === null,
-      sublabel: t('nav.config_management'),
+      sublabel: isFullWebHost ? t('nav.group_clients') : t('nav.config_management'),
     },
     {
+      id: 'ai-providers',
       label: t('nav.ai_providers'),
       value: providerStatsReady ? totalProviderKeys : '-',
       icon: <IconBot size={24} />,
       path: '/ai-providers',
       loading: loading && !hasProviderStats,
-      sublabel: hasProviderStats
-        ? t('dashboard.provider_keys_detail', {
-            gemini: providerStats.gemini ?? '-',
-            codex: providerStats.codex ?? '-',
-            xai: providerStats.xai ?? '-',
-            claude: providerStats.claude ?? '-',
-            openai: providerStats.openai ?? '-',
-          })
-        : undefined,
+      sublabel: providerSublabel,
     },
     {
+      id: 'accounts',
       label: t('nav.accounts'),
       value: stats.authFiles ?? '-',
       icon: <IconFileText size={24} />,
@@ -472,6 +631,7 @@ function DashboardPageContent({ useApiBaseAsCpaBase }: { useApiBaseAsCpaBase: bo
       sublabel: t('dashboard.oauth_credentials'),
     },
     {
+      id: 'available-models',
       label: t('dashboard.available_models'),
       value: getDashboardModelCountDisplay(
         models.length,
@@ -479,13 +639,13 @@ function DashboardPageContent({ useApiBaseAsCpaBase }: { useApiBaseAsCpaBase: bo
         modelsCache ? null : modelsError
       ),
       icon: <IconSatellite size={24} />,
-      path: '/system',
+      path: modelPricesAvailable ? '/model-prices' : '/accounts',
       loading: modelsLoading && !modelsCache,
       sublabel: t('dashboard.available_models_desc'),
     },
   ];
 
-  const routingStrategyRaw = config?.routingStrategy?.trim() || '';
+  const routingStrategyRaw = config?.routingStrategy?.trim() || (config ? 'round-robin' : '');
   const routingStrategy = normalizeRoutingStrategy(routingStrategyRaw);
   const routingStrategyDisplay = !routingStrategyRaw
     ? '-'
@@ -506,14 +666,12 @@ function DashboardPageContent({ useApiBaseAsCpaBase }: { useApiBaseAsCpaBase: bo
           ? styles.configBadgeFillFirst
           : styles.configBadgeUnknown;
 
-  const formattedDate = currentTime.toLocaleDateString(i18n.language, {
-    weekday: 'long',
-  });
-
-  const formattedDateTime = currentTime.toLocaleString(i18n.language, {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
+  const navigate = useNavigate();
+  const resolvedCpaBase = managerCpaBase || (useApiBaseAsCpaBase ? apiBase : '');
+  const showHeaderApiBase =
+    !isFullWebHost &&
+    (!useApiBaseAsCpaBase || Boolean(managerCpaBase && managerCpaBase !== apiBase));
+  const formattedRefreshedTime = lastRefreshedAt.toLocaleTimeString(i18n.language, {
     hour: '2-digit',
     minute: '2-digit',
     second: '2-digit',
@@ -522,22 +680,32 @@ function DashboardPageContent({ useApiBaseAsCpaBase }: { useApiBaseAsCpaBase: bo
 
   return (
     <>
-      {/* 1. Header Section */}
-      <header className={styles.header}>
-        <div className={styles.headerLeft}>
-          <div className={styles.connectionStatus}>
-            <span
-              className={`${styles.statusDot} ${
-                connectionStatus === 'connected'
-                  ? styles.connected
-                  : connectionStatus === 'connecting'
-                    ? styles.connecting
-                    : styles.disconnected
-              }`}
-            />
-            <div className={styles.statusInfo}>
+      {/* 1. Header Control Bar */}
+      <PageControlBar
+        as="header"
+        className={styles.headerBar}
+        leading={
+          <div className={styles.headerLeading}>
+            <div className={styles.connectionStatus}>
+              <span
+                className={`${styles.statusDot} ${
+                  connectionStatus === 'connected'
+                    ? styles.connected
+                    : connectionStatus === 'connecting'
+                      ? styles.connecting
+                      : styles.disconnected
+                }`}
+              />
               <span className={styles.statusLabel}>{t('common.connection_status')}</span>
-              <span className={styles.statusValue}>
+              <span
+                className={`${styles.statusValue} ${
+                  connectionStatus === 'connected'
+                    ? styles.statusValueConnected
+                    : connectionStatus === 'connecting'
+                      ? styles.statusValueConnecting
+                      : styles.statusValueDisconnected
+                }`}
+              >
                 {t(
                   connectionStatus === 'connected'
                     ? 'common.connected'
@@ -547,40 +715,49 @@ function DashboardPageContent({ useApiBaseAsCpaBase }: { useApiBaseAsCpaBase: bo
                 )}
               </span>
             </div>
+            {showHeaderApiBase ? (
+              <div className={styles.apiBaseBlock}>
+                <span className={styles.apiLabel}>{t('dashboard.api_base')}</span>
+                <span className={styles.apiValue}>{apiBase || 'http://localhost:3000'}</span>
+              </div>
+            ) : null}
           </div>
-          <div className={styles.apiBaseBlock}>
-            <span className={styles.apiLabel}>{t('dashboard.api_base')}</span>
-            <span className={styles.apiValue}>{apiBase || 'http://localhost:3000'}</span>
-          </div>
-        </div>
-
-        <div className={styles.headerRight}>
-          <div className={styles.timeDisplay}>
-            <span className={styles.time}>{formattedDateTime}</span>
-            <span className={styles.date}>{formattedDate}</span>
-          </div>
+        }
+        actions={
           <div className={styles.headerActions}>
-            <button
-              className={styles.actionBtn}
-              onClick={refreshDashboard}
+            <span className={styles.refreshedMeta} title={formattedRefreshedTime}>
+              <IconClock size={14} aria-hidden="true" />
+              <span>{t('dashboard.last_refreshed_at', { time: formattedRefreshedTime })}</span>
+            </span>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => void refreshDashboard()}
               title={t('common.refresh')}
             >
-              <IconRefreshCw size={16} />
+              <IconRefreshCw size={15} />
               <span>{t('common.refresh')}</span>
-            </button>
-            <Link to="/config" className={styles.actionBtn} title={t('nav.system_config')}>
-              <IconSettings size={16} />
-            </Link>
+            </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              iconOnly
+              onClick={() => navigate('/config')}
+              title={t('nav.system_config')}
+              aria-label={t('nav.system_config')}
+            >
+              <IconSettings size={15} />
+            </Button>
           </div>
-        </div>
-      </header>
-
+        }
+      />
       {/* 2. Top Overview Row (Version & Health) */}
       <section className={styles.overviewRow}>
         <VersionCard
           appVersion={__APP_VERSION__ || t('dashboard.version_unknown')}
           apiVersion={serverVersion || t('dashboard.version_unknown')}
-          cpaBase={managerCpaBase || (useApiBaseAsCpaBase ? apiBase : '')}
+          cpaBase={resolvedCpaBase}
           serverBuildDate={serverBuildDate || undefined}
           connectionStatus={connectionStatus}
           refreshSignal={cardRefreshSignal}
@@ -601,7 +778,6 @@ function DashboardPageContent({ useApiBaseAsCpaBase }: { useApiBaseAsCpaBase: bo
       {/* 3. Today's Overview (Metrics Cards) */}
       {usageSummary.enabled && (
         <section className={styles.metricsRow}>
-          <h2 className={styles.sectionTitle}>{t('dashboard.today_overview_usage_service')}</h2>
           <UsageMetricsCard
             summary={usageSummary.summary}
             topModels={usageSummary.topModels}
@@ -648,28 +824,20 @@ function DashboardPageContent({ useApiBaseAsCpaBase }: { useApiBaseAsCpaBase: bo
             sourceInfoMap={sourceInfoMap}
             channelByAuthIndex={channelByAuthIndex}
             apiKeyAliasMap={apiKeyAliasMap}
-          />
-          <CollectorStatusCard
-            enabled={usageSummary.enabled}
-            serviceBase={usageSummary.serviceBase}
-            managementKey={managementKey}
-            refreshSignal={cardRefreshSignal}
-            status={collectorStatus}
-            loading={collectorLoading}
-            error={collectorError}
+            apiKeyDisplayMap={apiKeyDisplayMap}
           />
         </section>
       )}
 
       {/* 6. Quick Stats + Config Summary */}
       {statsError ? <div role="alert">{statsError}</div> : null}
-      {modelsError ? <div role="alert">{modelsError}</div> : null}
+      {modelsCache && modelsError ? <div role="alert">{modelsError}</div> : null}
       <section className={styles.bottomSummaryRow}>
         <div className={styles.quickStatsPanel}>
           <div className={styles.bentoGrid}>
             {quickStats.map((stat, index) => (
               <Link
-                key={stat.path}
+                key={stat.id}
                 to={stat.path}
                 className={styles.bentoCard}
                 style={{ animationDelay: `${index * 80}ms` }}
@@ -678,11 +846,15 @@ function DashboardPageContent({ useApiBaseAsCpaBase }: { useApiBaseAsCpaBase: bo
                 <div className={styles.bentoContent}>
                   <span className={styles.bentoLabel}>{stat.label}</span>
                   <span className={styles.bentoValue}>{stat.loading ? '...' : stat.value}</span>
-                  {stat.sublabel && !stat.loading && (
-                    <span className={styles.bentoSublabel}>{stat.sublabel}</span>
-                  )}
                 </div>
-                <div className={styles.bentoArrow}>{t('dashboard.manage')} →</div>
+                <div className={styles.bentoFooter}>
+                  {stat.sublabel && !stat.loading ? (
+                    <span className={styles.bentoSublabel} title={stat.sublabel}>
+                      {stat.sublabel}
+                    </span>
+                  ) : null}
+                  <div className={styles.bentoArrow}>{t('dashboard.manage')} →</div>
+                </div>
               </Link>
             ))}
           </div>
@@ -711,7 +883,9 @@ function DashboardPageContent({ useApiBaseAsCpaBase }: { useApiBaseAsCpaBase: bo
                 </span>
               </div>
               <div className={styles.configItem}>
-                <span className={styles.configLabel}>{t('basic_settings.retry_count_label')}</span>
+                <span className={styles.configLabel}>
+                  {t('basic_settings.retry_count_label').replace(/[:：]\s*$/, '')}
+                </span>
                 <span className={styles.configValue}>{config.requestRetry ?? 0}</span>
               </div>
               <div className={styles.configItem}>
@@ -720,16 +894,21 @@ function DashboardPageContent({ useApiBaseAsCpaBase }: { useApiBaseAsCpaBase: bo
                   {config.wsAuth ? t('common.enabled') : t('common.disabled')}
                 </span>
               </div>
-              <div className={styles.configItem}>
+              <div className={`${styles.configItem} ${styles.fullWidth}`}>
                 <span className={styles.configLabel}>{t('dashboard.routing_strategy')}</span>
-                <span className={`${styles.configBadge} ${routingStrategyBadgeClass}`}>
+                <span
+                  className={`${styles.configBadge} ${routingStrategyBadgeClass}`}
+                  title={routingStrategyDisplay}
+                >
                   {routingStrategyDisplay}
                 </span>
               </div>
               {config.proxyUrl && (
                 <div className={`${styles.configItem} ${styles.fullWidth}`}>
                   <span className={styles.configLabel}>Proxy URL</span>
-                  <span className={styles.configValueMono}>{config.proxyUrl}</span>
+                  <span className={styles.configValueMono} title={config.proxyUrl}>
+                    {config.proxyUrl}
+                  </span>
                 </div>
               )}
             </div>

@@ -86,7 +86,7 @@ class ObfuscatedStorageService {
       const raw = localStorage.getItem(key);
       if (!raw) return;
 
-      // 如果已经是混淆格式（v1 或 v2），跳过，避免二次混淆
+      // 已识别的 v1 / v2 混淆缓存保持原字节，避免重复包裹
       if (isObfuscated(raw)) {
         return;
       }

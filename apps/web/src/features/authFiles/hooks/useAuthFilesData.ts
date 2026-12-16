@@ -18,11 +18,14 @@ import {
 } from '@/services/api';
 import { apiClient, createScopedApiRequestConfig } from '@/services/api/client';
 import { useNotificationStore } from '@/stores';
+import { useAuthStore } from '@/stores/useAuthStore';
+import { getAccountModelExclusionPriority } from '@/features/accounts/model/accountModelRules';
 import type { AuthFileItem, AuthFilesResponse } from '@/types';
 import { formatFileSize } from '@/utils/format';
 import { MAX_AUTH_FILE_SIZE } from '@/utils/constants';
 import { downloadBlob } from '@/utils/download';
 import { parseTimestampMs } from '@/utils/timestamp';
+import { getUsageServiceErrorCode } from '@/services/api/usageService';
 import {
   buildAuthJsonFilePayloads,
   isSub2ApiAuthJsonInput,
@@ -37,8 +40,13 @@ import {
   type AuthFilePatchTarget,
 } from '@/features/authFiles/model/credentialStatus';
 import {
+  assertValidAuthFileInventoryResponse,
+  assertValidAuthFileLookupList,
   getAuthFileSourceMemberKey,
-  lookupAuthFileMutationSnapshot,
+  hasAuthFileSourceSnapshotCollision,
+  lookupAuthFileSourceSnapshot,
+  resolveAuthFileMutationSnapshot,
+  type AuthFileMutationSnapshotResult,
 } from '@/features/authFiles/model/authFileMutationSnapshot';
 import {
   clearCodexInspectionDisableOwnership,
@@ -85,6 +93,7 @@ export type UseAuthFilesDataResult = {
   selectedFiles: Set<string>;
   selectionCount: number;
   loading: boolean;
+  /** True only until the first successful list for this connection scope. */
   initialLoading: boolean;
   hasLoaded: boolean;
   error: string;
@@ -181,6 +190,8 @@ type AuthFileDeleteExecutionResult = {
   failed: Array<{ name: string; error: string }>;
 };
 
+class AuthFileMutationTargetChangedError extends Error {}
+
 type InFlightAuthFilesLoad = {
   requestID: number;
   generation: number;
@@ -189,8 +200,6 @@ type InFlightAuthFilesLoad = {
   revision: number;
   promise: Promise<AuthFileItem[] | undefined>;
 };
-
-class AuthFileMutationTargetChangedError extends Error {}
 
 const authFileSourceMembershipMatches = (
   expectedMembers: AuthFileItem[],
@@ -300,7 +309,7 @@ const verifyPluginSourceDeleteFallback = async (
   requestScope?: AuthFilesApiRequestScope
 ): Promise<void> => {
   const response = requestScope ? await authFilesApi.list(requestScope) : await authFilesApi.list();
-  const freshFiles = Array.isArray(response.files) ? response.files : [];
+  const freshFiles = assertValidAuthFileInventoryResponse(response);
   const freshMembers = getAuthFileSourceMembers(freshFiles, snapshot.name);
   const freshSelector = resolveVerifiedAuthFileDeleteSelector(freshFiles, snapshot);
   const physicalSelectorCollides = freshFiles.some(
@@ -325,7 +334,7 @@ const deleteVerifiedAuthFileSnapshots = async (
       const response = requestScope
         ? await authFilesApi.list(requestScope)
         : await authFilesApi.list();
-      const freshFiles = Array.isArray(response.files) ? response.files : [];
+      const freshFiles = assertValidAuthFileInventoryResponse(response);
       const selector = resolveVerifiedAuthFileDeleteSelector(freshFiles, snapshot);
       if (!selector) {
         result.failed.push({ name: snapshot.name, error: targetChangedError });
@@ -569,10 +578,15 @@ const verifyPluginSourceStatusFallback = async (
   if (readFreshMutationSnapshot) {
     freshFiles = await readFreshMutationSnapshot();
   } else {
-    const response = requestScope
-      ? await authFilesApi.list(requestScope)
-      : await authFilesApi.list();
-    freshFiles = Array.isArray(response.files) ? response.files : [];
+    const response =
+      typeof authFilesApi.listStrict === 'function'
+        ? requestScope
+          ? await authFilesApi.listStrict(requestScope)
+          : await authFilesApi.listStrict()
+        : requestScope
+          ? await authFilesApi.list(requestScope)
+          : await authFilesApi.list();
+    freshFiles = assertValidAuthFileInventoryResponse(response);
   }
   const freshMembers = getAuthFileSourceMembers(freshFiles, physicalName);
   const resolution = resolveAuthFileStatusMutationTarget(freshFiles, target);
@@ -683,6 +697,169 @@ const appendUploadFileNameSuffix = (fileName: string, suffix: number) => {
   return `${baseName}-${suffix}.json`;
 };
 
+class CredentialExclusionLockedError extends Error {
+  readonly fileNames: string[];
+
+  constructor(fileNames: string[]) {
+    super(`Credential model exclusions are locked for: ${fileNames.join(', ')}`);
+    this.name = 'CredentialExclusionLockedError';
+    this.fileNames = fileNames;
+  }
+}
+
+// Raw JSON import can overwrite a credential without going through the configuration editor,
+// so the effective exclusion list has to be resolved exactly like CPA does it.
+const CPA_EXCLUSION_KEYS = ['excluded_models', 'excluded-models'] as const;
+// `excludedModels` is not a CPA metadata key, but the web client can still patch or delete it.
+const CREDENTIAL_EXCLUSION_PATCH_FIELDS = [...CPA_EXCLUSION_KEYS, 'excludedModels'] as const;
+
+// CPA reads `excluded_models` first and only falls back to the legacy `excluded-models` alias when
+// the canonical key is absent, so a present-but-empty canonical key really means "no exclusions".
+const readCpaExclusionList = (record: Record<string, unknown>): string[] | null => {
+  for (const key of CPA_EXCLUSION_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(record, key)) continue;
+    const value = record[key];
+    if (value === undefined || value === null) continue;
+    // CPA only understands a list of model names; anything else cannot be compared safely.
+    if (!Array.isArray(value) || value.some((entry) => typeof entry !== 'string')) return null;
+  }
+  const effectiveKey = CPA_EXCLUSION_KEYS.find((key) =>
+    Object.prototype.hasOwnProperty.call(record, key)
+  );
+  const effective = effectiveKey ? record[effectiveKey] : null;
+  if (!Array.isArray(effective)) return [];
+  return effective.filter((entry): entry is string => typeof entry === 'string').sort();
+};
+
+const buildCredentialIdentityTuple = (record: Record<string, unknown>) => {
+  const nested = record.fields;
+  const fields = nested && typeof nested === 'object' ? (nested as Record<string, unknown>) : {};
+  const pick = (...values: unknown[]) => {
+    for (const value of values) {
+      if (value === undefined || value === null) continue;
+      const text = String(value).trim();
+      if (text) return text;
+    }
+    return '';
+  };
+  return [
+    pick(record.type, record.provider),
+    pick(record.auth_index, record.authIndex, fields['auth-index']),
+    pick(record.id),
+    pick(record.account_id, record.chatgpt_account_id),
+    pick(record.email, record.account),
+  ].join('|');
+};
+
+const buildCredentialExclusionSignature = (value: unknown): string | null => {
+  if (Array.isArray(value)) {
+    const entries: string[] = [];
+    // Positional comparison: reordering records or swapping identities across them changes
+    // which account owns which exclusion, so the order must survive.
+    for (const record of value) {
+      if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
+      const fields = record as Record<string, unknown>;
+      const exclusions = readCpaExclusionList(fields);
+      if (exclusions === null) return null;
+      entries.push(`${buildCredentialIdentityTuple(fields)}=${exclusions.join('\u0000')}`);
+    }
+    return `array:${entries.join('|')}`;
+  }
+  // A single credential compares only its exclusion list: renaming or re-identifying it does
+  // not move any exclusion to another account.
+  if (!value || typeof value !== 'object') return null;
+  const exclusions = readCpaExclusionList(value as Record<string, unknown>);
+  return exclusions === null ? null : `object:${exclusions.join('\u0000')}`;
+};
+
+const isWritableAuthFileName = (fileName: string) =>
+  fileName.length > 0 && !/[\\/]/.test(fileName) && !fileName.startsWith('.');
+
+const readApiErrorStatus = (error: unknown): number | undefined => {
+  if (error === null || typeof error !== 'object' || !('status' in error)) return undefined;
+  const status = error.status;
+  return typeof status === 'number' ? status : undefined;
+};
+
+type StoredAuthFileProbe =
+  | { kind: 'found'; text: string }
+  | { kind: 'missing' }
+  | { kind: 'failed' };
+
+const probeStoredAuthFile = async (
+  fileName: string,
+  scope: Parameters<typeof authFilesApi.downloadText>[1]
+): Promise<StoredAuthFileProbe> => {
+  try {
+    const text = scope
+      ? await authFilesApi.downloadText(fileName, scope)
+      : await authFilesApi.downloadText(fileName);
+    return { kind: 'found', text };
+  } catch (err: unknown) {
+    return readApiErrorStatus(err) === 404 ? { kind: 'missing' } : { kind: 'failed' };
+  }
+};
+
+const matchesStoredCredentialExclusions = (
+  text: string,
+  incomingValue: unknown,
+  incomingSignature: string | null
+): boolean => {
+  let currentValue: unknown;
+  try {
+    currentValue = JSON.parse(text) as unknown;
+  } catch {
+    return false;
+  }
+  const currentSignature = buildCredentialExclusionSignature(currentValue);
+  return (
+    Array.isArray(currentValue) === Array.isArray(incomingValue) &&
+    currentSignature !== null &&
+    incomingSignature !== null &&
+    currentSignature === incomingSignature
+  );
+};
+
+type ExistingAuthFileNames = {
+  // Every physical name exactly as reported, so two names differing only by case stay separate.
+  exactNames: Set<string>;
+  // Case-folded alias index; only used to find candidates, never to pick the probe target.
+  byLowerName: Map<string, string[]>;
+};
+
+const collectExistingAuthFileNames = async (
+  files: AuthFileItem[],
+  scope: Parameters<typeof authFilesApi.list>[0]
+): Promise<ExistingAuthFileNames | null> => {
+  const exactNames = new Set<string>();
+  const byLowerName = new Map<string, string[]>();
+  const remember = (file: { name?: unknown } | null | undefined) => {
+    if (typeof file?.name !== 'string' || !file.name.trim()) return;
+    if (exactNames.has(file.name)) return;
+    exactNames.add(file.name);
+    const variants = byLowerName.get(file.name.toLowerCase());
+    if (variants) variants.push(file.name);
+    else byLowerName.set(file.name.toLowerCase(), [file.name]);
+  };
+  files.forEach(remember);
+  try {
+    const response = scope ? await authFilesApi.list(scope) : await authFilesApi.list();
+    assertValidAuthFileInventoryResponse(response).forEach(remember);
+    return { exactNames, byLowerName };
+  } catch {
+    // Without a server list a new file cannot be told apart from an overwrite.
+    return null;
+  }
+};
+
+const readUploadedJsonValue = async (file: File): Promise<unknown> => {
+  try {
+    return JSON.parse(await file.text()) as unknown;
+  } catch {
+    return null;
+  }
+};
+
 const hasAuthFileUploadFailureStatus = (status: string) => {
   const normalizedStatus = status.trim().toLowerCase();
   return (
@@ -770,6 +947,7 @@ type UseAuthFilesDataOptions = {
 export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuthFilesDataResult {
   const { t } = useTranslation();
   const { showNotification, showConfirmation } = useNotificationStore();
+  const serverVersion = useAuthStore((state) => state.serverVersion);
   const connectionFingerprint = options.connectionFingerprint?.trim() ?? '';
   const requestScope = options.requestScope;
   const onCredentialMutation = options.onCredentialMutation;
@@ -797,6 +975,7 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
   const loadFilesRequestRef = useRef(0);
   const visibleLoadFilesRequestRef = useRef(0);
   const inFlightLoadFilesRef = useRef<InFlightAuthFilesLoad | null>(null);
+  const filesRef = useRef<AuthFileItem[]>([]);
   const filesRevisionRef = useRef(0);
   const batchStatusPendingRef = useRef<number | null>(null);
   const statusMutationPendingRef = useRef<Map<string, number>>(new Map());
@@ -806,8 +985,27 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
   const selectionCount = selectedFiles.size;
   const commitFiles = useCallback((next: SetStateAction<AuthFileItem[]>) => {
     filesRevisionRef.current += 1;
-    setFiles(next);
+    const nextFiles = typeof next === 'function' ? next(filesRef.current) : next;
+    filesRef.current = nextFiles;
+    setFiles(nextFiles);
   }, []);
+  const lookupFiles = useCallback(
+    (target: AuthFileLookupTarget) =>
+      requestScope ? authFilesApi.lookup(target, requestScope) : authFilesApi.lookup(target),
+    [requestScope]
+  );
+  const listFullInventoryStrict = useCallback(async (): Promise<AuthFilesResponse> => {
+    const response =
+      typeof authFilesApi.listStrict === 'function'
+        ? requestScope
+          ? await authFilesApi.listStrict(requestScope)
+          : await authFilesApi.listStrict()
+        : requestScope
+          ? await authFilesApi.list(requestScope)
+          : await authFilesApi.list();
+    assertValidAuthFileInventoryResponse(response);
+    return response;
+  }, [requestScope]);
 
   useLayoutEffect(() => {
     const batchDeleteOperations = batchDeleteOperationsRef.current;
@@ -1058,7 +1256,7 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
               return;
             }
           }
-          const nextFiles = Array.isArray(data?.files) ? data.files : [];
+          const nextFiles = assertValidAuthFileInventoryResponse(data);
           commitFiles(nextFiles);
           setHasLoaded(true);
           if (silent) setError('');
@@ -1068,7 +1266,14 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
             if (throwOnError) throw err;
             return;
           }
-          const errorMessage = err instanceof Error ? err.message : t('notification.refresh_failed');
+          const usageServiceCode = getUsageServiceErrorCode(err);
+          const errorMessage = usageServiceCode
+            ? t(`usage_service_errors.${usageServiceCode}`, {
+                defaultValue: t('usage_service_errors.request_failed'),
+              })
+            : err instanceof Error
+              ? err.message
+              : t('notification.refresh_failed');
           if (!silent) {
             setError(errorMessage);
           }
@@ -1102,6 +1307,112 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
   const handleUploadClick = useCallback(() => {
     fileInputRef.current?.click();
   }, []);
+
+  // Raw JSON paste and file upload bypass the configuration editor, so an unrecognized CPA
+  // version must be blocked here before an existing credential's exclusions are overwritten.
+  const assertCredentialExclusionsWritable = useCallback(
+    async (incoming: { fileName: string; value: unknown }[]) => {
+      if (getAccountModelExclusionPriority(serverVersion) !== 'unknown' || incoming.length === 0) {
+        return;
+      }
+
+      const existingFileNames = await collectExistingAuthFileNames(files, requestScope);
+
+      const changedFileNames: string[] = [];
+      const batchSignatures = new Map<string, string | null>();
+      const foldedBatchSignatures = new Map<
+        string,
+        { signature: string | null; confirmedDistinct: boolean }
+      >();
+      const probeCache = new Map<string, StoredAuthFileProbe>();
+      const probeAuthFileOnce = async (probeTarget: string) => {
+        const cached = probeCache.get(probeTarget);
+        if (cached) return cached;
+        const probe = await probeStoredAuthFile(probeTarget, requestScope);
+        probeCache.set(probeTarget, probe);
+        return probe;
+      };
+
+      for (const item of incoming) {
+        const fileName = item.fileName.trim();
+        const normalizedName = fileName.toLowerCase();
+        const incomingSignature = buildCredentialExclusionSignature(item.value);
+
+        // Two entries of one batch writing the same name would race each other.
+        if (batchSignatures.has(fileName)) {
+          if (batchSignatures.get(fileName) !== incomingSignature) {
+            changedFileNames.push(fileName);
+          }
+          continue;
+        }
+        batchSignatures.set(fileName, incomingSignature);
+
+        if (!isWritableAuthFileName(fileName)) {
+          changedFileNames.push(fileName || item.fileName);
+          continue;
+        }
+
+        // The exact name is the physical file the upload rewrites, so its own probe decides and a
+        // sibling credential never has to match. Case variants only matter while existence is
+        // ambiguous, because the backend may resolve them to that same file.
+        const exactProbe = await probeAuthFileOnce(fileName);
+        let rejected = false;
+        let confirmedDistinct = false;
+        if (exactProbe.kind === 'failed') {
+          rejected = true;
+        } else if (exactProbe.kind === 'found') {
+          rejected = !matchesStoredCredentialExclusions(
+            exactProbe.text,
+            item.value,
+            incomingSignature
+          );
+          // A listed exact name whose download succeeded cannot be an alias of another listing.
+          confirmedDistinct = !rejected && existingFileNames?.exactNames.has(fileName) === true;
+        } else if (existingFileNames === null || existingFileNames.exactNames.has(fileName)) {
+          // The listing claims the file exists, so a 404 is an inconsistency, not a new file.
+          rejected = true;
+        } else {
+          // The exact name is free, but a listed case variant may still be the same file on a
+          // case-insensitive backend: every variant has to exist with matching exclusions.
+          for (const variant of existingFileNames.byLowerName.get(normalizedName) ?? []) {
+            if (variant === fileName) continue;
+            const variantProbe = await probeAuthFileOnce(variant);
+            if (
+              variantProbe.kind !== 'found' ||
+              !matchesStoredCredentialExclusions(variantProbe.text, item.value, incomingSignature)
+            ) {
+              rejected = true;
+              break;
+            }
+          }
+        }
+
+        // Two names that fold together may be one file, so the batch cannot leave them with
+        // different contents unless both were proven to be distinct existing physical files.
+        const foldedEntry = foldedBatchSignatures.get(normalizedName);
+        if (
+          !rejected &&
+          foldedEntry !== undefined &&
+          foldedEntry.signature !== incomingSignature &&
+          !(foldedEntry.confirmedDistinct && confirmedDistinct)
+        ) {
+          rejected = true;
+        }
+        if (!rejected) {
+          foldedBatchSignatures.set(normalizedName, {
+            signature: incomingSignature,
+            confirmedDistinct,
+          });
+        }
+        if (rejected) changedFileNames.push(fileName);
+      }
+
+      if (changedFileNames.length > 0) {
+        throw new CredentialExclusionLockedError(changedFileNames);
+      }
+    },
+    [files, requestScope, serverVersion]
+  );
 
   const handleFileChange = useCallback(
     async (event: ChangeEvent<HTMLInputElement>) => {
@@ -1149,6 +1460,16 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
       try {
         const prepared = await prepareAuthFilesForUpload(validFiles);
         if (!isCurrentOperation()) return;
+        await assertCredentialExclusionsWritable(
+          await Promise.all(
+            prepared.files.map(async (file) => ({
+              fileName: file.name,
+              value: await readUploadedJsonValue(file),
+            }))
+          )
+        );
+        // The guard awaits list()/downloadText(), so a connection switch must abort before writing.
+        if (!isCurrentOperation()) return;
         const result =
           prepared.files.length > 0
             ? requestScope
@@ -1186,7 +1507,14 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
         }
       } catch (err: unknown) {
         if (!isCurrentOperation()) return;
-        const errorMessage = err instanceof Error ? err.message : 'Unknown error';
+        const errorMessage =
+          err instanceof CredentialExclusionLockedError
+            ? t('auth_files.upload_error_exclusions_locked', {
+                names: err.fileNames.join(', '),
+              })
+            : err instanceof Error
+              ? err.message
+              : 'Unknown error';
         showNotification(`${t('notification.upload_failed')}: ${errorMessage}`, 'error');
       } finally {
         if (uploadOperationRef.current === operationToken) {
@@ -1197,6 +1525,7 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
       }
     },
     [
+      assertCredentialExclusionsWritable,
       clearInspectionOwnershipForFile,
       loadFiles,
       notifySourceFilesChanged,
@@ -1220,8 +1549,24 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
       authJsonPasteSavingRef.current = true;
       setAuthJsonPasteSaving(true);
       try {
-        const payloads = buildPastedAuthJsonPayloads(type, fileName, jsonText);
+        const payloads = buildPastedAuthJsonPayloads(type, fileName.trim(), jsonText);
         const savedFileNames = payloads.map((payload) => payload.fileName);
+        try {
+          await assertCredentialExclusionsWritable(
+            payloads.map((payload) => ({ fileName: payload.fileName, value: payload.authJson }))
+          );
+        } catch (guardError: unknown) {
+          if (guardError instanceof CredentialExclusionLockedError) {
+            throw new Error(
+              t('auth_files.paste_error_exclusions_locked', {
+                names: guardError.fileNames.join(', '),
+              })
+            );
+          }
+          throw guardError;
+        }
+        // The guard awaits list()/downloadText(), so a connection switch must abort before writing.
+        if (!isCurrentOperation()) return [];
         if (payloads.length === 1) {
           try {
             if (requestScope) {
@@ -1329,6 +1674,7 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
       }
     },
     [
+      assertCredentialExclusionsWritable,
       clearInspectionOwnershipForFile,
       loadFiles,
       notifySourceFilesChanged,
@@ -1456,26 +1802,50 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
       setCredentialRefreshing((prev) => ({ ...prev, [operationKey]: true }));
 
       try {
-        const lookupFiles = (target: AuthFileLookupTarget) =>
-          requestScope ? authFilesApi.lookup(target, requestScope) : authFilesApi.lookup(target);
         const physicalName = readAuthFileStatusPhysicalName(item);
         if (!physicalName) {
           throw new AuthFileMutationTargetChangedError(
             t('auth_files.status_mutation_scope_ambiguous', { name: item.name })
           );
         }
-        const lookupSourceAndIdentity = (expectedFile: AuthFileItem) =>
-          lookupAuthFileMutationSnapshot(getAuthFilePatchTarget(expectedFile), lookupFiles);
-        const currentFiles = await lookupSourceAndIdentity(item);
+        const lookupSourceAndIdentity = (
+          expectedFile: AuthFileItem,
+          options: {
+            allowIdentityOnlyMatch?: boolean;
+            listFullInventory?: () => Promise<AuthFilesResponse>;
+          } = {}
+        ) =>
+          resolveAuthFileMutationSnapshot(getAuthFilePatchTarget(expectedFile), lookupFiles, {
+            listFullInventory: options.listFullInventory,
+            localSourceMembers: getAuthFileSourceMembers(filesRef.current, physicalName),
+            hasLocalTarget: true,
+            allowIdentityOnlyMatch: options.allowIdentityOnlyMatch === true,
+          });
+        const preflightRevision = filesRevisionRef.current;
+        const preflightSnapshot = await lookupSourceAndIdentity(item, {
+          listFullInventory: listFullInventoryStrict,
+        });
+        if (credentialRefreshGenerationRef.current !== generation) return;
+        const currentFiles = preflightSnapshot.files;
         const resolution = resolveAuthFileStatusMutationTarget(
           currentFiles,
           getAuthFilePatchTarget(item)
         );
         if (
+          preflightSnapshot.hasCollision ||
           !resolution.target ||
           resolution.failure !== null ||
           resolution.scope !== 'credential'
         ) {
+          if (
+            preflightSnapshot.confirmedAbsent &&
+            preflightSnapshot.canReplaceLocalSource &&
+            filesRevisionRef.current === preflightRevision
+          ) {
+            commitFiles((previousFiles) =>
+              replaceAuthFileSourceSnapshot(previousFiles, physicalName, currentFiles)
+            );
+          }
           throw new AuthFileMutationTargetChangedError(
             t('auth_files.status_mutation_scope_ambiguous', { name: item.name })
           );
@@ -1484,9 +1854,14 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
         const currentTarget = getAuthFilePatchTarget(currentFile);
         const baselineTimestamp = readCredentialRefreshTimestamp(currentFile);
         const baselinePlanType = readCredentialPlanType(currentFile);
-        commitFiles((previousFiles) =>
-          replaceAuthFileSourceSnapshot(previousFiles, physicalName, currentFiles)
-        );
+        if (
+          preflightSnapshot.canReplaceLocalSource &&
+          filesRevisionRef.current === preflightRevision
+        ) {
+          commitFiles((previousFiles) =>
+            replaceAuthFileSourceSnapshot(previousFiles, physicalName, currentFiles)
+          );
+        }
 
         const requestedAtMs = await waitForCredentialRefreshTimestampTick(baselineTimestamp);
         if (credentialRefreshGenerationRef.current !== generation) return;
@@ -1503,13 +1878,74 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
         } else {
           await authFilesApi.requestCredentialRefresh(currentTarget, sourceIdentities);
         }
+        if (credentialRefreshGenerationRef.current !== generation) return;
+
         const currentRuntimeId = readAuthFileStatusRuntimeId(currentFile);
         const pollAuthIndex = normalizePatchTargetAuthIndex(currentTarget.authIndex);
         const pollTarget =
           pollAuthIndex !== null
             ? { name: physicalName, authIndex: pollAuthIndex }
             : { name: currentRuntimeId || physicalName };
-        let latestSourceFiles: AuthFileItem[] | null = null;
+        const pollState: {
+          latestSourceSnapshot: { files: AuthFileItem[]; revision: number } | null;
+          fullFallbackConsumed: boolean;
+        } = {
+          latestSourceSnapshot: null,
+          fullFallbackConsumed: false,
+        };
+
+        const recordLatestSourceSnapshot = (
+          observedFiles: AuthFileItem[],
+          readRevision: number
+        ) => {
+          if (filesRevisionRef.current === readRevision) {
+            pollState.latestSourceSnapshot = { files: observedFiles, revision: readRevision };
+          }
+        };
+
+        const consumePollFullInventoryStrict = async (): Promise<AuthFilesResponse> => {
+          if (pollState.fullFallbackConsumed) {
+            throw new Error('Poll full inventory fallback budget exhausted');
+          }
+          pollState.fullFallbackConsumed = true;
+          return listFullInventoryStrict();
+        };
+        const getPollFullInventoryFallback = () =>
+          pollState.fullFallbackConsumed ? undefined : consumePollFullInventoryStrict;
+
+        const readPollFullListFallback =
+          async (): Promise<AuthFileMutationSnapshotResult | null> => {
+            const pollFallback = getPollFullInventoryFallback();
+            if (!pollFallback) {
+              throw new Error('Poll full inventory fallback budget exhausted');
+            }
+            const fullFiles = assertValidAuthFileInventoryResponse(await pollFallback());
+            if (credentialRefreshGenerationRef.current !== generation) return null;
+            const hasCollision = hasAuthFileSourceSnapshotCollision(
+              fullFiles,
+              physicalName,
+              currentTarget,
+              true
+            );
+            if (hasCollision) {
+              return {
+                files: fullFiles,
+                source: 'full-fallback',
+                usedFullFallback: true,
+                hasCollision: true,
+                confirmedAbsent: false,
+                canReplaceLocalSource: false,
+              };
+            }
+            return {
+              files: fullFiles,
+              source: 'full-fallback',
+              usedFullFallback: true,
+              hasCollision: false,
+              confirmedAbsent: getAuthFileSourceMembers(fullFiles, physicalName).length === 0,
+              canReplaceLocalSource: true,
+            };
+          };
 
         for (let attempt = 0; attempt < CREDENTIAL_REFRESH_POLL_ATTEMPTS; attempt += 1) {
           if (attempt > 0) {
@@ -1519,11 +1955,59 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
 
           try {
             const sourceRead = attempt === CREDENTIAL_REFRESH_POLL_ATTEMPTS - 1;
-            const observedFiles = sourceRead
-              ? await lookupSourceAndIdentity(currentFile)
-              : await lookupFiles(pollTarget);
-            if (credentialRefreshGenerationRef.current !== generation) return;
-            if (sourceRead) latestSourceFiles = observedFiles;
+            let observedFiles: AuthFileItem[];
+            let verifiedSnapshot: AuthFileMutationSnapshotResult | null = null;
+            let verifiedSnapshotReadRevision: number | null = null;
+            if (sourceRead) {
+              const readRevision = filesRevisionRef.current;
+              verifiedSnapshot = await lookupSourceAndIdentity(currentFile, {
+                allowIdentityOnlyMatch: true,
+                listFullInventory: getPollFullInventoryFallback(),
+              });
+              if (credentialRefreshGenerationRef.current !== generation) return;
+              if (verifiedSnapshot.hasCollision || !verifiedSnapshot.canReplaceLocalSource) {
+                continue;
+              }
+              observedFiles = verifiedSnapshot.files;
+              verifiedSnapshotReadRevision = readRevision;
+              recordLatestSourceSnapshot(observedFiles, readRevision);
+            } else {
+              try {
+                observedFiles = assertValidAuthFileLookupList(await lookupFiles(pollTarget));
+              } catch (pollError: unknown) {
+                if (credentialRefreshGenerationRef.current !== generation) return;
+                if (pollState.fullFallbackConsumed) throw pollError;
+                const readRevision = filesRevisionRef.current;
+                verifiedSnapshot = await readPollFullListFallback();
+                if (!verifiedSnapshot) return;
+                if (verifiedSnapshot.hasCollision || !verifiedSnapshot.canReplaceLocalSource) {
+                  continue;
+                }
+                observedFiles = verifiedSnapshot.files;
+                verifiedSnapshotReadRevision = readRevision;
+                recordLatestSourceSnapshot(observedFiles, readRevision);
+              }
+              if (credentialRefreshGenerationRef.current !== generation) return;
+              if (!verifiedSnapshot && observedFiles.length === 0 && !pollState.fullFallbackConsumed) {
+                const readRevision = filesRevisionRef.current;
+                verifiedSnapshot = await readPollFullListFallback();
+                if (!verifiedSnapshot) return;
+                if (verifiedSnapshot.hasCollision || !verifiedSnapshot.canReplaceLocalSource) {
+                  continue;
+                }
+                observedFiles = verifiedSnapshot.files;
+                verifiedSnapshotReadRevision = readRevision;
+                recordLatestSourceSnapshot(observedFiles, readRevision);
+              }
+              if (
+                verifiedSnapshot?.confirmedAbsent &&
+                verifiedSnapshotReadRevision !== null &&
+                filesRevisionRef.current === verifiedSnapshotReadRevision
+              ) {
+                break;
+              }
+            }
+
             const refreshedTarget = findCredentialRefreshTarget(observedFiles, currentFile);
             if (
               refreshedTarget &&
@@ -1534,12 +2018,46 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
                 requestedAtMs
               )
             ) {
-              const verifiedSourceFiles = sourceRead
-                ? observedFiles
-                : await lookupSourceAndIdentity(currentFile);
-              if (credentialRefreshGenerationRef.current !== generation) return;
-              latestSourceFiles = verifiedSourceFiles;
-              const verifiedTarget = findCredentialRefreshTarget(verifiedSourceFiles, currentFile);
+              let finalSnapshot: AuthFileMutationSnapshotResult;
+              let finalReadRevision: number;
+              if (verifiedSnapshot && verifiedSnapshotReadRevision !== null) {
+                finalSnapshot = verifiedSnapshot;
+                finalReadRevision = verifiedSnapshotReadRevision;
+              } else {
+                finalReadRevision = filesRevisionRef.current;
+                finalSnapshot = await lookupSourceAndIdentity(currentFile, {
+                  allowIdentityOnlyMatch: true,
+                  listFullInventory: getPollFullInventoryFallback(),
+                });
+                if (credentialRefreshGenerationRef.current !== generation) return;
+              }
+
+              let didRevisionRetry = false;
+              if (filesRevisionRef.current !== finalReadRevision) {
+                didRevisionRetry = true;
+                finalReadRevision = filesRevisionRef.current;
+                try {
+                  finalSnapshot = await lookupSourceAndIdentity(currentFile, {
+                    allowIdentityOnlyMatch: true,
+                    listFullInventory: getPollFullInventoryFallback(),
+                  });
+                } catch {
+                  if (credentialRefreshGenerationRef.current !== generation) return;
+                  break;
+                }
+                if (credentialRefreshGenerationRef.current !== generation) return;
+              }
+
+              if (filesRevisionRef.current !== finalReadRevision) {
+                break;
+              }
+
+              if (finalSnapshot.hasCollision || !finalSnapshot.canReplaceLocalSource) {
+                if (didRevisionRetry) break;
+                continue;
+              }
+
+              const verifiedTarget = findCredentialRefreshTarget(finalSnapshot.files, currentFile);
               if (
                 !verifiedTarget ||
                 !hasCredentialRefreshCompleted(
@@ -1549,14 +2067,25 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
                   requestedAtMs
                 )
               ) {
+                if (didRevisionRetry) break;
+                recordLatestSourceSnapshot(finalSnapshot.files, finalReadRevision);
                 continue;
               }
+
+              if (
+                credentialRefreshGenerationRef.current !== generation ||
+                filesRevisionRef.current !== finalReadRevision
+              ) {
+                break;
+              }
+
+              recordLatestSourceSnapshot(finalSnapshot.files, finalReadRevision);
               notifyCredentialSelectionChanged('credential-refreshed', [
                 getAuthFileSelectionKey(currentFile),
                 getAuthFileSelectionKey(verifiedTarget),
               ]);
               commitFiles((previousFiles) =>
-                replaceAuthFileSourceSnapshot(previousFiles, physicalName, verifiedSourceFiles)
+                replaceAuthFileSourceSnapshot(previousFiles, physicalName, finalSnapshot.files)
               );
               showNotification(
                 t('auth_files.credential_refresh_completed', { name: item.name }),
@@ -1565,14 +2094,19 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
               return;
             }
           } catch {
+            if (credentialRefreshGenerationRef.current !== generation) return;
             // CPA accepted the refresh request; transient status polling failures can retry.
           }
         }
 
         if (credentialRefreshGenerationRef.current !== generation) return;
-        if (latestSourceFiles) {
+        if (
+          pollState.latestSourceSnapshot !== null &&
+          filesRevisionRef.current === pollState.latestSourceSnapshot.revision
+        ) {
+          const snapshotFiles = pollState.latestSourceSnapshot.files;
           commitFiles((previousFiles) =>
-            replaceAuthFileSourceSnapshot(previousFiles, physicalName, latestSourceFiles)
+            replaceAuthFileSourceSnapshot(previousFiles, physicalName, snapshotFiles)
           );
         }
         showNotification(
@@ -1600,7 +2134,15 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
         }
       }
     },
-    [commitFiles, notifyCredentialSelectionChanged, requestScope, showNotification, t]
+    [
+      commitFiles,
+      listFullInventoryStrict,
+      lookupFiles,
+      notifyCredentialSelectionChanged,
+      requestScope,
+      showNotification,
+      t,
+    ]
   );
 
   const batchSetStatus = useCallback(
@@ -1614,7 +2156,9 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
       const nextDisabled = !enabled;
       const lockedKeys = new Set<string>();
       normalizedTargets.forEach((target) => {
-        getAuthFileStatusMutationLockKeys(files, target).forEach((key) => lockedKeys.add(key));
+        getAuthFileStatusMutationLockKeys(filesRef.current, target).forEach((key) =>
+          lockedKeys.add(key)
+        );
       });
       if (
         authFileStatusMutationLockSetsOverlap(
@@ -1630,11 +2174,12 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
 
       try {
         const singleTarget = normalizedTargets.length === 1 ? normalizedTargets[0] : null;
-        const lookupFiles = (target: AuthFileLookupTarget) =>
-          requestScope ? authFilesApi.lookup(target, requestScope) : authFilesApi.lookup(target);
-        const readFreshMutationSnapshot = singleTarget
+        const readFreshMutationSnapshotResult = singleTarget
           ? async () => {
-              const snapshot = await lookupAuthFileMutationSnapshot(singleTarget, lookupFiles);
+              const snapshot = await resolveAuthFileMutationSnapshot(singleTarget, lookupFiles, {
+                listFullInventory: listFullInventoryStrict,
+                localSourceMembers: getAuthFileSourceMembers(filesRef.current, singleTarget.name),
+              });
               if (authFilesOperationGenerationRef.current !== generation) {
                 throw new AuthFileMutationTargetChangedError(
                   t('auth_files.status_mutation_scope_ambiguous', { name: singleTarget.name })
@@ -1643,22 +2188,32 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
               return snapshot;
             }
           : undefined;
+        const readFreshMutationSnapshot = readFreshMutationSnapshotResult
+          ? async () => (await readFreshMutationSnapshotResult()).files
+          : undefined;
         let currentFiles: AuthFileItem[];
-        if (readFreshMutationSnapshot) {
-          currentFiles = await readFreshMutationSnapshot();
+        let canReplaceSingleTargetSource = false;
+        let singleTargetHasCollision = false;
+        if (readFreshMutationSnapshotResult) {
+          const snapshot = await readFreshMutationSnapshotResult();
+          currentFiles = snapshot.files;
+          singleTargetHasCollision = snapshot.hasCollision;
+          canReplaceSingleTargetSource = snapshot.canReplaceLocalSource && !snapshot.hasCollision;
         } else {
-          const response = requestScope
-            ? await authFilesApi.list(requestScope)
-            : await authFilesApi.list();
-          currentFiles = Array.isArray(response.files) ? response.files : [];
+          const response = await listFullInventoryStrict();
+          currentFiles = assertValidAuthFileInventoryResponse(response);
         }
         if (authFilesOperationGenerationRef.current !== generation) return;
         if (filesRevisionRef.current === filesRevision) {
-          commitFiles((previousFiles) =>
-            singleTarget
-              ? replaceAuthFileSourceSnapshot(previousFiles, singleTarget.name, currentFiles)
-              : currentFiles
-          );
+          if (singleTarget) {
+            if (canReplaceSingleTargetSource) {
+              commitFiles((previousFiles) =>
+                replaceAuthFileSourceSnapshot(previousFiles, singleTarget.name, currentFiles)
+              );
+            }
+          } else {
+            commitFiles(currentFiles);
+          }
         }
 
         type ResolvedStatusEntry = {
@@ -1676,7 +2231,7 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
         normalizedTargets.forEach((target) => {
           const resolution = resolveAuthFileStatusMutationTarget(currentFiles, target);
           const file = resolution.target;
-          if (resolution.failure === 'ambiguous') {
+          if (singleTargetHasCollision || resolution.failure === 'ambiguous') {
             needsReviewCount++;
             return;
           }
@@ -1901,11 +2456,29 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
             // replace files, so discard stale reads and retry at most once.
             for (let attempt = 0; attempt < 2; attempt += 1) {
               const revision = filesRevisionRef.current;
-              const sourceFiles = await lookupFiles({ name: singleTarget.name });
+              const localSourceMembers = getAuthFileSourceMembers(
+                filesRef.current,
+                singleTarget.name
+              );
+              const snapshot = await lookupAuthFileSourceSnapshot(singleTarget.name, lookupFiles, {
+                listFullInventory: listFullInventoryStrict,
+                localSourceMembers,
+                target: singleTarget,
+              });
               if (authFilesOperationGenerationRef.current !== generation) return;
               if (filesRevisionRef.current === revision) {
+                if (snapshot.hasCollision || !snapshot.canReplaceLocalSource) {
+                  showNotification(
+                    `${t('notification.refresh_failed')}: ${t(
+                      'auth_files.status_mutation_scope_ambiguous',
+                      { name: singleTarget.name }
+                    )}`,
+                    'warning'
+                  );
+                  break;
+                }
                 commitFiles((previousFiles) =>
-                  replaceAuthFileSourceSnapshot(previousFiles, singleTarget.name, sourceFiles)
+                  replaceAuthFileSourceSnapshot(previousFiles, singleTarget.name, snapshot.files)
                 );
                 break;
               }
@@ -1943,7 +2516,8 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
       clearInspectionOwnershipForIdentity,
       commitFiles,
       deselectAll,
-      files,
+      listFullInventoryStrict,
+      lookupFiles,
       notifyCredentialSelectionChanged,
       requestScope,
       showNotification,
@@ -1963,6 +2537,14 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
       const normalizedTargets = normalizeBatchPatchTargets(targets);
       if (normalizedTargets.length === 0) return null;
       if (Object.keys(fields).length === 0) return null;
+      // Same lock as the raw JSON import: an unrecognized version cannot merge exclusions.
+      if (
+        getAccountModelExclusionPriority(serverVersion) === 'unknown' &&
+        CREDENTIAL_EXCLUSION_PATCH_FIELDS.some((field) => field in fields)
+      ) {
+        showNotification(t('auth_files.patch_error_exclusions_locked'), 'error');
+        return null;
+      }
 
       const singleTarget = normalizedTargets.length === 1 ? normalizedTargets[0] : null;
 
@@ -1970,25 +2552,33 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
       setBatchFieldsUpdating(true);
 
       try {
-        const lookupFiles = (target: AuthFileLookupTarget) =>
-          requestScope ? authFilesApi.lookup(target, requestScope) : authFilesApi.lookup(target);
 
         let currentFiles: AuthFileItem[];
+        let canReplaceSingleTargetSource = false;
+        let singleTargetHasCollision = false;
         if (singleTarget) {
-          currentFiles = await lookupAuthFileMutationSnapshot(singleTarget, lookupFiles);
+          const snapshot = await resolveAuthFileMutationSnapshot(singleTarget, lookupFiles, {
+            listFullInventory: listFullInventoryStrict,
+            localSourceMembers: getAuthFileSourceMembers(filesRef.current, singleTarget.name),
+          });
+          currentFiles = snapshot.files;
+          singleTargetHasCollision = snapshot.hasCollision;
+          canReplaceSingleTargetSource = snapshot.canReplaceLocalSource && !snapshot.hasCollision;
         } else {
-          const response = requestScope
-            ? await authFilesApi.list(requestScope)
-            : await authFilesApi.list();
-          currentFiles = Array.isArray(response.files) ? response.files : [];
+          const response = await listFullInventoryStrict();
+          currentFiles = assertValidAuthFileInventoryResponse(response);
         }
         if (authFilesOperationGenerationRef.current !== generation) return null;
         if (filesRevisionRef.current === filesRevision) {
-          commitFiles((previousFiles) =>
-            singleTarget
-              ? replaceAuthFileSourceSnapshot(previousFiles, singleTarget.name, currentFiles)
-              : currentFiles
-          );
+          if (singleTarget) {
+            if (canReplaceSingleTargetSource) {
+              commitFiles((previousFiles) =>
+                replaceAuthFileSourceSnapshot(previousFiles, singleTarget.name, currentFiles)
+              );
+            }
+          } else {
+            commitFiles(currentFiles);
+          }
         }
 
         let success = 0;
@@ -1998,6 +2588,7 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
         normalizedTargets.forEach((target) => {
           const resolution = resolveAuthFileStatusMutationTarget(currentFiles, target);
           if (
+            singleTargetHasCollision ||
             !resolution.target ||
             resolution.failure !== null ||
             resolution.scope === 'ambiguous'
@@ -2102,11 +2693,29 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
           try {
             for (let attempt = 0; attempt < 2; attempt += 1) {
               const revision = filesRevisionRef.current;
-              const sourceFiles = await lookupFiles({ name: singleTarget.name });
+              const localSourceMembers = getAuthFileSourceMembers(
+                filesRef.current,
+                singleTarget.name
+              );
+              const snapshot = await lookupAuthFileSourceSnapshot(singleTarget.name, lookupFiles, {
+                listFullInventory: listFullInventoryStrict,
+                localSourceMembers,
+                target: singleTarget,
+              });
               if (authFilesOperationGenerationRef.current !== generation) return null;
               if (filesRevisionRef.current === revision) {
+                if (snapshot.hasCollision || !snapshot.canReplaceLocalSource) {
+                  showNotification(
+                    `${t('notification.refresh_failed')}: ${t(
+                      'auth_files.status_mutation_scope_ambiguous',
+                      { name: singleTarget.name }
+                    )}`,
+                    'warning'
+                  );
+                  break;
+                }
                 commitFiles((previousFiles) =>
-                  replaceAuthFileSourceSnapshot(previousFiles, singleTarget.name, sourceFiles)
+                  replaceAuthFileSourceSnapshot(previousFiles, singleTarget.name, snapshot.files)
                 );
                 break;
               }
@@ -2122,6 +2731,15 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
 
         deselectAll();
         return { success, failed, failedNames: Array.from(failedNames) };
+      } catch (err: unknown) {
+        if (authFilesOperationGenerationRef.current !== generation) return null;
+        const errorMessage = err instanceof Error ? err.message : t('common.unknown_error');
+        showNotification(`${t('notification.update_failed')}: ${errorMessage}`, 'error');
+        return {
+          success: 0,
+          failed: normalizedTargets.length,
+          failedNames: Array.from(new Set(normalizedTargets.map((target) => target.name))),
+        };
       } finally {
         if (batchFieldsPendingRef.current === generation) {
           batchFieldsPendingRef.current = null;
@@ -2131,7 +2749,17 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
         }
       }
     },
-    [commitFiles, deselectAll, loadFiles, requestScope, showNotification, t]
+    [
+      commitFiles,
+      deselectAll,
+      listFullInventoryStrict,
+      loadFiles,
+      lookupFiles,
+      requestScope,
+      serverVersion,
+      showNotification,
+      t,
+    ]
   );
 
   const batchDownload = useCallback(
@@ -2277,16 +2905,23 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
       if (!trimmedName) return;
 
       const generation = authFilesOperationGenerationRef.current;
-      const lookupFiles = (target: AuthFileLookupTarget) =>
-        requestScope ? authFilesApi.lookup(target, requestScope) : authFilesApi.lookup(target);
 
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const revision = filesRevisionRef.current;
-        const sourceFiles = await lookupFiles({ name: trimmedName });
+        const localSourceMembers = getAuthFileSourceMembers(filesRef.current, trimmedName);
+        const snapshot = await lookupAuthFileSourceSnapshot(trimmedName, lookupFiles, {
+          listFullInventory: listFullInventoryStrict,
+          localSourceMembers,
+        });
         if (authFilesOperationGenerationRef.current !== generation) return;
         if (filesRevisionRef.current === revision) {
+          if (snapshot.hasCollision || !snapshot.canReplaceLocalSource) {
+            throw new Error(
+              t('auth_files.status_mutation_scope_ambiguous', { name: trimmedName })
+            );
+          }
           commitFiles((previousFiles) =>
-            replaceAuthFileSourceSnapshot(previousFiles, trimmedName, sourceFiles)
+            replaceAuthFileSourceSnapshot(previousFiles, trimmedName, snapshot.files)
           );
           return;
         }
@@ -2295,7 +2930,7 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
       if (authFilesOperationGenerationRef.current !== generation) return;
       throw new Error(t('notification.refresh_failed'));
     },
-    [commitFiles, requestScope, t]
+    [commitFiles, listFullInventoryStrict, lookupFiles, t]
   );
 
   return {

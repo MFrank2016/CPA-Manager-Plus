@@ -5,7 +5,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -73,29 +75,6 @@ func TestClientPopKeepsAuthErrorsDistinct(t *testing.T) {
 	}
 }
 
-func TestClientPopPreservesCompletePrefixOnUncertainResponse(t *testing.T) {
-	for _, body := range []string{
-		`[{"model":"first"},{"model":`,
-		`[{"model":"first"},42]`,
-		`[{"model":"first"}`,
-		`[{"model":"first"}] trailing`,
-	} {
-		t.Run(body, func(t *testing.T) {
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				_, _ = w.Write([]byte(body))
-			}))
-			defer upstream.Close()
-			items, err := New(upstream.URL, "management-key").Pop(context.Background(), 10)
-			if !IsUncertainPop(err) {
-				t.Fatalf("error = %v, want uncertain POP", err)
-			}
-			if len(items) != 1 || items[0] != `{"model":"first"}` {
-				t.Fatalf("items = %#v, want exactly the verified prefix", items)
-			}
-		})
-	}
-}
-
 func TestClientPopClassifiesPrePopVsUncertainRemovalErrors(t *testing.T) {
 	// Closed local port -> TCP dial failure (pre-pop, not uncertain).
 	closedSrv := httptest.NewServer(http.NewServeMux())
@@ -146,6 +125,29 @@ func TestClientPopClassifiesPrePopVsUncertainRemovalErrors(t *testing.T) {
 	}
 }
 
+func TestClientPopPreservesCompletePrefixOnUncertainResponse(t *testing.T) {
+	for _, body := range []string{
+		`[{"model":"first"},{"model":`,
+		`[{"model":"first"},42]`,
+		`[{"model":"first"}`,
+		`[{"model":"first"}] trailing`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(body))
+			}))
+			defer upstream.Close()
+			items, err := New(upstream.URL, "management-key").Pop(context.Background(), 10)
+			if !IsUncertainPop(err) {
+				t.Fatalf("error = %v, want uncertain POP", err)
+			}
+			if len(items) != 1 || items[0] != `{"model":"first"}` {
+				t.Fatalf("items = %#v, want exactly the verified prefix", items)
+			}
+		})
+	}
+}
+
 func TestClientPopEnforcesRequestedWireEntryCount(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -170,6 +172,102 @@ func TestClientPopEnforcesRequestedWireEntryCount(t *testing.T) {
 				t.Fatalf("items = %#v, want verified prefix only", items)
 			}
 		})
+	}
+}
+
+func TestClientPopNeverAutoRetriesDestructiveGetOnReusedKeepAlive(t *testing.T) {
+	var hits atomic.Int32
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hit := hits.Add(1)
+		if hit == 2 {
+			hijacker, ok := w.(http.Hijacker)
+			if !ok {
+				http.Error(w, "hijack unsupported", http.StatusInternalServerError)
+				return
+			}
+			conn, _, err := hijacker.Hijack()
+			if err != nil {
+				return
+			}
+			_ = conn.Close()
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte("[]"))
+	}))
+	upstream.Start()
+	t.Cleanup(upstream.Close)
+
+	client := New(upstream.URL, "management-key")
+	client.HTTPClient = &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 1}}
+
+	if _, err := client.Pop(context.Background(), 1); err != nil {
+		t.Fatalf("first pop: %v", err)
+	}
+	var reused atomic.Bool
+	traceCtx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			reused.Store(info.Reused)
+		},
+	})
+	_, err := client.Pop(traceCtx, 1)
+	if !IsUncertainPop(err) {
+		t.Fatalf("second pop err = %v, want ErrUncertainPop", err)
+	}
+	if !reused.Load() {
+		t.Fatal("second pop did not reuse keep-alive HTTP/1.1 connection")
+	}
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("server hits = %d, want 2 (destructive GET must not be auto-retried)", got)
+	}
+}
+
+func TestClientPopOverHTTP2SucceedsAndNeverReplaysOnStreamReset(t *testing.T) {
+	var hits atomic.Int32
+	var protoMajor atomic.Int32
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		protoMajor.Store(int32(r.ProtoMajor))
+		hit := hits.Add(1)
+		if hit == 2 {
+			// Trigger an HTTP/2 RST_STREAM without writing response headers.
+			panic(http.ErrAbortHandler)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[{"timestamp":"2026-05-06T00:00:00Z","model":"gpt-h2"}]`))
+	}))
+	upstream.EnableHTTP2 = true
+	upstream.StartTLS()
+	t.Cleanup(upstream.Close)
+
+	client := New(upstream.URL, "management-key")
+	client.HTTPClient = upstream.Client()
+
+	items, err := client.Pop(context.Background(), 10)
+	if err != nil {
+		t.Fatalf("first HTTP/2 pop failed: %v", err)
+	}
+	if got := protoMajor.Load(); got != 2 {
+		t.Fatalf("protocol major = %d, want 2 (HTTP/2)", got)
+	}
+	if len(items) != 1 || !strings.Contains(items[0], `"model":"gpt-h2"`) {
+		t.Fatalf("HTTP/2 items = %#v, want 1 item", items)
+	}
+
+	var reused atomic.Bool
+	traceCtx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			reused.Store(info.Reused)
+		},
+	})
+	_, err = client.Pop(traceCtx, 10)
+	if !IsUncertainPop(err) {
+		t.Fatalf("HTTP/2 stream reset err = %v, want ErrUncertainPop", err)
+	}
+	if !reused.Load() {
+		t.Fatal("second HTTP/2 pop did not reuse the HTTP/2 connection")
+	}
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("HTTP/2 server hits = %d, want 2 (destructive GET must not replay on stream reset)", got)
 	}
 }
 

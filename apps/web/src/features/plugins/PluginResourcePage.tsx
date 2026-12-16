@@ -7,10 +7,7 @@ import { pluginsApi } from '@/services/api';
 import { useAuthStore, useThemeStore } from '@/stores';
 import { getErrorMessage, isRecord } from '@/utils/helpers';
 import type { PluginListResponse } from '@/types';
-import {
-  createPluginHostStyleBridge,
-  type PluginHostStyleBridge,
-} from './pluginHostStyle';
+import { createPluginHostStyleBridge, type PluginHostStyleBridge } from './pluginHostStyle';
 import {
   collectPluginResourceEntries,
   PLUGIN_RESOURCES_REFRESH_EVENT,
@@ -18,8 +15,13 @@ import {
 } from './pluginResources';
 import styles from './PluginResourcePage.module.scss';
 
-const hasStatus = (error: unknown, status: number) =>
-  isRecord(error) && error.status === status;
+// The plugin document runs in an opaque origin. Scripts and forms stay
+// enabled because plugin pages are interactive; everything that would let the
+// page reach the admin session - same-origin access, popups, top navigation,
+// downloads - is deliberately absent.
+export const PLUGIN_FRAME_SANDBOX = 'allow-scripts allow-forms';
+
+const hasStatus = (error: unknown, status: number) => isRecord(error) && error.status === status;
 
 const safeDecodeURIComponent = (value = '') => {
   try {
@@ -117,7 +119,11 @@ function PluginResourcePageContent() {
     return entries.find((entry) => entry.pluginID === pluginID && entry.menuIndex === menuIndex);
   }, [data?.plugins, menuIndex, pluginID]);
 
-  const iframeSrc = resource ? resolvePluginAssetURL(resource.menu.path, apiBase) : '';
+  // Only same-origin plugin resource paths are supported; anything else is
+  // reported as an unsupported plugin page instead of being loaded.
+  const declaredPath = resource?.menu.path.trim() ?? '';
+  const iframeSrc = resource ? resolvePluginAssetURL(declaredPath, apiBase) : '';
+  const unsupportedTarget = Boolean(declaredPath) && !iframeSrc;
 
   const refreshPluginHostStyle = useCallback(() => {
     const iframe = iframeRef.current;
@@ -175,6 +181,13 @@ function PluginResourcePageContent() {
             description={t('plugin_resource.not_found_desc')}
           />
         </div>
+      ) : unsupportedTarget ? (
+        <div className={styles.stateShell}>
+          <EmptyState
+            title={t('plugin_resource.unsupported_target')}
+            description={t('plugin_resource.unsupported_target_desc')}
+          />
+        </div>
       ) : !iframeSrc ? (
         <div className={styles.stateShell}>
           <EmptyState
@@ -188,8 +201,8 @@ function PluginResourcePageContent() {
           className={styles.frame}
           src={iframeSrc}
           title={resource.label}
+          sandbox={PLUGIN_FRAME_SANDBOX}
           referrerPolicy="no-referrer"
-          allow="clipboard-read; clipboard-write"
           onLoad={handleIframeLoad}
         />
       )}

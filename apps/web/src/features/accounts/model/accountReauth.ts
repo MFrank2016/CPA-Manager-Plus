@@ -11,20 +11,16 @@ const OAUTH_PROVIDER_BY_ACCOUNT_PROVIDER: Record<string, string> = {
   anthropic: 'anthropic',
   antigravity: 'antigravity',
   claude: 'anthropic',
-  kimi: 'kimi',
-  xai: 'xai',
   devin: 'devin',
+  kimi: 'kimi',
+  'kimi-ai': 'kimi-ai',
+  meta: 'meta',
+  xai: 'xai',
 };
 
 export const resolveAccountReauthAction = (file: AuthFileItem): AccountReauthAction => {
   const provider = normalizeAccountProvider(file);
   if (provider === 'codex') return { kind: 'codex-dialog' };
-  if (provider === 'meta') {
-    return {
-      kind: 'unsupported',
-      provider: 'meta',
-    };
-  }
 
   const oauthProvider = OAUTH_PROVIDER_BY_ACCOUNT_PROVIDER[provider];
   if (oauthProvider) {
@@ -37,4 +33,3 @@ export const resolveAccountReauthAction = (file: AuthFileItem): AccountReauthAct
 
   return { kind: 'unsupported', provider };
 };
-

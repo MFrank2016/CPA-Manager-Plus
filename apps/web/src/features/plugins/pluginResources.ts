@@ -1,26 +1,49 @@
 import type { PluginListEntry, PluginMenu, PluginStoreEntry } from '@/types';
-import { normalizeApiBase } from '@/utils/connection';
+import {
+  getPluginTitle,
+  isSupportedPluginResourcePath,
+  PLUGIN_RESOURCE_PATH_PREFIX,
+  resolvePluginAssetURL,
+} from '@/utils/pluginAssets';
+
+export {
+  getPluginTitle,
+  isSupportedPluginResourcePath,
+  PLUGIN_RESOURCE_PATH_PREFIX,
+  resolvePluginAssetURL,
+};
 
 export const PLUGIN_RESOURCES_REFRESH_EVENT = 'plugin-resources-refresh';
 export const PLUGIN_RESOURCES_SETTLE_REFRESH_DELAY_MS = 1600;
+
+let pendingDelayedNotifyTimer: ReturnType<typeof setTimeout> | null = null;
 
 export const notifyPluginResourcesChanged = (options?: { delayMs?: number }) => {
   const dispatch = () => window.dispatchEvent(new Event(PLUGIN_RESOURCES_REFRESH_EVENT));
   const delayMs = options?.delayMs ?? 0;
   if (delayMs > 0) {
-    window.setTimeout(dispatch, delayMs);
+    if (pendingDelayedNotifyTimer !== null) {
+      globalThis.clearTimeout(pendingDelayedNotifyTimer);
+    }
+    pendingDelayedNotifyTimer = globalThis.setTimeout(() => {
+      pendingDelayedNotifyTimer = null;
+      dispatch();
+    }, delayMs);
     return;
   }
   dispatch();
 };
 
+// Plugin management stays reachable whenever the deployment can serve plugins,
+// including while the global switch is off. That page is where the switch lives,
+// and its disabled state renders an explicit "the global switch is off" notice,
+// so hiding the entry would leave an administrator with no way back on besides
+// editing config by hand. Only the plugin's own menus depend on the switch.
 export const isPluginManagementNavVisible = ({
   supportsPlugin,
-  pluginsEnabled,
 }: {
   supportsPlugin: boolean;
-  pluginsEnabled?: boolean | null;
-}) => supportsPlugin && pluginsEnabled !== false;
+}) => supportsPlugin;
 
 export const isPluginResourceNavVisible = ({
   supportsPlugin,
@@ -41,20 +64,8 @@ export interface PluginResourceEntry {
   route: string;
 }
 
-export const getPluginTitle = (plugin: PluginListEntry) =>
-  plugin.metadata?.name.trim() || plugin.id;
-
 export const buildPluginResourceRoute = (pluginID: string, menuIndex: number) =>
   `/plugin-pages/${encodeURIComponent(pluginID)}/${menuIndex}`;
-
-export const resolvePluginAssetURL = (value: string, apiBase: string) => {
-  const trimmed = value.trim();
-  if (!trimmed) return '';
-  if (/^(https?:|data:|blob:)/i.test(trimmed)) return trimmed;
-  if (!trimmed.startsWith('/')) return trimmed;
-  const base = normalizeApiBase(apiBase);
-  return base ? `${base}${trimmed}` : trimmed;
-};
 
 export const buildRepositoryURL = (repository: string) => {
   const trimmed = repository.trim();

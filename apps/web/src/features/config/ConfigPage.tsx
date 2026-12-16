@@ -3,15 +3,15 @@ import {
   lazy,
   useCallback,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from 'react';
 import { useTranslation } from 'react-i18next';
-import { createPortal } from 'react-dom';
 import type { ReactCodeMirrorRef } from '@uiw/react-codemirror';
 import { parse as parseYaml, parseDocument } from 'yaml';
+import { FloatingActionDock } from '@/components/common/FloatingActionDock';
+import { PageControlBar } from '@/components/common/PageControlBar';
 import { usePageTransitionLayer } from '@/components/common/PageTransitionLayer';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
@@ -22,12 +22,14 @@ import {
   IconChevronUp,
   IconRefreshCw,
   IconSearch,
+  IconX,
 } from '@/components/ui/icons';
+import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import { VisualConfigEditor } from '@/components/config/VisualConfigEditor';
 import type { ApiKeyMutation } from '@/components/config/ApiKeysCardEditor';
 import { DiffModal } from '@/components/config/DiffModal';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
-import { useVisualConfig } from '@/hooks/useVisualConfig';
+import { extractApiKeysTextFromYaml, useVisualConfig } from '@/hooks/useVisualConfig';
 import {
   useNotificationStore,
   useAuthStore,
@@ -66,6 +68,46 @@ const MANAGER_COLLECTOR_DEFAULT = {
 
 const CONFIG_TAB_STORAGE_KEY = 'config-management:tab';
 const YAML_EFFECTIVE_PARSE_OPTIONS = { merge: true } as const;
+
+const getConfigTabStorage = (): Pick<Storage, 'getItem' | 'setItem'> | null => {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage;
+    }
+  } catch {
+    // Fall through to the global binding when window.localStorage is inaccessible.
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      return localStorage;
+    }
+  } catch {
+    // Ignore inaccessible global localStorage.
+  }
+  return null;
+};
+
+const readStoredConfigTab = (): ConfigEditorTab => {
+  const storage = getConfigTabStorage();
+  if (!storage) return 'visual';
+  try {
+    const saved = storage.getItem(CONFIG_TAB_STORAGE_KEY);
+    if (saved === 'visual' || saved === 'source' || saved === 'manager') return saved;
+  } catch {
+    // Ignore storage read failures and use the default tab.
+  }
+  return 'visual';
+};
+
+const writeStoredConfigTab = (tab: ConfigEditorTab): void => {
+  const storage = getConfigTabStorage();
+  if (!storage) return;
+  try {
+    storage.setItem(CONFIG_TAB_STORAGE_KEY, tab);
+  } catch {
+    // Ignore storage quota or private-browsing failures.
+  }
+};
 
 // eslint-disable-next-line react-refresh/only-export-components
 export function resolveManagerRequestAuthKey({
@@ -184,6 +226,9 @@ export function resolveManagerFormDirty({
   pollIntervalMs,
   batchSize,
   queryLimit,
+  queue,
+  popSide,
+  tlsSkipVerify,
 }: {
   managerConfig: ManagerConfig | null;
   cpaBaseUrlInput: string;
@@ -193,6 +238,9 @@ export function resolveManagerFormDirty({
   pollIntervalMs: string;
   batchSize: string;
   queryLimit: string;
+  queue?: string;
+  popSide?: string;
+  tlsSkipVerify?: boolean;
 }): boolean {
   if (!managerConfig) return false;
 
@@ -209,6 +257,19 @@ export function resolveManagerFormDirty({
   const savedCollectorMode =
     savedCollector.collectorMode || MANAGER_COLLECTOR_DEFAULT.collectorMode;
   if ((collectorMode || MANAGER_COLLECTOR_DEFAULT.collectorMode) !== savedCollectorMode) {
+    return true;
+  }
+  if (queue !== undefined && queue.trim() !== (savedCollector.queue || MANAGER_COLLECTOR_DEFAULT.queue)) {
+    return true;
+  }
+  if (
+    popSide !== undefined &&
+    (popSide || MANAGER_COLLECTOR_DEFAULT.popSide) !==
+      (savedCollector.popSide || MANAGER_COLLECTOR_DEFAULT.popSide)
+  ) {
+    return true;
+  }
+  if (tlsSkipVerify !== undefined && Boolean(tlsSkipVerify) !== Boolean(savedCollector.tlsSkipVerify)) {
     return true;
   }
 
@@ -312,6 +373,85 @@ export function shouldBlockStaleSourceSave({
   return activeTab === 'source' && sourceSnapshotStale;
 }
 
+// eslint-disable-next-line react-refresh/only-export-components
+export function resolveOnlineApiKeysFallback({
+  yamlApiKeysText,
+  previousOnlineApiKeysText,
+  previousYamlApiKeysText = null,
+  allowRetainPreviousOnline = true,
+}: {
+  yamlApiKeysText: string | null;
+  previousOnlineApiKeysText: string | null;
+  previousYamlApiKeysText?: string | null;
+  allowRetainPreviousOnline?: boolean;
+}): {
+  shouldCommit: boolean;
+  nextApiKeysText: string;
+  nextCachedOnlineApiKeysText: string | null;
+} {
+  // YAML failed to parse; preserve existing visual/online values rather than clobbering them.
+  if (yamlApiKeysText === null) {
+    return {
+      shouldCommit: false,
+      nextApiKeysText: previousOnlineApiKeysText ?? '',
+      nextCachedOnlineApiKeysText: previousOnlineApiKeysText,
+    };
+  }
+
+  // When /api-keys is temporarily unavailable and freshly loaded YAML holds client keys,
+  // degrade to YAML and drop the stale online cache so clean switches retry /api-keys.
+  if (yamlApiKeysText.trim() !== '') {
+    return {
+      shouldCommit: false,
+      nextApiKeysText: yamlApiKeysText,
+      nextCachedOnlineApiKeysText: null,
+    };
+  }
+
+  // If YAML itself transitioned from non-empty client keys to empty (e.g. user cleared keys
+  // in direct CPA mode) or the prior online snapshot was explicitly invalidated, never
+  // resurrect the pre-change cached list.
+  const yamlClearedClientKeys =
+    previousYamlApiKeysText !== null && previousYamlApiKeysText.trim() !== '';
+  if (!allowRetainPreviousOnline || yamlClearedClientKeys) {
+    return {
+      shouldCommit: false,
+      nextApiKeysText: yamlApiKeysText,
+      nextCachedOnlineApiKeysText: null,
+    };
+  }
+
+  // When YAML omits or empties client keys (e.g. sanitized config.yaml), retain the
+  // previously obtained online list instead of regressing to an empty state.
+  if (previousOnlineApiKeysText !== null && previousOnlineApiKeysText.trim() !== '') {
+    return {
+      shouldCommit: true,
+      nextApiKeysText: previousOnlineApiKeysText,
+      nextCachedOnlineApiKeysText: previousOnlineApiKeysText,
+    };
+  }
+
+  return {
+    shouldCommit: false,
+    nextApiKeysText: yamlApiKeysText,
+    nextCachedOnlineApiKeysText: previousOnlineApiKeysText,
+  };
+}
+
+// eslint-disable-next-line react-refresh/only-export-components
+export function hasSourceDraftApiKeysOverride(
+  draftYaml: string,
+  baselineServerYaml: string
+): boolean {
+  const draftKeys = extractApiKeysTextFromYaml(draftYaml);
+  if (draftKeys === null) return false;
+  const serverKeys = extractApiKeysTextFromYaml(baselineServerYaml);
+  if (serverKeys === null) {
+    return draftKeys.trim() !== '';
+  }
+  return draftKeys !== serverKeys;
+}
+
 const LazyConfigSourceEditor = lazy(() => import('@/components/config/ConfigSourceEditor'));
 
 function readCommercialModeFromYaml(yamlContent: string): boolean {
@@ -349,6 +489,7 @@ export function ConfigPage() {
   const showConfirmation = useNotificationStore((state) => state.showConfirmation);
   const connectionStatus = useAuthStore((state) => state.connectionStatus);
   const managementKey = useAuthStore((state) => state.managementKey);
+  const authenticatedApiBase = useAuthStore((state) => state.apiBase);
   const serverVersion = useAuthStore((state) => state.serverVersion);
   const serverCommit = useAuthStore((state) => state.serverCommit);
   const resolvedTheme = useThemeStore((state) => state.resolvedTheme);
@@ -367,11 +508,7 @@ export function ConfigPage() {
     commitApiKeysText,
   } = useVisualConfig({ serverVersion, serverCommit });
 
-  const [activeTab, setActiveTab] = useState<ConfigEditorTab>(() => {
-    const saved = localStorage.getItem(CONFIG_TAB_STORAGE_KEY);
-    if (saved === 'visual' || saved === 'source' || saved === 'manager') return saved;
-    return 'visual';
-  });
+  const [activeTab, setActiveTab] = useState<ConfigEditorTab>(() => readStoredConfigTab());
 
   const [content, setContent] = useState('');
   const [sourceConfigLoaded, setSourceConfigLoaded] = useState(false);
@@ -409,6 +546,9 @@ export function ConfigPage() {
   const [managerQueryLimit, setManagerQueryLimit] = useState(
     String(MANAGER_COLLECTOR_DEFAULT.queryLimit)
   );
+  const [managerQueue, setManagerQueue] = useState(MANAGER_COLLECTOR_DEFAULT.queue);
+  const [managerPopSide, setManagerPopSide] = useState(MANAGER_COLLECTOR_DEFAULT.popSide);
+  const [managerTlsSkipVerify, setManagerTlsSkipVerify] = useState(false);
 
   // Search state
   const [searchQuery, setSearchQuery] = useState('');
@@ -418,22 +558,193 @@ export function ConfigPage() {
   });
   const [lastSearchedQuery, setLastSearchedQuery] = useState('');
   const editorRef = useRef<ReactCodeMirrorRef | null>(null);
-  const floatingActionsRef = useRef<HTMLDivElement>(null);
+  const mountedRef = useRef(true);
+  const dirtyRef = useRef(false);
+  const loadingRef = useRef(true);
   const savingRef = useRef(false);
   const managerSavingRef = useRef(false);
   const apiKeyMutationInFlightRef = useRef(false);
   const sourceSnapshotStaleRef = useRef(false);
+  const previewServerYamlRef = useRef('');
+  const onlineApiKeysTextRef = useRef<string | null>(null);
+  const onlineApiKeysStaleRef = useRef(false);
+  const loadSeqRef = useRef(0);
+  const apiKeysSyncVersionRef = useRef(0);
+  const tabSwitchSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadingRef.current = false;
+      loadSeqRef.current += 1;
+      apiKeysSyncVersionRef.current += 1;
+      tabSwitchSeqRef.current += 1;
+    };
+  }, []);
+
+  const updateDirty = useCallback((nextDirty: boolean) => {
+    dirtyRef.current = nextDirty;
+    setDirty(nextDirty);
+  }, []);
+
+  const updatePreviewServerYaml = useCallback((yaml: string) => {
+    const prevYaml = previewServerYamlRef.current;
+    if (prevYaml) {
+      const prevKeys = extractApiKeysTextFromYaml(prevYaml);
+      const nextKeys = extractApiKeysTextFromYaml(yaml);
+      if (
+        prevKeys !== null &&
+        nextKeys !== null &&
+        prevKeys !== nextKeys &&
+        onlineApiKeysTextRef.current !== nextKeys
+      ) {
+        onlineApiKeysTextRef.current = null;
+        onlineApiKeysStaleRef.current = true;
+      }
+    }
+    previewServerYamlRef.current = yaml;
+    setPreviewServerYaml(yaml);
+  }, []);
 
   const updateSourceSnapshotStale = useCallback((stale: boolean) => {
     sourceSnapshotStaleRef.current = stale;
     setSourceSnapshotStale(stale);
   }, []);
 
+  const invalidateOnlineApiKeysCache = useCallback(() => {
+    apiKeysSyncVersionRef.current += 1;
+    onlineApiKeysTextRef.current = null;
+    onlineApiKeysStaleRef.current = true;
+  }, []);
+
+  const commitOnlineApiKeys = useCallback(
+    (keys: string[]) => {
+      const nextText = keys.join('\n');
+      apiKeysSyncVersionRef.current += 1;
+      onlineApiKeysTextRef.current = nextText;
+      onlineApiKeysStaleRef.current = false;
+      commitApiKeysText(nextText);
+    },
+    [commitApiKeysText]
+  );
+
+  const fetchOnlineApiKeysSafely = useCallback(async (): Promise<
+    { ok: true; keys: string[] } | { ok: false }
+  > => {
+    try {
+      const keys = await apiKeysApi.list();
+      return { ok: true, keys };
+    } catch {
+      return { ok: false };
+    }
+  }, []);
+
+  const reconcileOnlineApiKeysForYaml = useCallback(
+    (
+      yamlContent: string,
+      apiKeysResult: { ok: true; keys: string[] } | { ok: false },
+      options?: { previousYaml?: string; allowRetainPreviousOnline?: boolean }
+    ) => {
+      if (apiKeysResult.ok) {
+        commitOnlineApiKeys(apiKeysResult.keys);
+        return;
+      }
+      const fallback = resolveOnlineApiKeysFallback({
+        yamlApiKeysText: extractApiKeysTextFromYaml(yamlContent),
+        previousOnlineApiKeysText: onlineApiKeysTextRef.current,
+        previousYamlApiKeysText: options?.previousYaml
+          ? extractApiKeysTextFromYaml(options.previousYaml)
+          : null,
+        allowRetainPreviousOnline: options?.allowRetainPreviousOnline ?? true,
+      });
+      onlineApiKeysTextRef.current = fallback.nextCachedOnlineApiKeysText;
+      onlineApiKeysStaleRef.current = true;
+      if (fallback.shouldCommit) {
+        commitApiKeysText(fallback.nextApiKeysText);
+      }
+    },
+    [commitApiKeysText, commitOnlineApiKeys]
+  );
+
+  const scheduleOnlineApiKeysReconcile = useCallback(
+    ({
+      yamlContent,
+      previousYaml,
+      apiKeysPromise,
+      expectedLoadSeq,
+      expectedKeySyncVersion,
+      allowRetainPreviousOnline = true,
+      abortWhileSaving = false,
+    }: {
+      yamlContent: string;
+      previousYaml?: string;
+      apiKeysPromise: Promise<{ ok: true; keys: string[] } | { ok: false }>;
+      expectedLoadSeq: number;
+      expectedKeySyncVersion: number;
+      allowRetainPreviousOnline?: boolean;
+      abortWhileSaving?: boolean;
+    }) => {
+      const parsedYamlKeys = extractApiKeysTextFromYaml(yamlContent);
+      const previousYamlKeys = previousYaml ? extractApiKeysTextFromYaml(previousYaml) : null;
+      const yamlClearedClientKeys =
+        previousYamlKeys !== null &&
+        previousYamlKeys.trim() !== '' &&
+        parsedYamlKeys !== null &&
+        parsedYamlKeys.trim() === '';
+      const canRetainPrevious = allowRetainPreviousOnline && !yamlClearedClientKeys;
+      if (expectedKeySyncVersion !== apiKeysSyncVersionRef.current) {
+        if (
+          parsedYamlKeys !== null &&
+          parsedYamlKeys.trim() === '' &&
+          onlineApiKeysTextRef.current !== null &&
+          onlineApiKeysTextRef.current.trim() !== ''
+        ) {
+          commitApiKeysText(onlineApiKeysTextRef.current);
+        }
+        return;
+      }
+
+      // Mark cached online keys stale until this scheduled /api-keys refresh succeeds;
+      // if fresh YAML already supplies non-empty client keys (or clears previous keys),
+      // drop the pre-refresh cache immediately so aborted/pending refreshes cannot
+      // re-apply outdated keys on subsequent tab switches.
+      onlineApiKeysStaleRef.current = true;
+      if (!canRetainPrevious || (parsedYamlKeys !== null && parsedYamlKeys.trim() !== '')) {
+        onlineApiKeysTextRef.current = null;
+      } else if (
+        parsedYamlKeys !== null &&
+        parsedYamlKeys.trim() === '' &&
+        onlineApiKeysTextRef.current !== null &&
+        onlineApiKeysTextRef.current.trim() !== ''
+      ) {
+        commitApiKeysText(onlineApiKeysTextRef.current);
+      }
+
+      void apiKeysPromise.then((apiKeysResult) => {
+        if (
+          !mountedRef.current ||
+          expectedLoadSeq !== loadSeqRef.current ||
+          expectedKeySyncVersion !== apiKeysSyncVersionRef.current ||
+          dirtyRef.current ||
+          apiKeyMutationInFlightRef.current ||
+          (abortWhileSaving && savingRef.current)
+        ) {
+          return;
+        }
+        reconcileOnlineApiKeysForYaml(yamlContent, apiKeysResult, {
+          previousYaml,
+          allowRetainPreviousOnline: canRetainPrevious,
+        });
+      });
+    },
+    [commitApiKeysText, reconcileOnlineApiKeysForYaml]
+  );
   const disableControls = connectionStatus !== 'connected';
   const showManagerTab = panelHostedByUsageService === true;
   const isManagerTab = activeTab === 'manager' && showManagerTab;
+  const showManagerTabPlaceholder = activeTab === 'manager' && !showManagerTab;
   const sourceDirty = dirty || visualDirty;
-  const shouldRenderFloatingActions = isCurrentLayer;
   const hasVisualModeError = !!visualParseError;
   const hasVisualValidationErrors =
     activeTab === 'visual' &&
@@ -442,7 +753,16 @@ export function ConfigPage() {
     managerCPAUsage?.redisUsageQueueRetentionSeconds ||
     Number(visualValues.redisUsageQueueRetentionSeconds) ||
     60;
-  const detectedPanelBase = useMemo(() => detectApiBaseFromLocation(), []);
+  const detectedPanelBase = useMemo(() => {
+    // Full Web embeds the existing Manager page below Fresh's authenticated
+    // Public API namespace. Prefer that verified bridge for Manager/usage
+    // probes; falling back to the browser origin preserves standalone Panel
+    // and ordinary Manager deployments.
+    if (/\/api\/v2\/cpamp$/i.test(authenticatedApiBase.trim())) {
+      return normalizeUsageServiceBase(authenticatedApiBase);
+    }
+    return detectApiBaseFromLocation();
+  }, [authenticatedApiBase]);
   const managerCollectorModeOptions = useMemo(
     () => [
       { value: 'auto', label: t('config_management.manager.collector_mode_auto') },
@@ -482,41 +802,71 @@ export function ConfigPage() {
   );
 
   const loadConfig = useCallback(async () => {
+    const loadSeq = ++loadSeqRef.current;
+    const keySyncVersion = ++apiKeysSyncVersionRef.current;
+    tabSwitchSeqRef.current += 1;
+    loadingRef.current = true;
     setLoading(true);
     setError('');
+    const previousYaml = previewServerYamlRef.current;
+    const apiKeysPromise = fetchOnlineApiKeysSafely();
     try {
       const data = await configFileApi.fetchConfigYaml();
+      if (!mountedRef.current || loadSeq !== loadSeqRef.current) {
+        return;
+      }
       setContent(data);
-      setDirty(false);
+      updateDirty(false);
       setDiffModalOpen(false);
       setServerYaml(data);
       setMergedYaml(data);
-      setPreviewServerYaml(data);
+      updatePreviewServerYaml(data);
       updateSourceSnapshotStale(false);
       setSourceConfigLoaded(true);
       loadVisualValuesFromYaml(data);
+      scheduleOnlineApiKeysReconcile({
+        yamlContent: data,
+        previousYaml,
+        apiKeysPromise,
+        expectedLoadSeq: loadSeq,
+        expectedKeySyncVersion: keySyncVersion,
+        abortWhileSaving: true,
+      });
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : t('notification.refresh_failed');
-      setError(message);
+      if (!mountedRef.current || loadSeq !== loadSeqRef.current) {
+        return;
+      }
+      setError(getUsageServiceDisplayError(err, 'config_management.status_load_failed'));
     } finally {
-      setLoading(false);
+      if (mountedRef.current && loadSeq === loadSeqRef.current) {
+        loadingRef.current = false;
+        setLoading(false);
+      }
     }
-  }, [loadVisualValuesFromYaml, t, updateSourceSnapshotStale]);
+  }, [
+    fetchOnlineApiKeysSafely,
+    getUsageServiceDisplayError,
+    loadVisualValuesFromYaml,
+    scheduleOnlineApiKeysReconcile,
+    updateDirty,
+    updatePreviewServerYaml,
+    updateSourceSnapshotStale,
+  ]);
 
   useEffect(() => {
     if (activeTab === 'manager') {
+      loadingRef.current = false;
       setLoading(false);
       return;
     }
     if (sourceConfigLoaded) return;
     void loadConfig();
   }, [activeTab, loadConfig, sourceConfigLoaded]);
-
   useEffect(() => {
     let cancelled = false;
     const detectUsageServiceHost = async () => {
       try {
-        const info = await usageServiceApi.getInfo(detectedPanelBase);
+        const info = await usageServiceApi.getInfo(detectedPanelBase, managementKey);
         if (!cancelled) {
           setPanelHostedByUsageService(isUsageServiceId(info.service));
         }
@@ -530,12 +880,12 @@ export function ConfigPage() {
     return () => {
       cancelled = true;
     };
-  }, [detectedPanelBase]);
+  }, [detectedPanelBase, managementKey]);
 
   useEffect(() => {
     if (panelHostedByUsageService !== false || activeTab !== 'manager') return;
+    tabSwitchSeqRef.current += 1;
     setActiveTab('visual');
-    localStorage.setItem(CONFIG_TAB_STORAGE_KEY, 'visual');
   }, [activeTab, panelHostedByUsageService]);
 
   const resolveManagerServiceBase = useCallback(() => {
@@ -557,6 +907,9 @@ export function ConfigPage() {
         pollIntervalMs: managerPollIntervalMs,
         batchSize: managerBatchSize,
         queryLimit: managerQueryLimit,
+        queue: managerQueue,
+        popSide: managerPopSide,
+        tlsSkipVerify: managerTlsSkipVerify,
       }),
     [
       managerBatchSize,
@@ -565,8 +918,11 @@ export function ConfigPage() {
       managerCollectorMode,
       managerConfig,
       managerPollIntervalMs,
+      managerPopSide,
       managerQueryLimit,
+      managerQueue,
       managerRequestMonitoringEnabled,
+      managerTlsSkipVerify,
     ]
   );
   const managerSaveState = resolveManagerSaveState({
@@ -576,11 +932,12 @@ export function ConfigPage() {
   const managerHasPendingSave = managerSaveState.hasPendingSave;
   const managerCanSave = managerSaveState.canSave;
   const isDirty = isManagerTab ? managerHasPendingSave : sourceDirty;
+  const hasUnsavedChanges = isDirty || saving || managerSaving;
 
   const beginApiKeyOperation = useCallback(() => {
     const blockReason = resolveApiKeyOperationBlockReason({
-      sourceDirty: dirty,
-      saving: savingRef.current || saving,
+      sourceDirty: dirty || dirtyRef.current,
+      saving: savingRef.current || saving || loadingRef.current,
       managerSaving: managerSavingRef.current || managerSaving,
       apiKeyMutationInFlight: apiKeyMutationInFlightRef.current,
       diffModalOpen,
@@ -597,6 +954,7 @@ export function ConfigPage() {
       throw error;
     }
 
+    tabSwitchSeqRef.current += 1;
     apiKeyMutationInFlightRef.current = true;
     setApiKeyMutationInFlight(true);
   }, [diffModalOpen, dirty, managerSaving, saving, t]);
@@ -609,29 +967,35 @@ export function ConfigPage() {
   const refreshCleanSourceSnapshot = useCallback(async () => {
     // A clean source buffer is a server snapshot, so refresh it after CPA updates.
     // Never rewrite a source draft that the user has already changed.
-    if (dirty) {
+    if (dirtyRef.current) {
       updateSourceSnapshotStale(true);
       return false;
     }
     try {
       const latestYaml = await configFileApi.fetchConfigYaml();
-      if (dirty) {
+      if (!mountedRef.current) {
+        return false;
+      }
+      if (dirtyRef.current) {
         updateSourceSnapshotStale(true);
         return false;
       }
       setContent(latestYaml);
       setServerYaml(latestYaml);
       setMergedYaml(latestYaml);
-      setPreviewServerYaml(latestYaml);
+      updatePreviewServerYaml(latestYaml);
       updateSourceSnapshotStale(false);
       return true;
     } catch {
+      if (!mountedRef.current) {
+        return false;
+      }
       // The canonical API-key list has already been obtained. Keep the successful
       // API-key mutation, but prevent a stale source buffer from being saved later.
       updateSourceSnapshotStale(true);
       return false;
     }
-  }, [dirty, updateSourceSnapshotStale]);
+  }, [updatePreviewServerYaml, updateSourceSnapshotStale]);
 
   const persistApiKeyMutation = useCallback(
     async (mutation: ApiKeyMutation): Promise<string[]> => {
@@ -642,7 +1006,7 @@ export function ConfigPage() {
         error.code = 'api_key_operation_busy';
         throw error;
       }
-      if (dirty) {
+      if (dirty || dirtyRef.current) {
         const error = new Error(
           t('config_management.visual.api_keys.source_dirty_guard')
         ) as Error & { code?: string };
@@ -654,7 +1018,7 @@ export function ConfigPage() {
         const normalizedApiKey = mutation.apiKey.trim();
         const currentKeys = await apiKeysApi.list();
         if (currentKeys.some((key) => key.trim() === normalizedApiKey)) {
-          commitApiKeysText(currentKeys.join('\n'));
+          commitOnlineApiKeys(currentKeys);
           await refreshCleanSourceSnapshot();
           const error = new Error(
             t('config_management.visual.api_keys.error_duplicate')
@@ -662,6 +1026,7 @@ export function ConfigPage() {
           error.code = 'api_key_duplicate';
           throw error;
         }
+        invalidateOnlineApiKeysCache();
         updateSourceSnapshotStale(true);
         try {
           await apiKeysApi.replace([...currentKeys, normalizedApiKey]);
@@ -683,7 +1048,7 @@ export function ConfigPage() {
           newApiKey: normalizedNewApiKey,
         });
         if (!preflightError.ok) {
-          commitApiKeysText(currentKeys.join('\n'));
+          commitOnlineApiKeys(currentKeys);
           await refreshCleanSourceSnapshot();
           const messageKey =
             preflightError.reason === 'api_key_stale'
@@ -695,6 +1060,7 @@ export function ConfigPage() {
           error.code = preflightError.reason;
           throw error;
         }
+        invalidateOnlineApiKeysCache();
         updateSourceSnapshotStale(true);
         try {
           await apiKeysApi.replaceValue(preflightError.canonicalOldApiKey, normalizedNewApiKey);
@@ -707,6 +1073,7 @@ export function ConfigPage() {
           throw error;
         }
       } else {
+        invalidateOnlineApiKeysCache();
         updateSourceSnapshotStale(true);
         try {
           await apiKeysApi.deleteValue(mutation.apiKey.trim());
@@ -731,11 +1098,20 @@ export function ConfigPage() {
         refreshError.cause = error;
         throw refreshError;
       }
-      commitApiKeysText(canonicalKeys.join('\n'));
+      if (mountedRef.current) {
+        commitOnlineApiKeys(canonicalKeys);
+      }
       await refreshCleanSourceSnapshot();
       return canonicalKeys;
     },
-    [commitApiKeysText, dirty, refreshCleanSourceSnapshot, t, updateSourceSnapshotStale]
+    [
+      commitOnlineApiKeys,
+      dirty,
+      invalidateOnlineApiKeysCache,
+      refreshCleanSourceSnapshot,
+      t,
+      updateSourceSnapshotStale,
+    ]
   );
 
   const refreshApiKeys = useCallback(async (): Promise<string[]> => {
@@ -746,7 +1122,7 @@ export function ConfigPage() {
       error.code = 'api_key_operation_busy';
       throw error;
     }
-    if (dirty) {
+    if (dirty || dirtyRef.current) {
       const error = new Error(
         t('config_management.visual.api_keys.source_dirty_guard')
       ) as Error & { code?: string };
@@ -754,11 +1130,12 @@ export function ConfigPage() {
       throw error;
     }
     const canonicalKeys = await apiKeysApi.list();
-    commitApiKeysText(canonicalKeys.join('\n'));
+    if (mountedRef.current) {
+      commitOnlineApiKeys(canonicalKeys);
+    }
     await refreshCleanSourceSnapshot();
     return canonicalKeys;
-  }, [commitApiKeysText, dirty, refreshCleanSourceSnapshot, t]);
-
+  }, [commitOnlineApiKeys, dirty, refreshCleanSourceSnapshot, t]);
   const syncEmbeddedManagerBootstrap = useCallback(
     (serviceBase: string) => {
       if (panelHostedByUsageService !== true) return;
@@ -796,6 +1173,9 @@ export function ConfigPage() {
     );
     setManagerBatchSize(String(collector.batchSize || MANAGER_COLLECTOR_DEFAULT.batchSize));
     setManagerQueryLimit(String(collector.queryLimit || MANAGER_COLLECTOR_DEFAULT.queryLimit));
+    setManagerQueue(collector.queue || MANAGER_COLLECTOR_DEFAULT.queue);
+    setManagerPopSide(collector.popSide || MANAGER_COLLECTOR_DEFAULT.popSide);
+    setManagerTlsSkipVerify(Boolean(collector.tlsSkipVerify));
     setManagerCPAManagementKeyInput('');
     setManagerCPAManagementKeyVisible(false);
   }, []);
@@ -872,8 +1252,9 @@ export function ConfigPage() {
   useEffect(() => {
     if (activeTab !== 'visual' || !visualParseError) return;
 
+    tabSwitchSeqRef.current += 1;
     setActiveTab('source');
-    localStorage.setItem(CONFIG_TAB_STORAGE_KEY, 'source');
+    writeStoredConfigTab('source');
     showNotification(
       t('config_management.visual_mode_unavailable_detail', { message: visualParseError }),
       'error'
@@ -898,25 +1279,39 @@ export function ConfigPage() {
     if (savingRef.current || managerSavingRef.current || apiKeyMutationInFlightRef.current) {
       return;
     }
+    loadSeqRef.current += 1;
+    tabSwitchSeqRef.current += 1;
     savingRef.current = true;
     setSaving(true);
     try {
+      const previousYaml = previewServerYamlRef.current;
       const latestServerYaml = await configFileApi.fetchConfigYaml();
+      if (!mountedRef.current) return;
       if (latestServerYaml !== previewServerYaml) {
         const nextMergedYaml =
           previewTab === 'visual' ? applyVisualChangesToYaml(latestServerYaml) : mergedYaml;
         const nextServerYaml =
           previewTab === 'visual' ? normalizeYamlForVisualDiff(latestServerYaml) : latestServerYaml;
 
-        setPreviewServerYaml(latestServerYaml);
+        updatePreviewServerYaml(latestServerYaml);
         setServerYaml(nextServerYaml);
         setMergedYaml(nextMergedYaml);
 
         if (nextServerYaml === nextMergedYaml) {
-          setDirty(false);
+          const syncLoadSeq = ++loadSeqRef.current;
+          const keySyncVersion = ++apiKeysSyncVersionRef.current;
+          const apiKeysPromise = fetchOnlineApiKeysSafely();
+          updateDirty(false);
           setDiffModalOpen(false);
           setContent(latestServerYaml);
           loadVisualValuesFromYaml(latestServerYaml);
+          scheduleOnlineApiKeysReconcile({
+            yamlContent: latestServerYaml,
+            previousYaml,
+            apiKeysPromise,
+            expectedLoadSeq: syncLoadSeq,
+            expectedKeySyncVersion: keySyncVersion,
+          });
           showNotification(t('config_management.diff.no_changes'), 'info');
         }
         return;
@@ -926,22 +1321,44 @@ export function ConfigPage() {
       const nextCommercialMode = readCommercialModeFromYaml(mergedYaml);
       const commercialModeChanged = previousCommercialMode !== nextCommercialMode;
 
+      const preSaveServerKeys = extractApiKeysTextFromYaml(latestServerYaml);
+      const savedYamlKeys = extractApiKeysTextFromYaml(mergedYaml);
+      const saveChangedClientApiKeys =
+        preSaveServerKeys !== null &&
+        savedYamlKeys !== null &&
+        preSaveServerKeys !== savedYamlKeys;
+
       await configFileApi.saveConfigYaml(mergedYaml);
+      if (saveChangedClientApiKeys) {
+        invalidateOnlineApiKeysCache();
+      }
+      const postSaveLoadSeq = ++loadSeqRef.current;
+      const keySyncVersion = ++apiKeysSyncVersionRef.current;
+      const postSaveApiKeysPromise = fetchOnlineApiKeysSafely();
       const latestContent = await configFileApi.fetchConfigYaml();
-      setDirty(false);
+      if (!mountedRef.current) return;
+
+      updateDirty(false);
       setDiffModalOpen(false);
       setContent(latestContent);
       setServerYaml(latestContent);
       setMergedYaml(latestContent);
-      setPreviewServerYaml(latestContent);
+      updatePreviewServerYaml(latestContent);
       updateSourceSnapshotStale(false);
       loadVisualValuesFromYaml(latestContent);
-
+      scheduleOnlineApiKeysReconcile({
+        yamlContent: latestContent,
+        previousYaml: latestServerYaml,
+        apiKeysPromise: postSaveApiKeysPromise,
+        expectedLoadSeq: postSaveLoadSeq,
+        expectedKeySyncVersion: keySyncVersion,
+        allowRetainPreviousOnline: !saveChangedClientApiKeys,
+      });
       // Keep the global config store in sync so sidebar / other pages reflect YAML changes immediately.
       try {
-        useConfigStore.getState().clearCache();
         await useConfigStore.getState().fetchConfig(undefined, true);
       } catch (refreshError: unknown) {
+        if (!mountedRef.current) return;
         const message =
           refreshError instanceof Error
             ? refreshError.message
@@ -953,17 +1370,21 @@ export function ConfigPage() {
           'error'
         );
       }
+      if (!mountedRef.current) return;
 
       showNotification(t('config_management.save_success'), 'success');
       if (commercialModeChanged) {
         showNotification(t('notification.commercial_mode_restart_required'), 'warning');
       }
     } catch (err: unknown) {
+      if (!mountedRef.current) return;
       const message = err instanceof Error ? err.message : '';
       showNotification(`${t('notification.save_failed')}: ${message}`, 'error');
     } finally {
       savingRef.current = false;
-      setSaving(false);
+      if (mountedRef.current) {
+        setSaving(false);
+      }
     }
   };
 
@@ -1044,9 +1465,12 @@ export function ConfigPage() {
           ...(managerConfig?.collector ?? MANAGER_COLLECTOR_DEFAULT),
           enabled: managerRequestMonitoringEnabled,
           collectorMode: managerCollectorMode,
+          queue: managerQueue.trim() || MANAGER_COLLECTOR_DEFAULT.queue,
+          popSide: managerPopSide || MANAGER_COLLECTOR_DEFAULT.popSide,
           pollIntervalMs,
           batchSize,
           queryLimit,
+          tlsSkipVerify: managerTlsSkipVerify,
         },
         externalUsageService: {
           enabled: false,
@@ -1157,12 +1581,15 @@ export function ConfigPage() {
       return;
     }
 
+    loadSeqRef.current += 1;
+    tabSwitchSeqRef.current += 1;
     savingRef.current = true;
     setSaving(true);
     try {
+      const previousYaml = previewServerYamlRef.current;
       const latestServerYaml = await configFileApi.fetchConfigYaml();
+      if (!mountedRef.current) return;
       const visualBaseYaml = dirty ? content : latestServerYaml;
-
       if (activeTab !== 'source') {
         const latestDocument = parseDocument(latestServerYaml);
         if (latestDocument.errors.length > 0) {
@@ -1207,58 +1634,96 @@ export function ConfigPage() {
       }
 
       if (diffOriginal === nextMergedYaml) {
-        setDirty(false);
+        const syncLoadSeq = ++loadSeqRef.current;
+        const keySyncVersion = ++apiKeysSyncVersionRef.current;
+        const apiKeysPromise = fetchOnlineApiKeysSafely();
+        updateDirty(false);
         setContent(latestServerYaml);
         setServerYaml(latestServerYaml);
         setMergedYaml(nextMergedYaml);
-        setPreviewServerYaml(latestServerYaml);
+        updatePreviewServerYaml(latestServerYaml);
         updateSourceSnapshotStale(false);
         loadVisualValuesFromYaml(latestServerYaml);
+        scheduleOnlineApiKeysReconcile({
+          yamlContent: latestServerYaml,
+          previousYaml,
+          apiKeysPromise,
+          expectedLoadSeq: syncLoadSeq,
+          expectedKeySyncVersion: keySyncVersion,
+        });
         showNotification(t('config_management.diff.no_changes'), 'info');
         return;
       }
 
       setServerYaml(diffOriginal);
       setMergedYaml(nextMergedYaml);
-      setPreviewServerYaml(latestServerYaml);
+      updatePreviewServerYaml(latestServerYaml);
       setPreviewTab(activeTab);
       setDiffModalOpen(true);
     } catch (err: unknown) {
+      if (!mountedRef.current) return;
       const message = err instanceof Error ? err.message : '';
       showNotification(`${t('notification.save_failed')}: ${message}`, 'error');
     } finally {
       savingRef.current = false;
-      setSaving(false);
+      if (mountedRef.current) {
+        setSaving(false);
+      }
     }
   };
 
-  const handleChange = useCallback((value: string) => {
-    setContent(value);
-    setDirty(true);
-  }, []);
+  const handleChange = useCallback(
+    (value: string) => {
+      loadSeqRef.current += 1;
+      tabSwitchSeqRef.current += 1;
+      setContent(value);
+      updateDirty(true);
+    },
+    [updateDirty]
+  );
 
   const handleTabChange = useCallback(
     async (tab: ConfigEditorTab) => {
       if (tab === activeTab) return;
-      if (apiKeyMutationInFlightRef.current || managerSavingRef.current) return;
-
+      if (apiKeyMutationInFlightRef.current || managerSavingRef.current || savingRef.current) {
+        return;
+      }
       if (tab === 'manager') {
+        loadSeqRef.current += 1;
+        tabSwitchSeqRef.current += 1;
+        loadingRef.current = false;
         setActiveTab(tab);
-        localStorage.setItem(CONFIG_TAB_STORAGE_KEY, tab);
+        writeStoredConfigTab(tab);
+        return;
+      }
+      if (loadingRef.current) {
         return;
       }
 
+      const tabSwitchSeq = ++tabSwitchSeqRef.current;
+
       if (!sourceConfigLoaded) {
         setActiveTab(tab);
-        localStorage.setItem(CONFIG_TAB_STORAGE_KEY, tab);
+        writeStoredConfigTab(tab);
         return;
       }
 
       if (tab === 'source') {
         if (sourceSnapshotStaleRef.current) {
+          const loadSeq = ++loadSeqRef.current;
           try {
             const latestYaml = await configFileApi.fetchConfigYaml();
-            if (dirty) {
+            if (
+              !mountedRef.current ||
+              tabSwitchSeq !== tabSwitchSeqRef.current ||
+              loadSeq !== loadSeqRef.current ||
+              savingRef.current ||
+              managerSavingRef.current ||
+              apiKeyMutationInFlightRef.current
+            ) {
+              return;
+            }
+            if (dirtyRef.current) {
               updateSourceSnapshotStale(true);
               showNotification(t('notification.refresh_failed'), 'error');
               return;
@@ -1266,27 +1731,43 @@ export function ConfigPage() {
             setContent(latestYaml);
             setServerYaml(latestYaml);
             setMergedYaml(latestYaml);
-            setPreviewServerYaml(latestYaml);
+            updatePreviewServerYaml(latestYaml);
             updateSourceSnapshotStale(false);
 
             if (visualDirty) {
-              const nextContent = applyVisualChangesToYaml(latestYaml);
-              if (nextContent !== latestYaml) {
-                setContent(nextContent);
-                setDirty(true);
+              try {
+                const nextContent = applyVisualChangesToYaml(latestYaml);
+                if (nextContent !== latestYaml) {
+                  setContent(nextContent);
+                  updateDirty(true);
+                }
+              } catch (transformError: unknown) {
+                const message =
+                  transformError instanceof Error ? transformError.message : '';
+                showNotification(`${t('notification.save_failed')}: ${message}`, 'error');
+                return;
               }
             }
           } catch {
+            if (!mountedRef.current || tabSwitchSeq !== tabSwitchSeqRef.current) {
+              return;
+            }
             updateSourceSnapshotStale(true);
             showNotification(t('notification.refresh_failed'), 'error');
             return;
           }
         } else if (visualDirty) {
           // Only rewrite YAML when there are pending visual changes; otherwise preserve raw YAML + comments.
-          const nextContent = applyVisualChangesToYaml(content);
-          if (nextContent !== content) {
-            setContent(nextContent);
-            setDirty(true);
+          try {
+            const nextContent = applyVisualChangesToYaml(content);
+            if (nextContent !== content) {
+              setContent(nextContent);
+              updateDirty(true);
+            }
+          } catch (transformError: unknown) {
+            const message = transformError instanceof Error ? transformError.message : '';
+            showNotification(`${t('notification.save_failed')}: ${message}`, 'error');
+            return;
           }
         }
       } else {
@@ -1298,20 +1779,58 @@ export function ConfigPage() {
           );
           return;
         }
+        const baselineYaml = previewServerYamlRef.current;
+        const sourceDraftOverridesApiKeys =
+          dirtyRef.current && hasSourceDraftApiKeysOverride(content, baselineYaml);
+        if (!sourceDraftOverridesApiKeys) {
+          if (onlineApiKeysTextRef.current !== null && !onlineApiKeysStaleRef.current) {
+            commitApiKeysText(onlineApiKeysTextRef.current);
+          } else if (!dirtyRef.current) {
+            const keySyncVersion = ++apiKeysSyncVersionRef.current;
+            const apiKeysResult = await fetchOnlineApiKeysSafely();
+            if (
+              !mountedRef.current ||
+              tabSwitchSeq !== tabSwitchSeqRef.current ||
+              keySyncVersion !== apiKeysSyncVersionRef.current ||
+              dirtyRef.current ||
+              apiKeyMutationInFlightRef.current ||
+              savingRef.current ||
+              managerSavingRef.current
+            ) {
+              return;
+            }
+            reconcileOnlineApiKeysForYaml(content, apiKeysResult, {
+              previousYaml: baselineYaml,
+            });
+          } else {
+            const parsedDraftKeys = extractApiKeysTextFromYaml(content);
+            if (
+              onlineApiKeysTextRef.current !== null &&
+              parsedDraftKeys !== null &&
+              parsedDraftKeys.trim() === ''
+            ) {
+              commitApiKeysText(onlineApiKeysTextRef.current);
+            }
+          }
+        }
       }
 
       setActiveTab(tab);
-      localStorage.setItem(CONFIG_TAB_STORAGE_KEY, tab);
+      writeStoredConfigTab(tab);
     },
     [
       activeTab,
       applyVisualChangesToYaml,
+      commitApiKeysText,
       content,
-      dirty,
+      fetchOnlineApiKeysSafely,
       loadVisualValuesFromYaml,
+      reconcileOnlineApiKeysForYaml,
       showNotification,
       sourceConfigLoaded,
       t,
+      updateDirty,
+      updatePreviewServerYaml,
       updateSourceSnapshotStale,
       visualDirty,
     ]
@@ -1422,30 +1941,6 @@ export function ConfigPage() {
     performSearch(lastSearchedQuery, 'next');
   }, [lastSearchedQuery, performSearch]);
 
-  // Keep bottom floating actions from covering page content by syncing its height to a CSS variable.
-  useLayoutEffect(() => {
-    if (typeof window === 'undefined' || !shouldRenderFloatingActions) return;
-
-    const actionsEl = floatingActionsRef.current;
-    if (!actionsEl) return;
-
-    const updatePadding = () => {
-      const height = actionsEl.getBoundingClientRect().height;
-      document.documentElement.style.setProperty('--config-action-bar-height', `${height}px`);
-    };
-
-    updatePadding();
-    window.addEventListener('resize', updatePadding);
-
-    const ro = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(updatePadding);
-    ro?.observe(actionsEl);
-
-    return () => {
-      ro?.disconnect();
-      window.removeEventListener('resize', updatePadding);
-      document.documentElement.style.removeProperty('--config-action-bar-height');
-    };
-  }, [shouldRenderFloatingActions]);
 
   // Status text
   const getStatusText = () => {
@@ -1456,6 +1951,11 @@ export function ConfigPage() {
       if (managerSaving) return t('config_management.status_saving');
       if (managerDirty) return t('config_management.status_dirty');
       return t('config_management.status_loaded');
+    }
+    if (showManagerTabPlaceholder) {
+      return disableControls
+        ? t('config_management.status_disconnected')
+        : t('config_management.status_loading');
     }
     if (disableControls) return t('config_management.status_disconnected');
     if (loading) return t('config_management.status_loading');
@@ -1475,6 +1975,7 @@ export function ConfigPage() {
       if (!managerLoading && !managerSaving) return styles.saved;
       return '';
     }
+    if (showManagerTabPlaceholder) return '';
     if (error || hasVisualModeError || hasVisualValidationErrors) return styles.error;
     if (isDirty) return styles.modified;
     if (!loading && !saving) return styles.saved;
@@ -1495,6 +1996,12 @@ export function ConfigPage() {
       if (managerDirty)
         return t('config_management.status_dirty_short', { defaultValue: 'Unsaved' });
       return t('config_management.status_loaded_short', { defaultValue: 'Loaded' });
+    }
+    if (showManagerTabPlaceholder) {
+      if (!isMobile) return getStatusText();
+      return disableControls
+        ? t('config_management.status_disconnected_short', { defaultValue: 'Disconnected' })
+        : t('config_management.status_loading_short', { defaultValue: 'Loading' });
     }
     if (!isMobile) return getStatusText();
     if (disableControls)
@@ -1548,55 +2055,14 @@ export function ConfigPage() {
     });
   }, [isManagerTab, isDirty, loadConfig, loadManagerConfig, managerDirty, showConfirmation, t]);
 
-  const floatingActions = (
-    <div className={styles.floatingActionContainer} ref={floatingActionsRef}>
-      <div className={styles.floatingActionList}>
-        <div
-          className={`${styles.floatingStatus} ${
-            isMobile ? styles.floatingStatusCompact : ''
-          } ${getStatusClass()}`}
-        >
-          {getFloatingStatusText()}
-        </div>
-        <button
-          type="button"
-          className={styles.floatingActionButton}
-          onClick={handleReload}
-          disabled={loading || saving || managerSaving || apiKeyMutationInFlight}
-          title={t('config_management.reload')}
-          aria-label={t('config_management.reload')}
-        >
-          <IconRefreshCw size={16} />
-        </button>
-        <button
-          type="button"
-          className={styles.floatingActionButton}
-          onClick={handleSave}
-          disabled={
-            isManagerTab
-              ? disableControls ||
-                managerLoading ||
-                managerSaving ||
-                apiKeyMutationInFlight ||
-                !managerCanSave
-              : disableControls ||
-                loading ||
-                saving ||
-                managerSaving ||
-                apiKeyMutationInFlight ||
-                !isDirty ||
-                diffModalOpen ||
-                hasVisualModeError ||
-                hasVisualValidationErrors
-          }
-          title={t('config_management.save')}
-          aria-label={t('config_management.save')}
-        >
-          <IconCheck size={16} />
-          {isDirty && <span className={styles.dirtyDot} aria-hidden="true" />}
-        </button>
-      </div>
-    </div>
+  useHeaderRefresh(
+    handleReload,
+    isCurrentLayer &&
+      !(isManagerTab ? managerLoading : loading) &&
+      !saving &&
+      !managerSaving &&
+      !apiKeyMutationInFlight &&
+      !diffModalOpen
   );
 
   const canConfigureRequestMonitoring =
@@ -1638,101 +2104,38 @@ export function ConfigPage() {
   return (
     <div className={styles.container}>
       <div className={styles.workspaceShell}>
-        <div className={styles.pageMeta}>
-          <SegmentedTabs
-            items={configEditorTabs}
-            activeTab={activeTab}
-            onChange={handleTabChange}
-            ariaLabel={t('config_management.title')}
-          />
-          <div className={`${styles.statusBadge} ${getStatusClass()}`}>{getStatusText()}</div>
-        </div>
-
-        <div className={styles.content}>
-          {!isManagerTab && error && <div className="error-box">{error}</div>}
-          {isManagerTab && managerError && <div className="error-box">{managerError}</div>}
-          {!isManagerTab && !error && visualParseError && (
-            <div className="error-box">
-              {t('config_management.visual_mode_unavailable_detail', { message: visualParseError })}
-            </div>
-          )}
-
-          {isManagerTab ? (
-            <ManagerConfigPanel
-              managerLoading={managerLoading}
-              managerSaving={managerSaving}
-              panelHostedByUsageService={panelHostedByUsageService}
-              detectedPanelBase={detectedPanelBase}
-              managerRuntimeModeLabel={managerRuntimeModeLabel}
-              managerHasBoundCPAManagementKey={Boolean(
-                managerConfig?.cpaConnection?.managementKeyConfigured
-              )}
-              managerCPABaseInput={managerCPABaseInput}
-              managerCPAManagementKeyInput={managerCPAManagementKeyInput}
-              managerCPAManagementKeyVisible={managerCPAManagementKeyVisible}
-              managerBoundCPABase={managerBoundCPABase}
-              disableControls={disableControls}
-              canConfigureRequestMonitoring={canConfigureRequestMonitoring}
-              managerRequestMonitoringEnabled={managerRequestMonitoringEnabled}
-              managerCollectorMode={managerCollectorMode}
-              managerCollectorModeOptions={managerCollectorModeOptions}
-              managerPollIntervalMs={managerPollIntervalMs}
-              managerBatchSize={managerBatchSize}
-              managerQueryLimit={managerQueryLimit}
-              managerRetentionSeconds={managerRetentionSeconds}
-              managerConfigSourceLabel={managerConfigSourceLabel}
-              managerUsageStatisticsEnabled={Boolean(managerCPAUsage?.usageStatisticsEnabled)}
-              onRefresh={() => void loadManagerConfig()}
-              onRequestMonitoringChange={(value) => {
-                setManagerRequestMonitoringEnabled(value);
-              }}
-              onCPABaseInputChange={(value) => {
-                setManagerCPABaseInput(value);
-              }}
-              onCPAManagementKeyInputChange={(value) => {
-                setManagerCPAManagementKeyInput(value);
-              }}
-              onCPAManagementKeyClear={() => {
-                setManagerCPAManagementKeyInput('');
-                setManagerCPAManagementKeyVisible(false);
-              }}
-              onCPAManagementKeyVisibilityToggle={() => {
-                setManagerCPAManagementKeyVisible((visible) => !visible);
-              }}
-              onCollectorModeChange={(value) => {
-                setManagerCollectorMode(value);
-              }}
-              onPollIntervalMsChange={(value) => {
-                setManagerPollIntervalMs(value);
-              }}
-              onBatchSizeChange={(value) => {
-                setManagerBatchSize(value);
-              }}
-              onQueryLimitChange={(value) => {
-                setManagerQueryLimit(value);
-              }}
+        <PageControlBar
+          leading={
+            <SegmentedTabs
+              items={configEditorTabs}
+              activeTab={activeTab}
+              onChange={handleTabChange}
+              ariaLabel={t('config_management.title')}
             />
-          ) : activeTab === 'visual' ? (
-            <VisualConfigEditor
-              values={visualValues}
-              validationErrors={visualValidationErrors}
-              hasPayloadValidationErrors={visualHasPayloadValidationErrors}
-              disabled={
-                disableControls ||
-                loading ||
-                saving ||
-                managerSaving ||
-                diffModalOpen ||
-                apiKeyMutationInFlight
-              }
-              onChange={setVisualValues}
-              onPersistApiKeyMutation={persistApiKeyMutation}
-              onRefreshApiKeys={refreshApiKeys}
-              onApiKeyOperationStart={beginApiKeyOperation}
-              onApiKeyOperationEnd={endApiKeyOperation}
-            />
-          ) : (
-            <div className={styles.sourceWorkspace}>
+          }
+          actions={
+            <>
+              <div className={`${styles.statusBadge} ${getStatusClass()}`}>{getStatusText()}</div>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={handleReload}
+                disabled={
+                  (isManagerTab ? managerLoading : loading) ||
+                  saving ||
+                  managerSaving ||
+                  apiKeyMutationInFlight
+                }
+                title={t('config_management.reload')}
+                aria-label={t('config_management.reload')}
+              >
+                <IconRefreshCw size={15} />
+                {t('config_management.reload')}
+              </Button>
+            </>
+          }
+          toolbar={
+            activeTab === 'source' ? (
               <div className={styles.sourceToolbar}>
                 <div className={styles.searchInputWrapper}>
                   <Input
@@ -1741,7 +2144,11 @@ export function ConfigPage() {
                     onKeyDown={handleSearchKeyDown}
                     placeholder={t('config_management.search_placeholder')}
                     disabled={disableControls || loading}
-                    className={styles.searchInput}
+                    className={
+                      searchQuery
+                        ? `${styles.searchInput} ${styles.searchInputHasQuery}`
+                        : styles.searchInput
+                    }
                     rightElement={
                       <div className={styles.searchRight}>
                         {searchQuery && lastSearchedQuery === searchQuery && (
@@ -1751,6 +2158,18 @@ export function ConfigPage() {
                               : t('config_management.search_no_results')}
                           </span>
                         )}
+                        {searchQuery ? (
+                          <button
+                            type="button"
+                            className={styles.searchClearButton}
+                            onClick={() => handleSearchChange('')}
+                            disabled={disableControls || loading}
+                            title={t('common.clear', { defaultValue: 'Clear' })}
+                            aria-label={t('common.clear', { defaultValue: 'Clear' })}
+                          >
+                            <IconX size={14} />
+                          </button>
+                        ) : null}
                         <button
                           type="button"
                           className={styles.searchButton}
@@ -1790,6 +2209,107 @@ export function ConfigPage() {
                   </Button>
                 </div>
               </div>
+            ) : null
+          }
+        />
+
+        <div className={styles.content}>
+          {!isManagerTab && error && <div className="error-box">{error}</div>}
+          {isManagerTab && managerError && <div className="error-box">{managerError}</div>}
+          {!isManagerTab && !error && visualParseError && (
+            <div className="error-box">
+              {t('config_management.visual_mode_unavailable_detail', { message: visualParseError })}
+            </div>
+          )}
+
+          {isManagerTab ? (
+            <ManagerConfigPanel
+              managerLoading={managerLoading}
+              managerSaving={managerSaving}
+              panelHostedByUsageService={panelHostedByUsageService}
+              detectedPanelBase={detectedPanelBase}
+              managerRuntimeModeLabel={managerRuntimeModeLabel}
+              managerHasBoundCPAManagementKey={Boolean(
+                managerConfig?.cpaConnection?.managementKeyConfigured
+              )}
+              managerCPABaseInput={managerCPABaseInput}
+              managerCPAManagementKeyInput={managerCPAManagementKeyInput}
+              managerCPAManagementKeyVisible={managerCPAManagementKeyVisible}
+              managerBoundCPABase={managerBoundCPABase}
+              disableControls={disableControls}
+              canConfigureRequestMonitoring={canConfigureRequestMonitoring}
+              managerRequestMonitoringEnabled={managerRequestMonitoringEnabled}
+              managerCollectorMode={managerCollectorMode}
+              managerCollectorModeOptions={managerCollectorModeOptions}
+              managerPollIntervalMs={managerPollIntervalMs}
+              managerBatchSize={managerBatchSize}
+              managerQueryLimit={managerQueryLimit}
+              managerQueue={managerQueue}
+              managerPopSide={managerPopSide}
+              managerTlsSkipVerify={managerTlsSkipVerify}
+              managerRetentionSeconds={managerRetentionSeconds}
+              managerConfigSourceLabel={managerConfigSourceLabel}
+              managerUsageStatisticsEnabled={Boolean(managerCPAUsage?.usageStatisticsEnabled)}
+              onRefresh={() => void loadManagerConfig()}
+              onRequestMonitoringChange={(value) => {
+                setManagerRequestMonitoringEnabled(value);
+              }}
+              onCPABaseInputChange={(value) => {
+                setManagerCPABaseInput(value);
+              }}
+              onCPAManagementKeyInputChange={(value) => {
+                setManagerCPAManagementKeyInput(value);
+              }}
+              onCPAManagementKeyClear={() => {
+                setManagerCPAManagementKeyInput('');
+                setManagerCPAManagementKeyVisible(false);
+              }}
+              onCPAManagementKeyVisibilityToggle={() => {
+                setManagerCPAManagementKeyVisible((visible) => !visible);
+              }}
+              onCollectorModeChange={(value) => {
+                setManagerCollectorMode(value);
+              }}
+              onPollIntervalMsChange={(value) => {
+                setManagerPollIntervalMs(value);
+              }}
+              onBatchSizeChange={(value) => {
+                setManagerBatchSize(value);
+              }}
+              onQueryLimitChange={(value) => {
+                setManagerQueryLimit(value);
+              }}
+              onQueueChange={(value) => {
+                setManagerQueue(value);
+              }}
+              onPopSideChange={(value) => {
+                setManagerPopSide(value);
+              }}
+              onTlsSkipVerifyChange={(value) => {
+                setManagerTlsSkipVerify(value);
+              }}
+            />
+          ) : activeTab === 'visual' ? (
+            <VisualConfigEditor
+              values={visualValues}
+              validationErrors={visualValidationErrors}
+              hasPayloadValidationErrors={visualHasPayloadValidationErrors}
+              disabled={
+                disableControls ||
+                loading ||
+                saving ||
+                managerSaving ||
+                diffModalOpen ||
+                apiKeyMutationInFlight
+              }
+              onChange={setVisualValues}
+              onPersistApiKeyMutation={persistApiKeyMutation}
+              onRefreshApiKeys={refreshApiKeys}
+              onApiKeyOperationStart={beginApiKeyOperation}
+              onApiKeyOperationEnd={endApiKeyOperation}
+            />
+          ) : activeTab === 'source' ? (
+            <div className={styles.sourceWorkspace}>
 
               <div className={styles.editorWrapper}>
                 <Suspense fallback={null}>
@@ -1811,13 +2331,88 @@ export function ConfigPage() {
                 </Suspense>
               </div>
             </div>
-          )}
+          ) : showManagerTabPlaceholder ? (
+            <div role="status">{t('common.loading')}</div>
+          ) : null}
         </div>
       </div>
 
-      {shouldRenderFloatingActions && typeof document !== 'undefined'
-        ? createPortal(floatingActions, document.body)
-        : null}
+      <FloatingActionDock
+        open={hasUnsavedChanges}
+        variant="compact"
+        ariaLabel={t('config_management.unsaved_changes', { defaultValue: 'Unsaved changes' })}
+        leading={
+          <span className={`${styles.dirtyDockLabel} ${getStatusClass()}`}>
+            {getFloatingStatusText()}
+          </span>
+        }
+      >
+        {!isManagerTab ? (
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={handleSave}
+            disabled={
+              disableControls ||
+              loading ||
+              saving ||
+              managerSaving ||
+              apiKeyMutationInFlight ||
+              !isDirty ||
+              diffModalOpen ||
+              (activeTab === 'visual' && hasVisualModeError)
+            }
+            title={t('config_management.diff.title')}
+            aria-label={t('config_management.diff.title')}
+          >
+            {t('config_management.diff.title')}
+          </Button>
+        ) : null}
+        <Button
+          variant="secondary"
+          size="sm"
+          onClick={handleReload}
+          disabled={
+            (isManagerTab ? managerLoading : loading) ||
+            saving ||
+            managerSaving ||
+            apiKeyMutationInFlight ||
+            diffModalOpen
+          }
+          title={t('common.reset')}
+          aria-label={t('common.reset')}
+        >
+          {t('common.reset')}
+        </Button>
+        <Button
+          variant="primary"
+          size="sm"
+          onClick={handleSave}
+          loading={isManagerTab ? managerSaving : saving}
+          disabled={
+            isManagerTab
+              ? disableControls ||
+                managerLoading ||
+                managerSaving ||
+                apiKeyMutationInFlight ||
+                !managerCanSave
+              : disableControls ||
+                loading ||
+                saving ||
+                managerSaving ||
+                apiKeyMutationInFlight ||
+                !isDirty ||
+                diffModalOpen ||
+                hasVisualModeError ||
+                hasVisualValidationErrors
+          }
+          title={t('config_management.save')}
+          aria-label={t('config_management.save')}
+        >
+          <IconCheck size={14} />
+          {t('config_management.save')}
+        </Button>
+      </FloatingActionDock>
       <DiffModal
         open={diffModalOpen}
         original={serverYaml}

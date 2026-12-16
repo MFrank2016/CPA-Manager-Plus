@@ -1,5 +1,5 @@
 import type { TFunction } from 'i18next';
-import type { CodexQuotaState, QuotaResetAccuracy, XaiQuotaState } from '@/types';
+import type { CodexQuotaState, GenericQuotaState, QuotaResetAccuracy, XaiQuotaState } from '@/types';
 import { getSortedCodexResetCreditExpiries } from '@/components/quota/quotaConfigs';
 import type {
   AccountActionCandidate,
@@ -14,6 +14,7 @@ import type {
 import type { AuthFileCodexStatusSummary } from '@/features/authFiles/model/credentialStatus';
 import { isValidQuotaResetAtMs } from '@/utils/quota/formatters';
 import { isCodexMainQuotaWindow } from '@/utils/quota/codexQuota';
+import { resolveGenericQuotaPlanType } from '@/utils/quota/genericQuota';
 import { sumRecentRequests, type RecentRequestBucket } from '@/utils/recentRequests';
 import type { AccountRow } from './accountRows';
 import {
@@ -46,7 +47,15 @@ import {
 } from './quotaRecommendations';
 import type { UsageValueRow, UsageValueSource } from './usageValueRows';
 import { getPlanPresentation, resolveAuthFilePlanType, type PlanPresentation } from '@/utils/plans';
-import { buildAccountSubscriptionPresentation } from './accountSubscriptionPresentation';
+import {
+  buildAccountSubscriptionPresentation,
+  parseValidSubscriptionUntilMs,
+} from './accountSubscriptionPresentation';
+import {
+  getSiwcBindingStatus,
+  readSiwcExpiresAtForDisplay,
+  supportsSiwcBinding,
+} from '@/entities/accounts/siwcBinding';
 import {
   classifyAccountCredentialStatusEvidence,
   getAccountRequestCredentialEvidence,
@@ -141,6 +150,9 @@ export interface AccountDetailQuotaWindow extends Omit<
 export interface AccountDetailResetCreditExpiry {
   id: string;
   expiresAtMs: number;
+  grantedAtMs?: number | null;
+  title?: string | null;
+  description?: string | null;
 }
 
 export interface AccountDetailActionCandidateSummary {
@@ -354,6 +366,8 @@ export interface BuildAccountDetailViewModelOptions {
   valueRow?: UsageValueRow | null;
   codexQuota?: CodexQuotaState | null;
   xaiQuota?: XaiQuotaState | null;
+  genericQuota?: GenericQuotaState | null;
+  snapshotPlanType?: string | null;
   diagnosticsSummary?: MonitoringAnalyticsSummary | null;
   diagnosticsRecentFailure?: MonitoringAnalyticsRecentFailure | null;
   diagnosticsEvents?: MonitoringAnalyticsEventRow[];
@@ -1040,7 +1054,8 @@ const buildOverviewCapacity = (
   return {
     kind: 'percent',
     statusLabelKey: listItem.quota.statusLabelKey,
-    remainingPercent: row.quota.remainingPercent ??
+    remainingPercent:
+      row.quota.remainingPercent ??
       (row.provider === 'xai' ? quotaWindow?.remainingPercent ?? null : null),
     availableGroupCount: null,
     totalGroupCount: null,
@@ -1080,13 +1095,20 @@ const buildOverviewCapacity = (
 const buildOverviewCredential = (
   row: AccountRow,
   codexQuota: CodexQuotaState | null | undefined,
-  t?: TFunction
+  t?: TFunction,
+  genericQuota?: GenericQuotaState | null,
+  snapshotPlanType?: string | null
 ): AccountDetailOverviewCredential => {
   const subscription = buildAccountSubscriptionPresentation({
     row,
     codexQuota,
+    genericQuota,
+    snapshotPlanType,
     t,
   });
+  const supportsSiwc = supportsSiwcBinding(row.raw);
+  const siwcExpiresAt = supportsSiwc ? readSiwcExpiresAtForDisplay(row.raw) : undefined;
+  const siwcExpiresAtMs = siwcExpiresAt ? parseValidSubscriptionUntilMs(siwcExpiresAt) : null;
 
   return {
     statusLabelKey: row.disabled
@@ -1097,9 +1119,31 @@ const buildOverviewCredential = (
       : 'accounts.detail_local_auth_file',
     fields: compactFields([
       field('provider', 'accounts.col_provider', row.provider),
-      field('planType', 'accounts.col_plan', subscription.planPresentation?.fullLabel ?? subscription.effectivePlanType),
+      field(
+        'planType',
+        'accounts.col_plan',
+        subscription.planPresentation?.fullLabel ?? subscription.effectivePlanType
+      ),
       field('updatedAtMs', 'accounts.detail_updated_at', row.updatedAtMs, 'timestamp'),
-      field('subscriptionUntilMs', subscription.subscriptionUntilLabelKey, subscription.subscriptionUntilMs, 'quota_reset'),
+      field(
+        'subscriptionUntilMs',
+        subscription.subscriptionUntilLabelKey,
+        subscription.subscriptionUntilMs,
+        'quota_reset'
+      ),
+      supportsSiwc
+        ? field(
+            'siwcStatus',
+            'siwc.detail_status_label',
+            `siwc.${getSiwcBindingStatus(row.raw)}`,
+            'i18n'
+          )
+        : null,
+      supportsSiwc && siwcExpiresAt
+        ? siwcExpiresAtMs !== null
+          ? field('siwcExpiresAt', 'siwc.detail_expires_label', siwcExpiresAtMs, 'timestamp')
+          : field('siwcExpiresAt', 'siwc.detail_expires_label', siwcExpiresAt)
+        : null,
       field('authIndex', 'accounts.detail_auth_index', presentOverviewText(row.authIndex)),
       field('priority', 'accounts.col_priority', row.priority ?? 0, 'number'),
     ]),
@@ -1474,7 +1518,13 @@ export const buildAccountDetailViewModel = (
       row.provider === 'xai' ? quotaWindows : accountQuotaWindows,
       listItem
     ),
-    credential: buildOverviewCredential(row, options.codexQuota, options.t),
+    credential: buildOverviewCredential(
+      row,
+      options.codexQuota,
+      options.t,
+      options.genericQuota,
+      options.snapshotPlanType
+    ),
     recentStatus: buildOverviewRecentStatus(
       row,
       overviewDecision,
@@ -1502,10 +1552,20 @@ export const buildAccountDetailViewModel = (
       fileName: row.fileName,
       accountLabel: row.accountLabel,
       provider: row.provider,
-      planType: row.planType,
+      planType:
+        options.codexQuota?.planType ??
+        resolveGenericQuotaPlanType(options.genericQuota?.subscription) ??
+        row.planType ??
+        options.snapshotPlanType ??
+        null,
       planPresentation: getPlanPresentation({
         provider: row.provider,
-        planType: options.codexQuota?.planType ?? row.planType ?? resolveAuthFilePlanType(row.raw),
+        planType:
+          options.codexQuota?.planType ??
+          resolveGenericQuotaPlanType(options.genericQuota?.subscription) ??
+          row.planType ??
+          options.snapshotPlanType ??
+          resolveAuthFilePlanType(row.raw),
         t: options.t,
       }),
       authIndex: row.authIndex,
@@ -1534,7 +1594,13 @@ export const buildAccountDetailViewModel = (
       resetCreditsAvailableCount: options.codexQuota?.rateLimitResetCreditsAvailableCount ?? null,
       resetCreditExpiries: getSortedCodexResetCreditExpiries(
         options.codexQuota?.rateLimitResetCredits
-      ).map((item) => ({ id: item.id, expiresAtMs: item.expiresAtMs })),
+      ).map((item) => ({
+        id: item.id,
+        expiresAtMs: item.expiresAtMs,
+        grantedAtMs: item.grantedAtMs,
+        title: item.title,
+        description: item.description,
+      })),
     },
     auth: {
       fields: buildAuthFields(row),

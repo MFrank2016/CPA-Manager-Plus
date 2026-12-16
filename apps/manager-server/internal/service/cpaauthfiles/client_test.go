@@ -12,6 +12,43 @@ import (
 	"testing"
 )
 
+type physicalProbeTransport func(*http.Request) (*http.Response, error)
+
+func (f physicalProbeTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type unreadPhysicalBody struct {
+	t      *testing.T
+	closed bool
+}
+
+func (b *unreadPhysicalBody) Read([]byte) (int, error) {
+	b.t.Fatal("physical probe read credential content")
+	return 0, io.EOF
+}
+func (b *unreadPhysicalBody) Close() error { b.closed = true; return nil }
+
+func TestPhysicalFileExistsUsesDiskEndpointWithoutReadingCredential(t *testing.T) {
+	for _, tc := range []struct {
+		status      int
+		wantPresent bool
+		wantError   bool
+	}{
+		{http.StatusOK, true, false}, {http.StatusNotFound, false, false}, {http.StatusInternalServerError, false, true},
+	} {
+		body := &unreadPhysicalBody{t: t}
+		client := New(&http.Client{Transport: physicalProbeTransport(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path != "/v0/management/auth-files/download" || r.URL.Query().Get("name") != "shared.json" || r.Header.Get("Authorization") != "Bearer key" {
+				t.Fatalf("wrong physical probe request: %s", r.URL.Path)
+			}
+			return &http.Response{StatusCode: tc.status, Body: body, Header: make(http.Header)}, nil
+		})})
+		present, err := client.PhysicalFileExists(context.Background(), "http://cpa.test", "key", "shared.json")
+		if present != tc.wantPresent || (err != nil) != tc.wantError || !body.closed {
+			t.Fatalf("status=%d present=%t err=%v closed=%t", tc.status, present, err, body.closed)
+		}
+	}
+}
+
 func TestParseAndVerifyIdentity(t *testing.T) {
 	files, err := Parse([]byte(`{"auth_files":[{"id":"runtime-codex","name":"codex-auth.json","auth_index":"7","provider":"codex","account":"user@example.com","account_id":"acct-123","disabled":"true"}]}`))
 	if err != nil {
@@ -1522,5 +1559,260 @@ func TestClientFetchAndFindAcceptSingleAuthFileObject(t *testing.T) {
 	}
 	if !ok || file.Name != "single.json" || file.AuthIndex != "single-index" {
 		t.Fatalf("file=%#v ok=%t", file, ok)
+	}
+}
+
+func TestRuntimeOnlyParsing(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  map[string]any
+		want bool
+	}{
+		{
+			name: "absent",
+			raw:  map[string]any{"id": "1"},
+			want: false,
+		},
+		{
+			name: "runtime_only true bool",
+			raw:  map[string]any{"id": "1", "runtime_only": true},
+			want: true,
+		},
+		{
+			name: "runtimeOnly string true",
+			raw:  map[string]any{"id": "1", "runtimeOnly": "true"},
+			want: true,
+		},
+		{
+			name: "runtime_only string 1",
+			raw:  map[string]any{"id": "1", "runtime_only": "1"},
+			want: true,
+		},
+		{
+			name: "runtime_only number 1",
+			raw:  map[string]any{"id": "1", "runtime_only": float64(1)},
+			want: true,
+		},
+		{
+			name: "runtime_only false bool",
+			raw:  map[string]any{"id": "1", "runtime_only": false},
+			want: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := FromMap(tc.raw)
+			if got.RuntimeOnly != tc.want {
+				t.Fatalf("RuntimeOnly = %v, want %v", got.RuntimeOnly, tc.want)
+			}
+		})
+	}
+}
+
+func TestClient_FetchStrictInventory_Contract(t *testing.T) {
+	tests := []struct {
+		name      string
+		body      string
+		wantCount int
+		wantErr   bool
+	}{
+		{
+			name:      "valid non-empty",
+			body:      `{"files": [{"id": "auth-1", "name": "cred.json", "runtime_only": false}]}`,
+			wantCount: 1,
+			wantErr:   false,
+		},
+		{
+			name:      "valid empty",
+			body:      `{"files": []}`,
+			wantCount: 0,
+			wantErr:   false,
+		},
+		{
+			name:    "malformed root empty object",
+			body:    `{}`,
+			wantErr: true,
+		},
+		{
+			name:    "null list",
+			body:    `{"files": null}`,
+			wantErr: true,
+		},
+		{
+			name:    "wrong list type string",
+			body:    `{"files": "bad"}`,
+			wantErr: true,
+		},
+		{
+			name:    "empty object item",
+			body:    `{"files": [{}]}`,
+			wantErr: true,
+		},
+		{
+			name:    "non-object item string",
+			body:    `{"files": ["bad"]}`,
+			wantErr: true,
+		},
+		{
+			name:    "non-object item null",
+			body:    `{"files": [null]}`,
+			wantErr: true,
+		},
+		{
+			name:    "not json object root array",
+			body:    `[]`,
+			wantErr: true,
+		},
+		{
+			name:    "duplicate files field",
+			body:    `{"files": [], "files": []}`,
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer server.Close()
+
+			client := New(server.Client())
+			files, err := client.FetchStrictInventory(context.Background(), server.URL, "mgmt")
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got nil")
+				}
+				if !errors.Is(err, ErrMalformedAuthFilesResponse) {
+					t.Fatalf("expected ErrMalformedAuthFilesResponse, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(files) != tt.wantCount {
+				t.Fatalf("files count = %d, want %d", len(files), tt.wantCount)
+			}
+		})
+	}
+}
+
+// TestActionErrorProvesNoMutationClassifiesFailedPatches pins which failed
+// management PATCHes are proven not to have changed CPA state. Only a request
+// CPAMP refused before sending it, or a definite 4xx rejection with an error
+// body, qualifies; everything else may have been applied.
+func TestActionErrorProvesNoMutationClassifiesFailedPatches(t *testing.T) {
+	cases := []struct {
+		name   string
+		reply  func(w http.ResponseWriter)
+		wantNo bool
+	}{
+		{
+			name: "rejection-with-error-body",
+			reply: func(w http.ResponseWriter) {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":"credential is locked by policy"}`))
+			},
+			wantNo: true,
+		},
+		{
+			name: "rejection-without-body",
+			reply: func(w http.ResponseWriter) {
+				w.WriteHeader(http.StatusConflict)
+			},
+		},
+		{
+			name: "gateway-5xx",
+			reply: func(w http.ResponseWriter) {
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = w.Write([]byte(`{"error":"bad gateway"}`))
+			},
+		},
+		{
+			name: "gateway-timeout",
+			reply: func(w http.ResponseWriter) {
+				w.WriteHeader(http.StatusRequestTimeout)
+				_, _ = w.Write([]byte(`{"error":"timeout"}`))
+			},
+		},
+		{
+			name: "unconfirmed-success-body",
+			reply: func(w http.ResponseWriter) {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"message":"accepted"}`))
+			},
+		},
+		{
+			name: "connection-closed",
+			reply: func(w http.ResponseWriter) {
+				hijacker, ok := w.(http.Hijacker)
+				if !ok {
+					t.Error("response writer does not support hijacking")
+					return
+				}
+				conn, _, err := hijacker.Hijack()
+				if err != nil {
+					t.Errorf("hijack connection: %v", err)
+					return
+				}
+				_ = conn.Close()
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != authFilesStatusPath {
+					http.NotFound(w, r)
+					return
+				}
+				tc.reply(w)
+			}))
+			defer server.Close()
+
+			target := StatusMutationTarget{
+				Selector: "runtime-1",
+				File:     File{ID: "runtime-1", Name: "shared.json", AuthIndex: "auth-1", Provider: "codex"},
+				Scope:    StatusMutationScopeCredential,
+			}
+			err := New(server.Client()).PatchDisabledTarget(context.Background(), server.URL, "mgmt", target, false)
+			if err == nil {
+				t.Fatal("patch error = nil, want a failed management PATCH")
+			}
+			if got := ActionErrorProvesNoMutation(err); got != tc.wantNo {
+				t.Fatalf("ActionErrorProvesNoMutation(%v) = %v, want %v", err, got, tc.wantNo)
+			}
+		})
+	}
+}
+
+func TestActionErrorProvesNoMutationTreatsPreflightRejectionAsUnsent(t *testing.T) {
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	}))
+	defer server.Close()
+
+	target := StatusMutationTarget{
+		Selector: "shared.json",
+		File:     File{ID: "runtime-1", Name: "shared.json", AuthIndex: "auth-1", Provider: "codex"},
+		Scope:    StatusMutationScopeSourceFile,
+	}
+	err := New(server.Client()).PatchDisabledTarget(context.Background(), server.URL, "mgmt", target, false)
+	if !errors.Is(err, ErrStatusMutationScopeAmbiguous) {
+		t.Fatalf("patch error = %v, want ErrStatusMutationScopeAmbiguous", err)
+	}
+	if calls != 0 {
+		t.Fatalf("request calls = %d, want none for a preflight rejection", calls)
+	}
+	if !ActionErrorProvesNoMutation(err) {
+		t.Fatalf("ActionErrorProvesNoMutation(%v) = false, want true for an unsent request", err)
+	}
+	if ActionErrorProvesNoMutation(nil) {
+		t.Fatal("ActionErrorProvesNoMutation(nil) = true, want false")
 	}
 }

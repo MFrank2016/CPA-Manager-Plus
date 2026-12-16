@@ -1000,7 +1000,7 @@ func TestPrepareAuthFileWriteMutationVerifiesCompleteSourceMembership(t *testing
 	prepared, err := New(nil).prepareAuthFileWriteMutation(context.Background(), store.Setup{
 		CPAUpstreamURL: server.URL,
 		ManagementKey:  "mgmt",
-	}, mutation)
+	}, req, mutation)
 	if err != nil {
 		t.Fatalf("prepare write mutation: %v", err)
 	}
@@ -1049,7 +1049,7 @@ func TestPrepareAuthFileWriteMutationRejectsChangedSourceContent(t *testing.T) {
 	_, err := New(nil).prepareAuthFileWriteMutation(context.Background(), store.Setup{
 		CPAUpstreamURL: server.URL,
 		ManagementKey:  "mgmt",
-	}, mutation)
+	}, nil, mutation)
 	if !errors.Is(err, cpaauthfiles.ErrIdentityMismatch) || !strings.Contains(err.Error(), "content changed") {
 		t.Fatalf("prepare write mutation error = %v, want content identity mismatch", err)
 	}
@@ -1242,7 +1242,7 @@ func TestPrepareAuthFileWriteMutationRejectsAddedSourceMember(t *testing.T) {
 	_, err = New(nil).prepareAuthFileWriteMutation(context.Background(), store.Setup{
 		CPAUpstreamURL: server.URL,
 		ManagementKey:  "mgmt",
-	}, mutation)
+	}, nil, mutation)
 	if !errors.Is(err, cpaauthfiles.ErrDeleteMutationScopeAmbiguous) {
 		t.Fatalf("prepare write mutation error = %v, want ErrDeleteMutationScopeAmbiguous", err)
 	}
@@ -1632,8 +1632,8 @@ func TestIsManagementPath(t *testing.T) {
 		{path: "/v0/management/auth-files/status", want: true},
 		{path: "/v0/management/api-call", want: true},
 		{path: "/v0/management/api-key-usage", want: true},
-		{path: "/v0/resource/plugins", want: true},
-		{path: "/v0/resource/plugins/codex-invite/invite", want: true},
+		{path: "/v0/resource/plugins", want: false},
+		{path: "/v0/resource/plugins/codex-invite/invite", want: false},
 		{path: "/v0/resource/plugin", want: false},
 		{path: "/v0/resource/plugin-store", want: false},
 		{path: "/v1/models", want: false},
@@ -1682,13 +1682,32 @@ func TestIsCPAPluginManagementPath(t *testing.T) {
 	}{
 		{path: "/v0/management/codex-invite/accounts", want: true},
 		{path: "/v0/management/sample-plugin/custom/action", want: true},
+		{path: "/v0/management/custom-auth-url/action", want: true},
 		{path: "/v0/management/accounts", want: false},
+		{path: "/v0/management/api-keys", want: false},
 		{path: "/v0/management/accounts/", want: false},
 		{path: "/v0/management/config", want: false},
 		{path: "/v0/management/reload", want: false},
 		{path: "/v0/management/plugins/demo/custom", want: false},
 		{path: "/v0/management/plugin-store/demo/install", want: false},
 		{path: "/v0/management/usage", want: false},
+		{path: "/v0/management/oauth-callback", want: false},
+		{path: "/v0/management/config.yaml", want: false},
+		{path: "/v0/management/oauth-excluded-models", want: false},
+		{path: "/v0/management/oauth-model-alias", want: false},
+		{path: "/v0/management/oauth-request-scoped-errors", want: false},
+		{path: "/v0/management/quota/providers", want: false},
+		{path: "/v0/management/vertex/import", want: false},
+		{path: "/v0/management/logs", want: false},
+		{path: "/v0/management/request-log", want: false},
+		{path: "/v0/management/oauth-callback/", want: false},
+		{path: "/v0/management/oauth-session", want: false},
+		{path: "/v0/management/oauth-session/", want: false},
+		{path: "/v0/management/get-auth-status", want: false},
+		{path: "/v0/management/codex-auth-url", want: false},
+		{path: "/v0/management/kimi-ai-auth-url", want: false},
+		{path: "/v0/management/kimi-ai-auth-url/", want: false},
+		{path: "/v0/management/acme-cloud-auth-url", want: false},
 		{path: "/v0/resource/plugins/codex-invite/invite", want: false},
 		{path: "/v0/management", want: false},
 		{path: "/v0/management/", want: false},
@@ -1805,5 +1824,95 @@ func TestRewritePluginManagementOriginBodyLeavesOtherBodies(t *testing.T) {
 	}
 	if string(raw) != `{"refresh":true}` {
 		t.Fatalf("body = %q", raw)
+	}
+}
+
+func TestRewritePluginManagementOriginBodyRejectsOversizedBody(t *testing.T) {
+	target, err := url.Parse("http://cpa.local:8317")
+	if err != nil {
+		t.Fatalf("parse target: %v", err)
+	}
+
+	oversized := bytes.Repeat([]byte("a"), int(maxPluginManagementOriginBodyBytes)+1)
+	req, err := http.NewRequest(
+		http.MethodPost,
+		"/v0/management/codex-invite/invite",
+		bytes.NewReader(oversized),
+	)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	err = rewritePluginManagementOriginBody(req, target)
+	if !errors.Is(err, errPluginManagementBodyTooLarge) {
+		t.Fatalf("rewritePluginManagementOriginBody() error = %v, want %v", err, errPluginManagementBodyTooLarge)
+	}
+}
+
+func TestProxyStripsIncomingCookiesBeforeForwardingToUpstreamCPA(t *testing.T) {
+	var capturedManagementCookie string
+	var capturedModelsCookie string
+	var capturedAuthorization string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v0/management/usage":
+			capturedManagementCookie = r.Header.Get("Cookie")
+			capturedAuthorization = r.Header.Get("Authorization")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/v1/models":
+			capturedModelsCookie = r.Header.Get("Cookie")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.sqlite"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	setup := store.Setup{
+		CPAUpstreamURL: upstream.URL,
+		ManagementKey:  "cpa-secret-key",
+	}
+	if err := st.SaveSetup(context.Background(), setup); err != nil {
+		t.Fatalf("save setup: %v", err)
+	}
+	svc := New(managerconfig.New(config.Config{}, st, nil), st)
+
+	mgmtReq := httptest.NewRequest(http.MethodGet, "/v0/management/usage", nil)
+	mgmtReq.Header.Set("Cookie", "CF_Authorization=edge-jwt; other=1")
+	mgmtW := httptest.NewRecorder()
+	svc.ProxyManagement(mgmtW, mgmtReq, func(w http.ResponseWriter, status int, err error) {
+		t.Fatalf("proxy error %d: %v", status, err)
+	})
+	if mgmtW.Code != http.StatusOK {
+		t.Fatalf("management status = %d, want 200", mgmtW.Code)
+	}
+	if capturedManagementCookie != "" {
+		t.Fatalf("upstream received Cookie header %q, want stripped", capturedManagementCookie)
+	}
+	if capturedAuthorization != "Bearer cpa-secret-key" {
+		t.Fatalf("upstream Authorization = %q, want Bearer cpa-secret-key", capturedAuthorization)
+	}
+
+	modelReq := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	modelReq.Header.Set("Cookie", "CF_Authorization=edge-jwt")
+	modelW := httptest.NewRecorder()
+	svc.ProxyModelList(modelW, modelReq, func(w http.ResponseWriter, status int, err error) {
+		t.Fatalf("model proxy error %d: %v", status, err)
+	}, func(w http.ResponseWriter) {
+		t.Fatal("unexpected methodNotAllowed")
+	})
+	if modelW.Code != http.StatusOK {
+		t.Fatalf("model list status = %d, want 200", modelW.Code)
+	}
+	if capturedModelsCookie != "" {
+		t.Fatalf("upstream /v1/models received Cookie header %q, want stripped", capturedModelsCookie)
 	}
 }

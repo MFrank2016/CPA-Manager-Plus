@@ -15,7 +15,11 @@ import {
   getServiceTierMultiplier,
   inferCacheInputMode,
   isOpaqueUsageSourceId,
+  clearModelPriceFallback,
+  loadModelPriceFallback,
   loadModelPrices,
+  resetModelPriceFallbacks,
+  saveModelPriceFallback,
   normalizeAnalyticsModel,
   normalizeCacheAccounting,
   normalizeUsageSourceId,
@@ -196,13 +200,22 @@ describe('usage source candidates', () => {
       isOpaqueUsageSourceId('h:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef')
     ).toBe(true);
     expect(isOpaqueUsageSourceId('k:0123456789abcdef')).toBe(true);
+    expect(isOpaqueUsageSourceId('k:0123456789ABCDEF')).toBe(true);
     expect(isOpaqueUsageSourceId('m:sk-1...cdef')).toBe(true);
     expect(isOpaqueUsageSourceId('m:sk******ef')).toBe(true);
     expect(isOpaqueUsageSourceId('t:codex')).toBe(false);
     expect(isOpaqueUsageSourceId('codex')).toBe(false);
     expect(isOpaqueUsageSourceId('api.example.com')).toBe(false);
     expect(isOpaqueUsageSourceId('h:not-a-64-char-hex')).toBe(false);
+    expect(isOpaqueUsageSourceId('k:not-16-char-hex')).toBe(false);
+    expect(isOpaqueUsageSourceId('k:legacy-short')).toBe(false);
+    expect(isOpaqueUsageSourceId('k:1234')).toBe(false);
     expect(isOpaqueUsageSourceId('')).toBe(false);
+  });
+
+  it('preserves non-standard historical k: usage sources without stripping or failing', () => {
+    expect(normalizeUsageSourceId('k:legacy-short')).toBe('k:legacy-short');
+    expect(normalizeUsageSourceId('k:upstream-key')).toBe('k:upstream-key');
   });
 });
 
@@ -541,7 +554,7 @@ describe('usage token helpers', () => {
           cache_creation_tokens: 1,
         },
       })
-    ).toBe(43);
+    ).toBe(40);
   });
 
   it('uses Anthropic cache input fields when total tokens are missing', () => {
@@ -1717,5 +1730,103 @@ describe('model price storage', () => {
       expect.objectContaining({ mode: 'fast', serviceTier: 'priority', prompt: 12.5 }),
     ]);
     expect(prices['gpt-ambiguous'].serviceTiers).toBeUndefined();
+  });
+});
+
+describe('model price failed-save fallback', () => {
+  const scopeKey = JSON.stringify([
+    'https://gateway.test',
+    'sk-management-secret',
+    'https://manager.test',
+  ]);
+  const prices = { 'a-model': { prompt: 1, completion: 2, cache: 0 } };
+
+  afterEach(() => {
+    resetModelPriceFallbacks();
+  });
+
+  it('keeps a failed save in memory without persisting the management key', () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        store.set(key, value);
+      },
+      removeItem: (key: string) => {
+        store.delete(key);
+      },
+      clear: () => store.clear(),
+      key: (index: number) => Array.from(store.keys())[index] ?? null,
+      get length() {
+        return store.size;
+      },
+    });
+
+    saveModelPriceFallback(scopeKey, prices);
+
+    expect(loadModelPriceFallback(scopeKey)).toEqual(prices);
+    expect(store.size).toBe(0);
+    expect(Array.from(store.entries()).flat().join('\u0000')).not.toContain('sk-management-secret');
+
+    clearModelPriceFallback(scopeKey);
+    expect(loadModelPriceFallback(scopeKey)).toEqual({});
+
+    saveModelPriceFallback(scopeKey, prices);
+    resetModelPriceFallbacks();
+    expect(loadModelPriceFallback(scopeKey)).toEqual({});
+  });
+
+  it('never returns another scope fallback', () => {
+    saveModelPriceFallback(scopeKey, prices);
+    expect(loadModelPriceFallback(JSON.stringify(['https://other.test', 'b', 'c']))).toEqual({});
+    expect(loadModelPriceFallback('')).toEqual({});
+  });
+});
+
+describe('extractTotalTokens fallback accounting', () => {
+  it('does not double count cached or reasoning tokens for OpenAI included_in_input payloads', () => {
+    expect(
+      extractTotalTokens({
+        provider: 'openai',
+        model: 'gpt-5',
+        tokens: {
+          input_tokens: 100,
+          output_tokens: 50,
+          reasoning_tokens: 30,
+          cached_tokens: 40,
+        },
+      })
+    ).toBe(150);
+  });
+
+  it('adds separate cache buckets for Anthropic without double counting reasoning tokens', () => {
+    expect(
+      extractTotalTokens({
+        provider: 'anthropic',
+        model: 'claude-sonnet-4-5',
+        tokens: {
+          input_tokens: 100,
+          output_tokens: 50,
+          reasoning_tokens: 30,
+          cache_read_tokens: 20,
+          cache_creation_tokens: 10,
+        },
+      })
+    ).toBe(180);
+  });
+
+  it('adds separate reasoning tokens for Gemini without double counting cached input', () => {
+    expect(
+      extractTotalTokens({
+        provider: 'gemini',
+        model: 'gemini-2.5-pro',
+        tokens: {
+          input_tokens: 100,
+          output_tokens: 50,
+          reasoning_tokens: 30,
+          cached_tokens: 40,
+        },
+      })
+    ).toBe(180);
   });
 });

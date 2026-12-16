@@ -9,9 +9,8 @@ import type {
   ClaudeQuotaState,
   CodexQuotaState,
   CredentialScopedQuotaState,
-  DevinQuotaState,
+  GenericQuotaState,
   KimiQuotaState,
-  MetaQuotaState,
   XaiQuotaState,
 } from '@/types';
 import { obfuscatedStorage } from '@/services/storage/secureStorage';
@@ -25,17 +24,15 @@ interface QuotaStoreState {
   antigravityQuota: Record<string, AntigravityQuotaState>;
   claudeQuota: Record<string, ClaudeQuotaState>;
   codexQuota: Record<string, CodexQuotaState>;
-  devinQuota: Record<string, DevinQuotaState>;
   kimiQuota: Record<string, KimiQuotaState>;
-  metaQuota: Record<string, MetaQuotaState>;
   xaiQuota: Record<string, XaiQuotaState>;
+  genericQuota: Record<string, GenericQuotaState>;
   setAntigravityQuota: (updater: QuotaUpdater<Record<string, AntigravityQuotaState>>) => void;
   setClaudeQuota: (updater: QuotaUpdater<Record<string, ClaudeQuotaState>>) => void;
   setCodexQuota: (updater: QuotaUpdater<Record<string, CodexQuotaState>>) => void;
-  setDevinQuota: (updater: QuotaUpdater<Record<string, DevinQuotaState>>) => void;
   setKimiQuota: (updater: QuotaUpdater<Record<string, KimiQuotaState>>) => void;
-  setMetaQuota: (updater: QuotaUpdater<Record<string, MetaQuotaState>>) => void;
   setXaiQuota: (updater: QuotaUpdater<Record<string, XaiQuotaState>>) => void;
+  setGenericQuota: (updater: QuotaUpdater<Record<string, GenericQuotaState>>) => void;
   activateQuotaCacheScope: (scope: string) => void;
   clearQuotaCache: () => void;
 }
@@ -51,10 +48,9 @@ const emptyQuotaState = {
   antigravityQuota: {},
   claudeQuota: {},
   codexQuota: {},
-  devinQuota: {},
   kimiQuota: {},
-  metaQuota: {},
   xaiQuota: {},
+  genericQuota: {},
 };
 
 type PersistableQuotaState = CredentialScopedQuotaState & {
@@ -157,21 +153,17 @@ export const useQuotaStore = create<QuotaStoreState>()(
         set((state) => ({
           codexQuota: resolveUpdater(updater, state.codexQuota),
         })),
-      setDevinQuota: (updater) =>
-        set((state) => ({
-          devinQuota: resolveUpdater(updater, state.devinQuota),
-        })),
       setKimiQuota: (updater) =>
         set((state) => ({
           kimiQuota: resolveUpdater(updater, state.kimiQuota),
         })),
-      setMetaQuota: (updater) =>
-        set((state) => ({
-          metaQuota: resolveUpdater(updater, state.metaQuota),
-        })),
       setXaiQuota: (updater) =>
         set((state) => ({
           xaiQuota: resolveUpdater(updater, state.xaiQuota),
+        })),
+      setGenericQuota: (updater) =>
+        set((state) => ({
+          genericQuota: resolveUpdater(updater, state.genericQuota),
         })),
       activateQuotaCacheScope: (scope) =>
         set((state) => {
@@ -203,10 +195,9 @@ export const useQuotaStore = create<QuotaStoreState>()(
         antigravityQuota: filterPersistableQuotaStates(state.antigravityQuota),
         claudeQuota: filterPersistableQuotaStates(state.claudeQuota),
         codexQuota: filterPersistableCodexQuota(state.codexQuota),
-        devinQuota: filterPersistableQuotaStates(state.devinQuota),
         kimiQuota: filterPersistableQuotaStates(state.kimiQuota),
-        metaQuota: filterPersistableQuotaStates(state.metaQuota),
         xaiQuota: filterPersistableQuotaStates(state.xaiQuota),
+        genericQuota: filterPersistableQuotaStates(state.genericQuota),
       }),
       merge: (persistedState, currentState) => {
         const persisted = persistedState as Partial<QuotaStoreState> | undefined;
@@ -216,10 +207,9 @@ export const useQuotaStore = create<QuotaStoreState>()(
           antigravityQuota: filterPersistableQuotaStates(persisted?.antigravityQuota),
           claudeQuota: filterPersistableQuotaStates(persisted?.claudeQuota),
           codexQuota: filterPersistableCodexQuota(persisted?.codexQuota),
-          devinQuota: filterPersistableQuotaStates(persisted?.devinQuota),
           kimiQuota: filterPersistableQuotaStates(persisted?.kimiQuota),
-          metaQuota: filterPersistableQuotaStates(persisted?.metaQuota),
           xaiQuota: filterPersistableQuotaStates(persisted?.xaiQuota),
+          genericQuota: filterPersistableQuotaStates(persisted?.genericQuota),
         };
       },
     }

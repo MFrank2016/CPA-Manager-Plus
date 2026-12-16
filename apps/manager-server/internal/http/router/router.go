@@ -5,10 +5,12 @@ import (
 	"strings"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/app"
+	routingdomain "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/routing"
 	accountactioncontroller "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/accountaction"
 	apikeyaliascontroller "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/apikeyalias"
 	automationcontroller "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/automation"
 	codexinspectioncontroller "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/codexinspection"
+	cpaupdatecontroller "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/cpaupdate"
 	dashboardcontroller "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/dashboard"
 	healthcontroller "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/health"
 	managerconfigcontroller "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/managerconfig"
@@ -23,6 +25,8 @@ import (
 	updatecheckcontroller "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/updatecheck"
 	usagecontroller "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/usage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/requestbody"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/response"
 	proxysvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/proxy"
 )
 
@@ -46,9 +50,28 @@ func New(appCtx *app.Context) http.Handler {
 
 	mux := http.NewServeMux()
 	updates := &updatecheckcontroller.Handler{App: appCtx}
+	cpaUpdates := &cpaupdatecontroller.Handler{App: appCtx}
 	mux.HandleFunc("/usage-service/updates", middleware.WithCORS(appCtx.Config, updates.Handle))
 	mux.HandleFunc("/usage-service/updates/", middleware.WithCORS(appCtx.Config, updates.Handle))
+	mux.HandleFunc("/usage-service/runtime/updates", middleware.WithCORS(appCtx.Config, cpaUpdates.Handle))
+	mux.HandleFunc("/usage-service/runtime/updates/", middleware.WithCORS(appCtx.Config, cpaUpdates.Handle))
 	mux.HandleFunc("/health", middleware.WithCORS(appCtx.Config, healthHandler.Health))
+	// The legacy application is selected only after startup admission and
+	// initialization. Fresh and pending startup use separate handlers and must
+	// never emit this explicit legacy-mode acknowledgement. Public Ingress
+	// denies this namespace; it is not a Gateway-safety qualification endpoint.
+	mux.HandleFunc("/internal/routing/fresh-authority", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if r.URL.EscapedPath() != r.URL.Path || r.URL.RawQuery != "" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
 	mux.HandleFunc("/status", middleware.WithCORS(appCtx.Config, systemHandler.Status))
 	mux.HandleFunc("/usage-service/info", middleware.WithCORS(appCtx.Config, systemHandler.Info))
 	mux.HandleFunc("/usage-service/config", middleware.WithCORS(appCtx.Config, managerConfigHandler.Handle))
@@ -57,19 +80,32 @@ func New(appCtx *app.Context) http.Handler {
 	mux.HandleFunc("/usage-service/quota-cooldowns/", middleware.WithCORS(appCtx.Config, quotaCooldownHandler.Handle))
 	mux.HandleFunc("/setup", middleware.WithCORS(appCtx.Config, setupHandler.Setup))
 	mux.HandleFunc("/management.html", panelHandler.ManagementHTML)
-	mux.HandleFunc("/favicon.ico", panelHandler.Favicon)
-	mux.HandleFunc("/apple-touch-icon.png", panelHandler.AppleTouchIcon)
 	mux.HandleFunc("/", rootHandler(appCtx, usageHandler, modelPriceHandler, apiKeyAliasHandler, accountActionHandler, codexInspectionHandler, dashboardHandler, monitoringHandler, quotaSnapshotHandler, managerConfigHandler, proxyHandler))
 
-	return middleware.NoIndex(middleware.Recovery(middleware.RequestLogger(refuseNonCanonicalProxyPaths(mux))))
+	// ServeMux answers a dirty path with a 301 onto the cleaned one, so the v8
+	// API-key subtree is refused before that rewrite — otherwise a client that
+	// follows the redirect, still holding its admin header, would turn a refused
+	// shape into an admitted read. It wraps the mux directly, so the cross-site
+	// rejection below still answers first.
+	var routes http.Handler = refuseNonCanonicalV8APIKeysPath(mux)
+	// Admin authorization is a request header, so a cross-site caller cannot
+	// gain authority by being cross-site. The rejection still matters: it stops
+	// a sandboxed plugin document from using this API as a confused deputy, and
+	// it keeps the admin surface unreachable from any origin other than the one
+	// that served the Console. Plugin resources are exempt because they carry
+	// their own fail-closed policy and must stay reachable from the sandbox. The
+	// exemption is the canonical request shape, not a raw prefix: an encoded or
+	// dot-segment path never reaches the proxy as a plugin resource, so it must
+	// not skip the cross-site check either.
+	routes = middleware.RejectCrossSiteAdmin(routes, proxysvc.IsCanonicalPluginResourceRequest)
+	return middleware.NoIndex(middleware.Recovery(middleware.RequestLogger(requestbody.Middleware(requestbody.DefaultReadIdleTimeout, routingdomain.ProtectFixedDiscovery(routes, routingdomain.DiscoveryHandler{})))))
 }
 
-// refuseNonCanonicalProxyPaths fails closed with 404 before http.ServeMux can
-// normalize or 301/307-redirect non-canonical proxy request targets.
-func refuseNonCanonicalProxyPaths(next http.Handler) http.Handler {
+// refuseNonCanonicalV8APIKeysPath answers dirty proxy namespace paths with an
+// exact 404 before ServeMux can clean or redirect them onto a canonical route.
+func refuseNonCanonicalV8APIKeysPath(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if proxysvc.IsNonCanonicalProxyNamespaceRequest(r) {
-			proxysvc.CloseUnreadRequestBody(w, r)
 			w.Header().Set("Cache-Control", "no-store")
 			http.NotFound(w, r)
 			return
@@ -92,24 +128,52 @@ func rootHandler(
 	proxyHandler *proxycontroller.Handler,
 ) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// Whitelisted CPA v8 routes enforce exact per-path method sets (GET on
+		// /config/api-keys and /credentials, GET and PUT on /config/api-keys/<family>,
+		// POST on /models/refresh, one exact method per /oauth/* route, and GET/POST
+		// on /plugins/<id>/quota). Answer bare OPTIONS probes, untrusted origins, and
+		// disallowed preflights with 405 rather than falling through to the generic
+		// 204 preflight branch, while admitting valid CORS preflights when
+		// middleware.WriteCORS trusts the Origin and Access-Control-Request-Method
+		// names a method allowed on that path. This still runs inside
+		// RejectCrossSiteAdmin, so a sandboxed document cannot reach it.
+		if (proxysvc.IsCPAV8APIKeysConfigPath(r.URL.Path) ||
+			proxysvc.IsCPAV8ModelsRefreshPath(r.URL.Path) ||
+			proxysvc.IsCPAV8CredentialsPath(r.URL.Path) ||
+			proxysvc.IsCPAV8OAuthPath(r.URL.Path) ||
+			proxysvc.IsCPAV8PluginQuotaPath(r.URL.Path)) && r.Method == http.MethodOptions {
+			middleware.WriteCORS(appCtx.Config, w, r)
+			if strings.TrimSpace(r.Header.Get("Origin")) != "" &&
+				w.Header().Get("Access-Control-Allow-Origin") != "" &&
+				isAllowedCPAV8PreflightMethod(r.URL.Path, strings.TrimSpace(r.Header.Get("Access-Control-Request-Method"))) {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			response.MethodNotAllowed(w)
+			return
+		}
+		if proxysvc.IsUnexposedCPAV8ManagementSubtreePath(r.URL.Path) {
+			http.NotFound(w, r)
+			return
+		}
 		if r.Method == http.MethodOptions {
 			middleware.WriteCORS(appCtx.Config, w, r)
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		if strings.HasPrefix(r.URL.Path, "/v0/management/model-prices") {
+		if hasManagementFamilyPrefix(r.URL.Path, "/v0/management/model-prices") {
 			middleware.WithCORS(appCtx.Config, modelPriceHandler.Handle)(w, r)
 			return
 		}
-		if strings.HasPrefix(r.URL.Path, "/v0/management/api-key-aliases") {
+		if hasManagementFamilyPrefix(r.URL.Path, "/v0/management/api-key-aliases") {
 			middleware.WithCORS(appCtx.Config, apiKeyAliasHandler.Handle)(w, r)
 			return
 		}
-		if strings.HasPrefix(r.URL.Path, "/v0/management/account-action-candidates") {
+		if hasManagementFamilyPrefix(r.URL.Path, "/v0/management/account-action-candidates") {
 			middleware.WithCORS(appCtx.Config, accountActionHandler.Handle)(w, r)
 			return
 		}
-		if strings.HasPrefix(r.URL.Path, "/v0/management/codex-inspection") {
+		if hasManagementFamilyPrefix(r.URL.Path, "/v0/management/codex-inspection") {
 			middleware.WithCORS(appCtx.Config, codexInspectionHandler.Handle)(w, r)
 			return
 		}
@@ -146,11 +210,37 @@ func rootHandler(
 			return
 		}
 		if proxysvc.IsCPAPluginResourcePath(r.URL.Path) {
-			middleware.WithCORS(appCtx.Config, proxyHandler.CPAResource)(w, r)
+			// No CORS middleware here. A plugin resource response is rewritten
+			// into the opaque-origin sandbox contract by the proxy itself, which
+			// sets the one Access-Control-Allow-Origin that applies. Wrapping it
+			// in WithCORS as well emits two Access-Control-Allow-Origin values
+			// (this one and the CPA upstream's), and a browser rejects the
+			// response outright, so the sandboxed plugin could not read its own
+			// resource.
+			proxyHandler.CPAResource(w, r)
 			return
 		}
+		// The one CPA v8 management subtree Manager forwards. It sits inside
+		// RejectCrossSiteAdmin like every other admin surface: a sandboxed plugin
+		// document is a cross-site fetch client and must not reach it.
 		if proxysvc.IsCPAV8APIKeysConfigPath(r.URL.Path) {
 			middleware.WithCORS(appCtx.Config, proxyHandler.V8APIKeysConfig)(w, r)
+			return
+		}
+		if proxysvc.IsCPAV8ModelsRefreshPath(r.URL.Path) {
+			middleware.WithCORS(appCtx.Config, proxyHandler.V8ModelsRefresh)(w, r)
+			return
+		}
+		if proxysvc.IsCPAV8CredentialsPath(r.URL.Path) {
+			middleware.WithCORS(appCtx.Config, proxyHandler.V8Credentials)(w, r)
+			return
+		}
+		if proxysvc.IsCPAV8OAuthPath(r.URL.Path) {
+			middleware.WithCORS(appCtx.Config, proxyHandler.V8OAuth)(w, r)
+			return
+		}
+		if proxysvc.IsCPAV8PluginQuotaPath(r.URL.Path) {
+			middleware.WithCORS(appCtx.Config, proxyHandler.V8PluginQuota)(w, r)
 			return
 		}
 		if r.URL.Path == "/" {
@@ -158,5 +248,27 @@ func rootHandler(
 			return
 		}
 		http.NotFound(w, r)
+	}
+}
+
+func hasManagementFamilyPrefix(requestPath, family string) bool {
+	return requestPath == family || strings.HasPrefix(requestPath, family+"/")
+}
+
+func isAllowedCPAV8PreflightMethod(path, method string) bool {
+	switch {
+	case proxysvc.IsCPAV8APIKeysConfigPath(path):
+		return proxysvc.IsCPAV8APIKeysMethodAllowed(path, method)
+	case proxysvc.IsCPAV8ModelsRefreshPath(path):
+		return method == http.MethodPost
+	case proxysvc.IsCPAV8CredentialsPath(path):
+		return method == http.MethodGet
+	case proxysvc.IsCPAV8OAuthPath(path):
+		allowed := proxysvc.CPAV8OAuthAllowedMethod(path)
+		return allowed != "" && method == allowed
+	case proxysvc.IsCPAV8PluginQuotaPath(path):
+		return proxysvc.CPAV8PluginQuotaMethodAllowed(method)
+	default:
+		return false
 	}
 }
