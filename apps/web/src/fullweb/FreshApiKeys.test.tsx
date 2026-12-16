@@ -5996,6 +5996,258 @@ describe('Fresh client key persistence UI', () => {
     expect(readText(partialCard.findByProps({ className: 'key-status-tooltip-stats' }))).toBe('—');
   });
 
+  it('keeps random mode payload unchanged and supports creating, validating, toggling, and rejecting custom client keys', async () => {
+    const customShortSecret = 'mykey123';
+    const customLongSecret = 'my-custom-prod-key-9876';
+    const customCreatedKey = {
+      ...key,
+      id: 'c'.repeat(32),
+      requestId: 'b'.repeat(32),
+      maskedPreview: '…9876',
+      runtimeState: 'effective_observed' as const,
+      name: 'Custom Prod Key',
+    };
+    const customShortCreatedKey = {
+      ...key,
+      id: 'd'.repeat(32),
+      requestId: 'b'.repeat(32),
+      maskedPreview: '…',
+      runtimeState: 'effective_observed' as const,
+      name: 'Short Custom',
+    };
+
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(empty())
+      .mockResolvedValueOnce(
+        Response.json({ code: 'client_key_duplicate' }, { status: 409 })
+      )
+      .mockResolvedValueOnce(
+        Response.json({ code: 'client_key_retired' }, { status: 409 })
+      )
+      .mockResolvedValueOnce(
+        Response.json({ code: 'client_key_matches_admin_key' }, { status: 400 })
+      )
+      .mockResolvedValueOnce(
+        Response.json({ code: 'client_key_invalid' }, { status: 400 })
+      )
+      .mockResolvedValueOnce(
+        Response.json(
+          { key: customCreatedKey, createdSecret: customLongSecret },
+          { status: 201 }
+        )
+      )
+      .mockResolvedValueOnce(
+        Response.json(
+          { key: customShortCreatedKey, createdSecret: customShortSecret },
+          { status: 201 }
+        )
+      );
+
+    await mount(fetchMock);
+    await openCreate();
+
+    // Calm-by-default: random mode hides custom secret input and shows server-generated help.
+    expect(
+      renderer.root.findAllByProps({ 'data-testid': 'create-key-secret-input' })
+    ).toHaveLength(0);
+    expect(view()).toContain(k('generatedOnServer'));
+    expect(
+      renderer.root.findByProps({ 'data-testid': 'confirm-create-key' }).props.disabled
+    ).toBe(false);
+
+    // Switching to Custom mode reveals password-masked input and disables submit until valid.
+    await act(async () =>
+      renderer.root
+        .findByProps({ 'data-testid': 'create-key-mode-custom' })
+        .props.onClick({ preventDefault: vi.fn() })
+    );
+    const secretInput = () =>
+      renderer.root.findByProps({ 'data-testid': 'create-key-secret-input' });
+    const submitBtn = () =>
+      renderer.root.findByProps({ 'data-testid': 'confirm-create-key' });
+    expect(secretInput().props.type).toBe('password');
+    expect(submitBtn().props.disabled).toBe(true);
+
+    // Live client validation rejects too short, whitespace/quotes, template keys, and bcrypt hashes.
+    for (const [invalidValue, expectedMsg] of [
+      ['short77', k('customSecretTooShort')],
+      ['has space123', k('customSecretInvalidChars')],
+      ['has"quote123', k('customSecretInvalidChars')],
+      ['your-api-key-1', k('customSecretExampleKey')],
+      ['$2a$10$' + 'a'.repeat(53), k('customSecretBcryptHash')],
+    ] as const) {
+      await act(async () =>
+        secretInput().props.onChange({ target: { value: invalidValue } })
+      );
+      expect(submitBtn().props.disabled).toBe(true);
+      expect(
+        readText(
+          renderer.root.findByProps({ 'data-testid': 'create-key-secret-validation' })
+        )
+      ).toBe(expectedMsg);
+    }
+
+    // Toggle secret visibility.
+    await act(async () =>
+      renderer.root
+        .findByProps({ 'data-testid': 'toggle-create-key-secret-visibility' })
+        .props.onClick()
+    );
+    expect(secretInput().props.type).toBe('text');
+
+    // Valid custom secret enables submit.
+    await setCreateName('Custom Prod Key');
+    await act(async () =>
+      secretInput().props.onChange({ target: { value: customLongSecret } })
+    );
+    expect(submitBtn().props.disabled).toBe(false);
+    expect(
+      readText(
+        renderer.root.findByProps({ 'data-testid': 'create-key-secret-validation' })
+      )
+    ).toBe(k('customSecretReadyHint'));
+
+    // Server pre-write 409/400 errors stay on form without entering pending recovery.
+    for (const expectedError of [
+      k('customSecretDuplicate'),
+      k('customSecretRetired'),
+      k('customSecretMatchesAdmin'),
+      k('customSecretInvalid'),
+    ]) {
+      await act(async () =>
+        renderer.root.findByType('form').props.onSubmit({ preventDefault: vi.fn() })
+      );
+      expect(view()).toContain(expectedError);
+      expect(view()).not.toContain(t('keysUnknown'));
+      expect(
+        renderer.root.findAllByProps({ 'data-testid': 'create-key-secret-input' })
+      ).toHaveLength(1);
+    }
+
+    // Successful create sends { requestId, name, secret } and displays created secret.
+    await act(async () =>
+      renderer.root.findByType('form').props.onSubmit({ preventDefault: vi.fn() })
+    );
+    const postBodies = fetchMock.mock.calls
+      .filter(([, init]) => init?.method === 'POST')
+      .map(([, init]) => JSON.parse(String(init?.body)));
+    expect(postBodies[postBodies.length - 1]).toEqual({
+      requestId: 'b'.repeat(32),
+      name: 'Custom Prod Key',
+      secret: customLongSecret,
+    });
+    expect(
+      readText(renderer.root.findByProps({ 'data-testid': 'created-client-secret' }))
+    ).toBe(customLongSecret);
+    await act(async () => button(t('keysDismiss')).props.onClick());
+
+    // Reopening create modal resets to Random mode, then Custom works for 8-char (… mask) secret too.
+    await openCreate();
+    expect(
+      renderer.root.findAllByProps({ 'data-testid': 'create-key-secret-input' })
+    ).toHaveLength(0);
+    await act(async () =>
+      renderer.root
+        .findByProps({ 'data-testid': 'create-key-mode-custom' })
+        .props.onClick({ preventDefault: vi.fn() })
+    );
+    await setCreateName('Short Custom');
+    await act(async () =>
+      secretInput().props.onChange({ target: { value: customShortSecret } })
+    );
+    await act(async () =>
+      renderer.root.findByType('form').props.onSubmit({ preventDefault: vi.fn() })
+    );
+    expect(
+      readText(renderer.root.findByProps({ 'data-testid': 'created-client-secret' }))
+    ).toBe(customShortSecret);
+  });
+
+  it('does not truncate custom client secrets longer than 256 characters and disables create with customSecretTooLong', async () => {
+    const tooLongSecret = 'a'.repeat(257);
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(empty());
+    await mount(fetchMock);
+    await openCreate();
+    await act(async () =>
+      renderer.root
+        .findByProps({ 'data-testid': 'create-key-mode-custom' })
+        .props.onClick({ preventDefault: vi.fn() })
+    );
+    const secretInput = () =>
+      renderer.root.findByProps({ 'data-testid': 'create-key-secret-input' });
+    const submitBtn = () =>
+      renderer.root.findByProps({ 'data-testid': 'confirm-create-key' });
+
+    expect(secretInput().props.maxLength).toBeUndefined();
+    await act(async () =>
+      secretInput().props.onChange({ target: { value: tooLongSecret } })
+    );
+    expect(secretInput().props.value).toBe(tooLongSecret);
+    expect(secretInput().props.value).toHaveLength(257);
+    expect(submitBtn().props.disabled).toBe(true);
+    expect(
+      readText(renderer.root.findByProps({ 'data-testid': 'create-key-secret-validation' }))
+    ).toBe(k('customSecretTooLong'));
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0);
+  });
+
+  it('clears the custom secret draft when reconcile enters recoveryKey', async () => {
+    const customDraft = 'reconcile-custom-secret-9999';
+    const recoveryCreatedKey = {
+      ...key,
+      maskedPreview: '…9999',
+      runtimeState: 'not_applied' as const,
+      effectCode: 'key_operation_unknown',
+    };
+    const fetchMock = withIdleKeyOperation(
+      vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(
+          Response.json({ keys: [], gatewayPending: false, revocationAvailable: true })
+        )
+        .mockRejectedValueOnce(new Error('lost creation reply'))
+        .mockResolvedValueOnce(Response.json(recoveryCreatedKey))
+    );
+    await mount(fetchMock);
+    await openCreate();
+    await act(async () =>
+      renderer.root
+        .findByProps({ 'data-testid': 'create-key-mode-custom' })
+        .props.onClick({ preventDefault: vi.fn() })
+    );
+    await act(async () =>
+      renderer.root
+        .findByProps({ 'data-testid': 'create-key-secret-input' })
+        .props.onChange({ target: { value: customDraft } })
+    );
+    await click(t('keysCreate'));
+    expect(view()).toContain(t('keysUnknown'));
+
+    await click(t('keysCheck'));
+    expect(
+      renderer.root.findAllByProps({ 'data-testid': 'create-apply-recovery' })
+    ).toHaveLength(1);
+
+    await act(async () =>
+      renderer.root
+        .findByProps({ 'data-testid': 'dismiss-create-recovery' })
+        .props.onClick()
+    );
+    await openCreate();
+    expect(
+      renderer.root.findAllByProps({ 'data-testid': 'create-key-secret-input' })
+    ).toHaveLength(0);
+    await act(async () =>
+      renderer.root
+        .findByProps({ 'data-testid': 'create-key-mode-custom' })
+        .props.onClick({ preventDefault: vi.fn() })
+    );
+    expect(
+      renderer.root.findByProps({ 'data-testid': 'create-key-secret-input' }).props.value
+    ).toBe('');
+  });
+
   it('persists viewMode, pageSize, sortBy, and usageWindow without writing on mount, restores across remount, preserves usageWindow across credential changes, and inherits window in details', async () => {
     const store = new Map<string, string>();
     const setItemSpy = vi.fn((storageKey: string, value: string) => {
