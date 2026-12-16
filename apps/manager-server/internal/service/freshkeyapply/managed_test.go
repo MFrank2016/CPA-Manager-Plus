@@ -330,9 +330,10 @@ func TestSynthesizedManagedGrantDoesNotAuthorizeAStep(t *testing.T) {
 	}
 	writes := cpa.keyWrites
 	s.keyPermit = func(context.Context, string, string) (KeyPermit, error) {
+		now := time.Now()
 		return KeyPermit{Version: 1, SourceID: s.ManagedEndpoint(), Revision: 1, OperationID: "managed-authority", Step: "managed",
 			RunID: "managed:operation-default-install", Generation: "9", SourceSHA256: strings.Repeat("a", 64),
-			IssuedAtMS: time.Now().UnixMilli(), ExpiresAtMS: time.Now().Add(time.Minute).UnixMilli()}, nil
+			IssuedAtMS: now.UnixMilli(), ExpiresAtMS: now.Add(time.Minute).UnixMilli()}, nil
 	}
 	if _, err = s.ContinueOperation(t.Context(), id, 9); !errors.Is(err, ErrUnavailable) || cpa.keyWrites != writes {
 		t.Fatalf("synthesized grant authorized a write: %v", err)
