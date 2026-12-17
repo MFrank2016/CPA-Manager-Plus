@@ -255,9 +255,11 @@ and `41ab4005c260ef24064cd8fa6a7a9cee88b9a2644e77bd4c2e1f10290ba8f265`, the
 superseded CPA `v8.0.55` acceptances `0368995912a8905784ac3ede6dd4900028da8737bba25f7b5e0891e01883bbd9`
 and `50f91f00332cc9d4abb71d5451851d7ac7d6e0a6a7bd9eb9b8599e39fd203c22`, the
 superseded dual-architecture CPA `v8.1.12` acceptance
-`16aca29a2613d479db10d8bab5cf97fa6fadb999203ea65ad2ae1c1d678e496b`, and the
+`16aca29a2613d479db10d8bab5cf97fa6fadb999203ea65ad2ae1c1d678e496b`, the
+superseded dual-architecture CPA `v8.1.29` acceptance
+`efcdd2de1955f91bb8dcb04ceb6fb66ee4c23eea71e617ddee5fb9245617dda4`, and the
 current dual-architecture CPA `v8.1.29` acceptance
-`efcdd2de1955f91bb8dcb04ceb6fb66ee4c23eea71e617ddee5fb9245617dda4`, backed by
+`03e56c7045ce28f1227a804420d58ff4cbba5d5cfc3a22cd3d753f448b9412ed`, backed by
 actual CPA `v8.1.29` source-read, destination-replay and verification evidence
 across both `linux/amd64` and `linux/arm64`. The executor's per-item gate is what keeps the four-kind breadth of
 `network_existing` honest: an item is copied only when the record's decision for

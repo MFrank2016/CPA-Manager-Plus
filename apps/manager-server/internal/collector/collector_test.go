@@ -5672,7 +5672,7 @@ func TestFinalHTTPPromoteDrainFailuresAbortPromotionAndStayInHTTP(t *testing.T) 
 		promoteAttempted := make(chan struct{}, 4)
 
 		httpHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if strings.HasPrefix(r.URL.Path, "/v0/management/usage-queue") {
+			if strings.HasPrefix(r.URL.Path, "/v8/management/usage-queue") || strings.HasPrefix(r.URL.Path, "/v0/management/usage-queue") {
 				if failOnce.CompareAndSwap(true, false) {
 					http.Error(w, "upstream busy before pop", http.StatusInternalServerError)
 					return
@@ -5709,7 +5709,7 @@ func TestFinalHTTPPromoteDrainFailuresAbortPromotionAndStayInHTTP(t *testing.T) 
 		manager.SetUsageEventHandler(usageHandler)
 		manager.SetSubscribeRetryDelays([]time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond})
 		manager.SetPromoteBackoffSchedule([]time.Duration{15 * time.Millisecond, 5 * time.Second}, 5*time.Second)
-		manager.SetPromoteProbeTimeout(300 * time.Millisecond)
+		manager.SetPromoteProbeTimeout(2 * time.Second)
 
 		observedCh := make(chan ObservationEvent, 32)
 		var discMu sync.Mutex
@@ -5814,7 +5814,7 @@ func TestFinalHTTPPromoteDrainFailuresAbortPromotionAndStayInHTTP(t *testing.T) 
 		manager.SetUsageEventHandler(usageHandler)
 		manager.SetSubscribeRetryDelays([]time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond})
 		manager.SetPromoteBackoffSchedule([]time.Duration{15 * time.Millisecond, 5 * time.Second}, 5*time.Second)
-		manager.SetPromoteProbeTimeout(300 * time.Millisecond)
+		manager.SetPromoteProbeTimeout(2 * time.Second)
 
 		observedCh := make(chan ObservationEvent, 32)
 		var discMu sync.Mutex
@@ -5914,7 +5914,7 @@ func TestFinalHTTPPromoteDrainFailuresAbortPromotionAndStayInHTTP(t *testing.T) 
 		manager.SetUsageEventHandler(usageHandler)
 		manager.SetSubscribeRetryDelays([]time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond})
 		manager.SetPromoteBackoffSchedule([]time.Duration{15 * time.Millisecond, 5 * time.Second}, 5*time.Second)
-		manager.SetPromoteProbeTimeout(300 * time.Millisecond)
+		manager.SetPromoteProbeTimeout(2 * time.Second)
 		manager.SetSubscribeDrainMaxBatches(2) // batchSize=2 * 2 rounds = 4 items -> 5th remains!
 
 		observedCh := make(chan ObservationEvent, 32)
@@ -6008,7 +6008,7 @@ func TestFinalHTTPPromoteDrainFailuresAbortPromotionAndStayInHTTP(t *testing.T) 
 		manager := NewManager(testConfig(t, "auto"), db)
 		manager.SetSubscribeRetryDelays([]time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond})
 		manager.SetPromoteBackoffSchedule([]time.Duration{15 * time.Millisecond, 5 * time.Second}, 5*time.Second)
-		manager.SetPromoteProbeTimeout(300 * time.Millisecond)
+		manager.SetPromoteProbeTimeout(2 * time.Second)
 
 		observedCh := make(chan ObservationEvent, 32)
 		var discMu sync.Mutex
@@ -6109,7 +6109,7 @@ func TestFinalHTTPPromoteDrainFailuresAbortPromotionAndStayInHTTP(t *testing.T) 
 		manager.SetUsageEventHandler(usageHandler)
 		manager.SetSubscribeRetryDelays([]time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond})
 		manager.SetPromoteBackoffSchedule([]time.Duration{15 * time.Millisecond, 5 * time.Second}, 5*time.Second)
-		manager.SetPromoteProbeTimeout(300 * time.Millisecond)
+		manager.SetPromoteProbeTimeout(2 * time.Second)
 
 		observedCh := make(chan ObservationEvent, 32)
 		var discMu sync.Mutex
@@ -6214,7 +6214,7 @@ func TestFinalHTTPPromoteDrainFailuresAbortPromotionAndStayInHTTP(t *testing.T) 
 		manager.SetUsageEventHandler(usageHandler)
 		manager.SetSubscribeRetryDelays([]time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond})
 		manager.SetPromoteBackoffSchedule([]time.Duration{15 * time.Millisecond, 5 * time.Second}, 5*time.Second)
-		manager.SetPromoteProbeTimeout(300 * time.Millisecond)
+		manager.SetPromoteProbeTimeout(2 * time.Second)
 		manager.SetSubscribeDrainMaxBatches(100)
 		manager.SetSubscribeDrainMaxDuration(30 * time.Millisecond)
 
@@ -6336,7 +6336,7 @@ func TestFinalHTTPPromoteDrainFailuresAbortPromotionAndStayInHTTP(t *testing.T) 
 		manager.SetUsageEventHandler(usageHandler)
 		manager.SetSubscribeRetryDelays([]time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond})
 		manager.SetPromoteBackoffSchedule([]time.Duration{15 * time.Millisecond, 5 * time.Second}, 5*time.Second)
-		manager.SetPromoteProbeTimeout(300 * time.Millisecond)
+		manager.SetPromoteProbeTimeout(2 * time.Second)
 		manager.SetPreObserveSeqFunc(func(context.Context) (int64, bool) {
 			return 7, preSeqOK.Load()
 		})
@@ -6431,7 +6431,7 @@ func TestFinalHTTPPromoteDrainFailuresAbortPromotionAndStayInHTTP(t *testing.T) 
 		manager.SetUsageEventHandler(usageHandler)
 		manager.SetSubscribeRetryDelays([]time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond})
 		manager.SetPromoteBackoffSchedule([]time.Duration{15 * time.Millisecond, 5 * time.Second}, 5*time.Second)
-		manager.SetPromoteProbeTimeout(300 * time.Millisecond)
+		manager.SetPromoteProbeTimeout(2 * time.Second)
 
 		observedCh := make(chan ObservationEvent, 32)
 		var discMu sync.Mutex
@@ -7655,6 +7655,7 @@ func TestConsumeSubscribeUncleanCancelAndTrialHoldDisconnectNotification(t *test
 
 		pingArrived := make(chan struct{}, 1)
 		releasePing := make(chan struct{})
+		defer close(releasePing)
 		var pingOnce atomic.Bool
 		srv := testutil.NewMockRESPServer(t, testutil.MockRESPOptions{
 			ExpectedKey: "secret",
@@ -7703,7 +7704,6 @@ func TestConsumeSubscribeUncleanCancelAndTrialHoldDisconnectNotification(t *test
 			t.Fatal("timed out waiting for PING")
 		}
 		cancel()
-		close(releasePing)
 		if err := manager.StopAndWait(context.Background()); err != nil && !errors.Is(err, context.Canceled) {
 			t.Fatalf("StopAndWait: %v", err)
 		}

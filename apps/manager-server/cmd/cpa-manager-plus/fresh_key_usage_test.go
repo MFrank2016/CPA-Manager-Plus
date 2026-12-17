@@ -3577,7 +3577,7 @@ func TestSubscribeDisconnectAdvancesCollectionStartOnReconnect(t *testing.T) {
 	// last_observed_at_ms without double-advancing CollectionStartedAtMS or
 	// clearing fresh_usage_unreplayed_gap / SourceContinuityRisk.
 	obsBefore, _ := readSettingInt64(t, fixture.opened.DB, "fresh_usage_last_observed_at_ms")
-	clockMS.Add(6_000)
+	clockMS.Add(12_000)
 	dual.Publish(`{"request_id":"post-gap-hb-1","timestamp":"2026-05-06T00:01:02Z","provider":"openai","model":"gpt-4o","api_key":"source-client-one","input_tokens":4,"output_tokens":2}`)
 	waitDeadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(waitDeadline) {
