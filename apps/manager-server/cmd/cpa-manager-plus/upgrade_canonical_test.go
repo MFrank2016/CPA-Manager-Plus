@@ -2493,7 +2493,10 @@ func TestCompletedManagedUpgradeFencesForeignCPAConnectionPutAndReenablesCollect
 		t.Fatal(err)
 	}
 	for _, targetPath := range []string{"/upg-console/api/v2/cpamp/config", "/upg-console/api/v2/cpamp/usage-service/config"} {
-		if code, raw := callManaged(http.MethodPut, targetPath, `{"config":{"collector":{"enabled":false,"batchSize":64,"pollIntervalMs":25,"collectorMode":"http"}}}`); code != http.StatusOK {
+		if code, raw := callManaged(http.MethodPut, targetPath, `{"config":{"collector":{"enabled":false,"batchSize":64,"pollIntervalMs":25,"collectorMode":"http"}}}`); code != http.StatusBadRequest || !strings.Contains(raw, `"embedded_collector_mode_locked"`) {
+			t.Fatalf("Managed PUT %s(collectorMode=http) = %d %s, want 400 embedded_collector_mode_locked", targetPath, code, raw)
+		}
+		if code, raw := callManaged(http.MethodPut, targetPath, `{"config":{"collector":{"enabled":false,"batchSize":64,"pollIntervalMs":25,"collectorMode":"subscribe"}}}`); code != http.StatusOK {
 			t.Fatalf("legitimate Managed PUT %s(enabled=false) = %d %s, want 200", targetPath, code, raw)
 		}
 	}

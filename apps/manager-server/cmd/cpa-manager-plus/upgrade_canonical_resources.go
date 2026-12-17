@@ -162,6 +162,16 @@ func (u *upgradeCanonicalServer) initCanonicalResources(
 		u.appCtx.ManagerConfigService.SetCPAUsageProbeAllowed(func(context.Context) bool {
 			return u.targetMode != model.UpgradeTargetExternal
 		})
+		u.appCtx.ManagerConfigService.SetRuntimeModeResolver(func(modeCtx context.Context) (model.RuntimeMode, error) {
+			return u.resolveEffectiveRuntimeMode(modeCtx)
+		})
+	}
+	if u.appCtx != nil && u.appCtx.Collector != nil {
+		if u.targetMode == model.UpgradeTargetManaged && u.runtime != nil {
+			u.appCtx.Collector.SetRuntimeIncarnationFunc(u.managedRuntimeIncarnation)
+		} else {
+			u.appCtx.Collector.SetRuntimeIncarnationFunc(nil)
+		}
 	}
 	u.runtimeExternal = runtimeservice.NewExternalClientWithConnectionSource(func(callCtx context.Context) (string, string, error) {
 		if install, ok := upgradeExternalHoldInstall(callCtx); ok {
@@ -3379,14 +3389,39 @@ func (u *upgradeCanonicalServer) runtimeModeFor(targetMode string) model.Runtime
 	}
 }
 
-func (u *upgradeCanonicalServer) effectiveRuntimeMode(ctx context.Context) model.RuntimeMode {
+func (u *upgradeCanonicalServer) resolveEffectiveRuntimeMode(ctx context.Context) (model.RuntimeMode, error) {
 	if u == nil {
-		return ""
+		return "", errors.New("upgrade runtime mode authority unavailable")
 	}
 	if _, err := u.loadCurrentOp(ctx); err != nil {
+		return "", err
+	}
+	mode := u.runtimeModeFor(u.targetMode)
+	if !mode.IsValid() {
+		return "", fmt.Errorf("unsupported upgrade target mode %q", u.targetMode)
+	}
+	return mode, nil
+}
+
+func (u *upgradeCanonicalServer) effectiveRuntimeMode(ctx context.Context) model.RuntimeMode {
+	mode, err := u.resolveEffectiveRuntimeMode(ctx)
+	if err != nil {
 		return ""
 	}
-	return u.runtimeModeFor(u.targetMode)
+	return mode
+}
+
+func (u *upgradeCanonicalServer) managedRuntimeIncarnation(ctx context.Context) (string, bool) {
+	if u == nil || u.runtime == nil || u.targetMode != model.UpgradeTargetManaged {
+		return "", false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	statusCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	status, err := u.runtime.Status(statusCtx)
+	return formatRuntimeIncarnation(u.managedLifecycleEpoch.Load(), status, err)
 }
 
 func (u *upgradeCanonicalServer) observeExternalRuntimeStatus(ctx context.Context) (model.RuntimeObservedStatus, error) {
@@ -3552,6 +3587,9 @@ func (c upgradeRuntimeClientAdapter) Start(
 	if err != nil {
 		return model.RuntimeOperationResult{}, err
 	}
+	if c.owner != nil {
+		c.owner.managedLifecycleEpoch.Add(1)
+	}
 	res, startErr := client.Start(ctx, request)
 	unlock()
 	if startErr == nil && c.owner != nil {
@@ -3568,6 +3606,9 @@ func (c upgradeRuntimeClientAdapter) Stop(
 	if err != nil {
 		return model.RuntimeOperationResult{}, err
 	}
+	if c.owner != nil {
+		c.owner.managedLifecycleEpoch.Add(1)
+	}
 	res, stopErr := client.Stop(ctx, request)
 	unlock()
 	if stopErr == nil && c.owner != nil {
@@ -3583,6 +3624,9 @@ func (c upgradeRuntimeClientAdapter) Restart(
 	client, unlock, err := c.enterManagedLifecycleMutation(ctx, request.ExpectedRuntimeIdentity, false)
 	if err != nil {
 		return model.RuntimeOperationResult{}, err
+	}
+	if c.owner != nil {
+		c.owner.managedLifecycleEpoch.Add(1)
 	}
 	res, restartErr := client.Restart(ctx, request)
 	unlock()
@@ -3627,6 +3671,9 @@ func (c upgradeRuntimeClientAdapter) ActivateUpdate(
 	client, unlock, err := c.enterManagedLifecycleMutation(ctx, request.ExpectedRuntimeIdentity, true)
 	if err != nil {
 		return model.RuntimeOperationResult{}, err
+	}
+	if c.owner != nil {
+		c.owner.managedLifecycleEpoch.Add(1)
 	}
 	res, actErr := client.ActivateUpdate(ctx, request)
 	unlock()
@@ -5751,6 +5798,9 @@ func (u *upgradeCanonicalServer) reconcileCollectorWithProbe(ctx context.Context
 	}
 
 	rtCfg := collectorsvc.RuntimeConfigFromManagerConfigWithFallback(mgrCfg, u.appCtx.Config)
+	if u.targetMode == model.UpgradeTargetManaged {
+		rtCfg.CollectorMode = "subscribe"
+	}
 	if activeCfg, active := u.appCtx.Collector.ActiveRuntimeConfig(); active && activeCfg == rtCfg {
 		if u.targetMode == model.UpgradeTargetManaged {
 			u.cancelManagedCollectorWaiter()

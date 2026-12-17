@@ -250,9 +250,11 @@
     "unknown_happened": "暂时无法获取最新网关观测。",
     "unknown_impact": "无法确认网关当前状态。",
     "unknown_next": "刷新页面或查看系统日志。",
-    "manual_happened": "自动恢复需要人工处理。",
-    "manual_impact": "网关可能无法就绪。",
-    "manual_next": "查看日志后再执行生命周期操作。",
+    "manual_happened": "自动恢复已暂停并等待人工干预（可能因重试次数耗尽或发生了 Supervisor 生命周期异常）。",
+    "manual_impact": "在问题处理完成前，内置 CPA 网关不会再自动重启。",
+    "manual_next": "请先查看日志排查原因，允许时可通过启动或重启网关恢复；若涉及选型歧义或持久化异常，需先处理底层状态。",
+    "recover_start": "启动网关",
+    "recover_restart": "重启网关",
     "not_ready_happened": "网关进程正在运行，但尚未就绪。",
     "not_ready_impact": "就绪前网关请求可能失败。",
     "not_ready_next": "等待就绪；若能力允许，也可以重启。",
@@ -4764,6 +4766,7 @@
       "collector_mode_http": "HTTP",
       "collector_mode_resp": "RESP",
       "collector_mode_subscribe": "RESP Pub/Sub",
+      "collector_mode_embedded_locked": "内置运行模式已强制锁定为 RESP Pub/Sub。",
       "poll_interval_ms": "读取间隔 (毫秒)",
       "poll_interval_hint": "读取间隔不能超过 CPA 保存用量数据的时间，当前按 {{seconds}} 秒校验。",
       "batch_size": "每批最多拉取条数",
@@ -5146,7 +5149,8 @@
     "usage_archive_coverage_incomplete": "按小时汇总覆盖尚未完成，请等待聚合就绪后再继续。",
     "usage_archive_delete_unavailable": "当前服务器尚未启用已归档原始用量行的安全清理功能。",
     "usage_archive_not_found": "未找到对应的用量归档任务。",
-    "usage_archive_unavailable": "用量归档服务当前不可用。"
+    "usage_archive_unavailable": "用量归档服务当前不可用。",
+    "embedded_collector_mode_locked": "内置运行模式强制使用 subscribe 采集模式，无法修改。"
   },
   "usage_analytics": {
     "title": "用量分析",

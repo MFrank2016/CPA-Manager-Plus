@@ -250,9 +250,11 @@
     "unknown_happened": "暫時無法取得最新閘道觀測。",
     "unknown_impact": "無法確認閘道目前狀態。",
     "unknown_next": "重新整理頁面或查看系統記錄。",
-    "manual_happened": "自動復原需要人工處理。",
-    "manual_impact": "閘道可能無法就緒。",
-    "manual_next": "查看記錄後再執行生命週期操作。",
+    "manual_happened": "自動復原已暫停並等待人工介入（可能因重試次數耗盡或發生了 Supervisor 生命週期異常）。",
+    "manual_impact": "在問題處理完成前，內建 CPA 閘道不會再自動重新啟動。",
+    "manual_next": "請先查看記錄排查原因，允許時可透過啟動或重新啟動閘道復原；若涉及選型歧義或持久化異常，需先處理底層狀態。",
+    "recover_start": "啟動閘道",
+    "recover_restart": "重新啟動閘道",
     "not_ready_happened": "閘道程序正在執行，但尚未就緒。",
     "not_ready_impact": "就緒前閘道請求可能失敗。",
     "not_ready_next": "等待就緒；若能力允許，也可以重新啟動。",
@@ -4764,6 +4766,7 @@
       "collector_mode_http": "HTTP",
       "collector_mode_resp": "RESP",
       "collector_mode_subscribe": "RESP Pub/Sub",
+      "collector_mode_embedded_locked": "內建執行模式已強制鎖定為 RESP Pub/Sub。",
       "poll_interval_ms": "讀取間隔（毫秒）",
       "poll_interval_hint": "讀取間隔不能超過 CPA 保存用量資料的時間，目前按 {{seconds}} 秒驗證。",
       "batch_size": "每批最多拉取筆數",
@@ -5146,7 +5149,8 @@
     "usage_archive_coverage_incomplete": "按小時彙總覆蓋尚未完成，請等待彙總就緒後再繼續。",
     "usage_archive_delete_unavailable": "目前伺服器尚未啟用已歸檔原始用量列的安全清理功能。",
     "usage_archive_not_found": "找不到對應的用量歸檔任務。",
-    "usage_archive_unavailable": "用量歸檔服務目前無法使用。"
+    "usage_archive_unavailable": "用量歸檔服務目前無法使用。",
+    "embedded_collector_mode_locked": "內建執行模式強制使用 subscribe 採集模式，無法修改。"
   },
   "usage_analytics": {
     "title": "用量分析",

@@ -250,9 +250,11 @@
     "unknown_happened": "The latest gateway observation is unavailable.",
     "unknown_impact": "The current gateway state cannot be confirmed.",
     "unknown_next": "Refresh or inspect the system logs.",
-    "manual_happened": "Automatic recovery requires attention.",
-    "manual_impact": "Gateway readiness may be unavailable.",
-    "manual_next": "Review logs before taking another lifecycle action.",
+    "manual_happened": "Automatic recovery is paused for manual intervention after retries were exhausted or a supervisor lifecycle error occurred.",
+    "manual_impact": "The embedded CPA gateway will not auto-restart until the condition is resolved.",
+    "manual_next": "Review logs first, then start or restart the gateway when eligible; selection or persistence failures may require resolving host state.",
+    "recover_start": "Start gateway",
+    "recover_restart": "Restart gateway",
     "not_ready_happened": "The gateway process is running but not ready.",
     "not_ready_impact": "Gateway requests may fail until readiness returns.",
     "not_ready_next": "Wait for readiness or restart if the capability is available.",
@@ -4765,6 +4767,7 @@
       "collector_mode_http": "HTTP",
       "collector_mode_resp": "RESP",
       "collector_mode_subscribe": "RESP Pub/Sub",
+      "collector_mode_embedded_locked": "Embedded runtime enforces RESP Pub/Sub mode.",
       "poll_interval_ms": "Read interval (ms)",
       "poll_interval_hint": "The read interval cannot be longer than the time CPA keeps usage data. Current validation uses {{seconds}} seconds.",
       "batch_size": "Max Items per Batch",
@@ -5147,7 +5150,8 @@
     "usage_archive_coverage_incomplete": "Hourly rollup coverage is incomplete; wait for aggregation to finish before proceeding.",
     "usage_archive_delete_unavailable": "Deleting archived raw usage rows is not enabled on this server.",
     "usage_archive_not_found": "The requested usage archive run was not found.",
-    "usage_archive_unavailable": "Usage archive service is currently unavailable."
+    "usage_archive_unavailable": "Usage archive service is currently unavailable.",
+    "embedded_collector_mode_locked": "Embedded runtime enforces subscribe mode; collectionMode cannot be changed."
   },
   "usage_analytics": {
     "title": "Usage Analytics",
