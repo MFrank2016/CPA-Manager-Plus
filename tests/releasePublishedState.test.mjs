@@ -336,13 +336,13 @@ const v2PairingRecord = () => ({
   source_commit: v2SourceCommit,
   platforms: ['linux/amd64', 'linux/arm64'],
   cpa: {
-    version: '8.1.12',
+    version: '8.1.29',
     artifacts: {
       'linux/amd64': {
-        artifact_id: 'sha256:7ab39886b124b7841534de2473cb56d2e06f3a645d9833b4e6587beb62f89c74',
+        artifact_id: 'sha256:1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c',
       },
       'linux/arm64': {
-        artifact_id: 'sha256:6dbfa3b75bdbf6cb7ac082e28e6c81f6824b0a6efb708ef320fe380fe866d385',
+        artifact_id: 'sha256:27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f',
       },
     },
   },
@@ -410,7 +410,7 @@ const v2Notes = () =>
       minimum_direct_upgrade_version: 'v1.14.10',
       upgrade_guide_url: `https://github.com/cpamp-hq/cpamp/releases/tag/${v2Tag}`,
     },
-    compatibility: { minimum_cpa_version: 'v8.1.12' },
+    compatibility: { minimum_cpa_version: 'v8.1.29' },
   }) +
   '\n-->';
 const makeV2ReleaseFixture = () => {
