@@ -26,7 +26,7 @@ var errNonCanonicalProxyRequestPath = errors.New("proxy request path must be can
 //     prior to "?" matches r.URL.Path byte-for-byte (supporting both origin-form
 //     "/path" and RFC 7230 / httptest absolute-form "scheme://host/path").
 func IsCanonicalProxyRequest(r *http.Request) bool {
-	if r == nil || r.URL == nil || !isCanonicalRequestPath(r.URL) {
+	if r == nil || r.URL == nil || !isCanonicalRequestPath(r.URL) || isTrailingSlashFencedManagementPath(r.URL.Path) {
 		return false
 	}
 	if r.RequestURI != "" {
@@ -228,7 +228,11 @@ func rejectNonCanonicalRequest(w http.ResponseWriter, writeError func(http.Respo
 }
 
 func isTrailingSlashFencedManagementPath(p string) bool {
-	switch strings.ToLower(p) {
+	lower := strings.ToLower(p)
+	if strings.HasPrefix(lower, "/v8/management/") && strings.HasSuffix(lower, "/") {
+		return true
+	}
+	switch lower {
 	case "/v0/management/api-keys/",
 		"/v0/management/auth-files/",
 		"/v0/management/auth-files/status/",
@@ -310,7 +314,7 @@ func deleteProxyHeaderCaseInsensitive(header http.Header, name string) {
 }
 
 func isCanonicalDecodedProxyPath(p string) bool {
-	if p == "" || !strings.HasPrefix(p, "/") || isTrailingSlashFencedManagementPath(p) {
+	if p == "" || !strings.HasPrefix(p, "/") {
 		return false
 	}
 	if strings.Contains(p, "//") || strings.ContainsAny(p, "\\%?#;") {
@@ -347,7 +351,8 @@ func IsNonCanonicalProxyNamespaceRequest(r *http.Request) bool {
 		IsNonCanonicalV8CredentialsRequest(r) ||
 		IsNonCanonicalV8OAuthRequest(r) ||
 		IsNonCanonicalV8PluginQuotaRequest(r) ||
-		IsNonCanonicalV8PluginRouteRequest(r) {
+		IsNonCanonicalV8PluginRouteRequest(r) ||
+		IsNonCanonicalV8ManagementRequest(r) {
 		return true
 	}
 	if IsCanonicalProxyRequest(r) {

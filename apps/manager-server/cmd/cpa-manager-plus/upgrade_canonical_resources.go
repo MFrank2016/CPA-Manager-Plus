@@ -4965,6 +4965,12 @@ func (u *upgradeCanonicalServer) serveBridgedLegacyResource(w http.ResponseWrite
 		http.NotFound(w, r)
 		return
 	}
+	if u.targetMode == model.UpgradeTargetExternal &&
+		(strings.TrimRight(clone.URL.Path, "/") == "/v0/management/config" || strings.TrimRight(clone.URL.Path, "/") == "/v8/management/config") &&
+		r.Method != http.MethodGet &&
+		r.Method != http.MethodHead {
+		clone = clone.WithContext(withCPAMPBridgeExternalConfigWrite(clone.Context()))
+	}
 
 	if u.targetMode == model.UpgradeTargetExternal {
 		if externalLegacyReplacedWrite(clone.URL.Path, r.Method) {
@@ -5122,8 +5128,7 @@ func (u *upgradeCanonicalServer) serveBridgedLegacyResource(w http.ResponseWrite
 				return
 			}
 			defer hold.finish()
-			if strings.TrimRight(clone.URL.Path, "/") == "/v0/management/config" &&
-				r.Method != http.MethodGet && r.Method != http.MethodHead {
+			if isCPAMPBridgeExternalConfigWrite(clone) {
 				writeLegacyRefusal(w, externalLegacyWriteReplaced)
 				return
 			}

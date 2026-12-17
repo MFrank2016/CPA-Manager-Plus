@@ -128,26 +128,18 @@ func rootHandler(
 	proxyHandler *proxycontroller.Handler,
 ) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		// Whitelisted CPA v8 routes enforce exact per-path method sets (GET on
-		// /config/api-keys and /credentials, GET and PUT on /config/api-keys/<family>,
-		// POST on /models/refresh, one exact method per /oauth/* route, GET/POST
-		// on /plugins/<id>/quota, and plugin methods on /plugin-routes/<id>/*).
+		// Exposed CPA v8 management routes enforce exact per-path method sets.
 		// Answer bare OPTIONS probes, untrusted origins, and disallowed
 		// preflights with 405 rather than falling through to the generic 204
 		// preflight branch, while admitting valid CORS preflights when
 		// middleware.WriteCORS trusts the Origin and Access-Control-Request-Method
 		// names a method allowed on that path. This still runs inside
 		// RejectCrossSiteAdmin, so cross-site callers cannot reach it.
-		if (proxysvc.IsCPAV8APIKeysConfigPath(r.URL.Path) ||
-			proxysvc.IsCPAV8ModelsRefreshPath(r.URL.Path) ||
-			proxysvc.IsCPAV8CredentialsPath(r.URL.Path) ||
-			proxysvc.IsCPAV8OAuthPath(r.URL.Path) ||
-			proxysvc.IsCPAV8PluginQuotaPath(r.URL.Path) ||
-			proxysvc.IsCPAV8PluginRoutePath(r.URL.Path)) && r.Method == http.MethodOptions {
+		if proxysvc.IsCPAV8ManagementPath(r.URL.Path) && r.Method == http.MethodOptions {
 			middleware.WriteCORS(appCtx.Config, w, r)
 			if strings.TrimSpace(r.Header.Get("Origin")) != "" &&
 				w.Header().Get("Access-Control-Allow-Origin") != "" &&
-				isAllowedCPAV8PreflightMethod(r.URL.Path, strings.TrimSpace(r.Header.Get("Access-Control-Request-Method"))) {
+				proxysvc.CPAV8ManagementMethodAllowed(r.URL.Path, strings.TrimSpace(r.Header.Get("Access-Control-Request-Method"))) {
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}
@@ -230,7 +222,7 @@ func rootHandler(
 			return
 		}
 		if proxysvc.IsCPAV8CredentialsPath(r.URL.Path) {
-			middleware.WithCORS(appCtx.Config, proxyHandler.V8Credentials)(w, r)
+			middleware.WithCORS(appCtx.Config, proxyHandler.V8Management)(w, r)
 			return
 		}
 		if proxysvc.IsCPAV8OAuthPath(r.URL.Path) {
@@ -245,6 +237,10 @@ func rootHandler(
 			middleware.WithCORS(appCtx.Config, proxyHandler.V8PluginRoute)(w, r)
 			return
 		}
+		if proxysvc.IsCPAV8ManagementPath(r.URL.Path) {
+			middleware.WithCORS(appCtx.Config, proxyHandler.V8Management)(w, r)
+			return
+		}
 		if r.URL.Path == "/" {
 			http.Redirect(w, r, "/management.html", http.StatusTemporaryRedirect)
 			return
@@ -257,22 +253,3 @@ func hasManagementFamilyPrefix(requestPath, family string) bool {
 	return requestPath == family || strings.HasPrefix(requestPath, family+"/")
 }
 
-func isAllowedCPAV8PreflightMethod(path, method string) bool {
-	switch {
-	case proxysvc.IsCPAV8APIKeysConfigPath(path):
-		return proxysvc.IsCPAV8APIKeysMethodAllowed(path, method)
-	case proxysvc.IsCPAV8ModelsRefreshPath(path):
-		return method == http.MethodPost
-	case proxysvc.IsCPAV8CredentialsPath(path):
-		return method == http.MethodGet
-	case proxysvc.IsCPAV8OAuthPath(path):
-		allowed := proxysvc.CPAV8OAuthAllowedMethod(path)
-		return allowed != "" && method == allowed
-	case proxysvc.IsCPAV8PluginQuotaPath(path):
-		return proxysvc.CPAV8PluginQuotaMethodAllowed(method)
-	case proxysvc.IsCPAV8PluginRoutePath(path):
-		return proxysvc.CPAV8PluginRouteMethodAllowed(method)
-	default:
-		return false
-	}
-}
