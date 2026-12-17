@@ -17,6 +17,7 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,15 +33,16 @@ import (
 )
 
 type Service struct {
-	managerConfigService     *managerconfig.Service
-	store                    *store.Store
-	authFileMutations        *cpaauthfiles.MutationCoordinator
-	apiKeyMutations          atomic.Pointer[identitymutation.Service]
-	apiKeyMutationMu         sync.Mutex
-	credentialDeletes        atomic.Pointer[credentialdeletemutation.Service]
-	embeddedMutationsEnabled func(context.Context) (bool, error)
-	callerAuthGuard          callerAuthGuard
-	pluginRoutes             pluginRouteCache
+	managerConfigService           *managerconfig.Service
+	store                          *store.Store
+	authFileMutations              *cpaauthfiles.MutationCoordinator
+	apiKeyMutations                atomic.Pointer[identitymutation.Service]
+	apiKeyMutationMu               sync.Mutex
+	credentialDeletes              atomic.Pointer[credentialdeletemutation.Service]
+	embeddedMutationsEnabled       func(context.Context) (bool, error)
+	callerAuthGuard                callerAuthGuard
+	pluginRoutes                   pluginRouteCache
+	pluginExtensionManifestTimeout time.Duration
 }
 
 type authFileOwnershipMutation struct {
@@ -129,9 +131,13 @@ const maxAuthFileMutationRequestBytes int64 = 10*1024*1024 + 64*1024
 const maxAuthFileMutationResponseBytes int64 = 1024 * 1024
 const maxPluginManagementOriginBodyBytes int64 = 256 << 10
 const authFileOwnershipPersistenceTimeout = 5 * time.Second
+const pluginExtensionManifestTimeoutDefault = 3 * time.Second
+const maxPluginExtensionManifestResponseBytes int64 = 64 * 1024
 
 var errAuthFileMutationBodyTooLarge = errors.New("auth file mutation body is too large")
 var errPluginManagementBodyTooLarge = errors.New("plugin management request body is too large")
+var errPluginManifestTooLarge = errors.New("plugin extension manifest response exceeds size limit")
+var errPluginManifestUnsupportedContentEncoding = errors.New("plugin extension manifest returned unsupported content encoding")
 
 var cpaBuiltinManagementPathHeads = map[string]struct{}{
 	"account-action-candidates":  {},
@@ -463,6 +469,21 @@ func (s *Service) ProxyV8PluginQuota(w http.ResponseWriter, r *http.Request, wri
 	s.proxyToSavedSetup(w, r, writeError, true, false)
 }
 
+func (s *Service) effectivePluginExtensionManifestTimeout() time.Duration {
+	if s != nil && s.pluginExtensionManifestTimeout > 0 {
+		return s.pluginExtensionManifestTimeout
+	}
+	return pluginExtensionManifestTimeoutDefault
+}
+
+func stripUpstreamSetCookieHeaders(header http.Header) {
+	if header == nil {
+		return
+	}
+	deleteProxyHeaderCaseInsensitive(header, "Set-Cookie")
+	deleteProxyHeaderCaseInsensitive(header, "Set-Cookie2")
+}
+
 // ProxyV8PluginRoute forwards CPA v8 scoped plugin management routes
 // (`/v8/management/plugin-routes/:id/*subpath`) for verified admins only,
 // substituting the saved CPA management key upstream.
@@ -475,7 +496,56 @@ func (s *Service) ProxyV8PluginRoute(w http.ResponseWriter, r *http.Request, wri
 		methodNotAllowed(w)
 		return
 	}
-	s.proxyToSavedSetup(w, r, writeError, true, true)
+	isManifestGet := r.Method == http.MethodGet && IsCPAV8PluginExtensionManifestPath(r.URL.Path)
+	proxiedReq := r
+	if isManifestGet {
+		manifestCtx, cancel := context.WithTimeout(r.Context(), s.effectivePluginExtensionManifestTimeout())
+		defer cancel()
+		proxiedReq = r.WithContext(manifestCtx)
+	}
+	s.proxyWithResponseHook(w, proxiedReq, writeError, true, true, false, func(response *http.Response) error {
+		stripUpstreamSetCookieHeaders(response.Header)
+		if !isManifestGet {
+			return nil
+		}
+		if hasUnsupportedContentEncoding(response.Header) {
+			if response.Body != nil {
+				_ = response.Body.Close()
+			}
+			return errPluginManifestUnsupportedContentEncoding
+		}
+		if response.ContentLength > maxPluginExtensionManifestResponseBytes {
+			if response.Body != nil {
+				_ = response.Body.Close()
+			}
+			return errPluginManifestTooLarge
+		}
+		if response.Body != nil && response.Body != http.NoBody {
+			body, err := io.ReadAll(io.LimitReader(response.Body, maxPluginExtensionManifestResponseBytes+1))
+			if err != nil {
+				_ = response.Body.Close()
+				return err
+			}
+			if int64(len(body)) > maxPluginExtensionManifestResponseBytes {
+				_ = response.Body.Close()
+				return errPluginManifestTooLarge
+			}
+			if closeErr := response.Body.Close(); closeErr != nil {
+				return closeErr
+			}
+			response.Body = io.NopCloser(bytes.NewReader(body))
+			response.ContentLength = int64(len(body))
+			response.TransferEncoding = nil
+			deleteProxyHeaderCaseInsensitive(response.Header, "Transfer-Encoding")
+			if response.StatusCode != http.StatusNoContent && response.StatusCode != http.StatusNotModified {
+				deleteProxyHeaderCaseInsensitive(response.Header, "Content-Length")
+				response.Header.Set("Content-Length", strconv.Itoa(len(body)))
+			} else {
+				deleteProxyHeaderCaseInsensitive(response.Header, "Content-Length")
+			}
+		}
+		return nil
+	})
 }
 func (s *Service) proxyToSavedSetup(w http.ResponseWriter, r *http.Request, writeError func(http.ResponseWriter, int, error), useSavedManagementKey bool, rewritePluginOrigin bool) {
 	if !IsCanonicalProxyRequest(r) {
@@ -720,7 +790,9 @@ func (s *Service) proxyWithResponseHook(w http.ResponseWriter, r *http.Request, 
 		req.Header.Del(authFileMutationIdentityHeader)
 		req.Header.Del(authFileWriteIdentitiesHeader)
 		req.Header.Del(authFileWriteContentSHA256Header)
-		if IsCPAV8APIKeysConfigPath(originalRequestPath) || ownershipMutation.clearAll || len(ownershipMutation.fileNames) > 0 || len(ownershipMutation.ownershipTargets) > 0 {
+		if (r.Method == http.MethodGet && IsCPAV8PluginExtensionManifestPath(originalRequestPath)) ||
+			IsCPAV8APIKeysConfigPath(originalRequestPath) || ownershipMutation.clearAll || len(ownershipMutation.fileNames) > 0 || len(ownershipMutation.ownershipTargets) > 0 {
+			deleteProxyHeaderCaseInsensitive(req.Header, "Accept-Encoding")
 			req.Header.Set("Accept-Encoding", "identity")
 		}
 	}
@@ -746,7 +818,7 @@ func (s *Service) proxyWithResponseHook(w http.ResponseWriter, r *http.Request, 
 		clearResponseTrailers(response)
 		if callerAuthSerialized {
 			s.callerAuthGuard.recordOutcome(response.StatusCode, s.callerAuthGuard.currentTime())
-		} else if !isPluginResource && !IsCPAPluginResourcePath(originalRequestPath) &&
+		} else if !isPluginResource && !IsCPAPluginResourcePath(originalRequestPath) && !IsCPAV8PluginRoutePath(originalRequestPath) &&
 			response.StatusCode >= http.StatusOK && response.StatusCode < http.StatusMultipleChoices {
 			s.callerAuthGuard.reset()
 		}
@@ -2865,6 +2937,23 @@ func IsCPAV8PluginRoutePath(requestPath string) bool {
 		return false
 	}
 	return true
+}
+
+// IsCPAV8PluginExtensionManifestPath reports whether requestPath matches the
+// canonical CPA v8 plugin extension manifest route
+// `/v8/management/plugin-routes/<id>/cpamp-ext/<id>/manifest` with the same
+// valid plugin ID in both segments.
+func IsCPAV8PluginExtensionManifestPath(requestPath string) bool {
+	if !IsCPAV8PluginRoutePath(requestPath) {
+		return false
+	}
+	const prefix = cpaV8PluginRoutesPrefix + "/"
+	rest := strings.TrimPrefix(requestPath, prefix)
+	pluginID, _, hasSubpath := strings.Cut(rest, "/")
+	if !hasSubpath || !isValidCPAV8PluginID(pluginID) {
+		return false
+	}
+	return requestPath == prefix+pluginID+"/cpamp-ext/"+pluginID+"/manifest"
 }
 
 // CPAV8PluginRouteMethodAllowed reports whether method is permitted on CPA v8

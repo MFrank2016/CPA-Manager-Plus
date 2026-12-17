@@ -5113,6 +5113,25 @@ func (u *upgradeCanonicalServer) serveBridgedLegacyResource(w http.ResponseWrite
 	}
 	if u.targetMode == model.UpgradeTargetExternal {
 		if legacyBridgePresentsSavedKey(clone) {
+			if proxysvc.IsCPAV8PluginRoutePath(clone.URL.Path) {
+				if u.workspace == nil {
+					u.writeExternalBridgePrecheckFailure(w, freshkeyapply.ErrExternalUnavailable)
+					return
+				}
+				if !u.workspace.credentialGate.acquire(clone.Context()) {
+					writeExternalCredentialWaitCancelled(w)
+					return
+				}
+				install, _, err := u.precheckExternalCredential(clone.Context())
+				u.workspace.credentialGate.release()
+				if err != nil {
+					u.writeExternalBridgePrecheckFailure(w, err)
+					return
+				}
+				overrideCtx := proxysvc.WithSavedSetupOverride(clone.Context(), install.BaseURL, install.ManagementKey)
+				u.inner.ServeHTTP(w, clone.WithContext(overrideCtx))
+				return
+			}
 			if u.appCtx != nil && u.appCtx.ProxyService != nil {
 				nextReq, releaseAuthFile, status, authErr := u.appCtx.ProxyService.AcquireRequestAuthFileMutation(clone)
 				if authErr != nil {
