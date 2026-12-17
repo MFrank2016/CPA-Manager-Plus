@@ -89,10 +89,12 @@ type MockRESPServer struct {
 }
 
 type mockSubscriber struct {
-	connID  int32
-	channel string
-	conn    net.Conn
-	writeMu sync.Mutex
+	connID   int32
+	channel  string
+	conn     net.Conn
+	writeMu  sync.Mutex
+	ackSent  bool
+	buffered []string
 }
 
 // NewMockRESPServer starts a pure RESP mock server supporting AUTH, SUBSCRIBE,
@@ -226,7 +228,12 @@ func (s *MockRESPServer) Publish(channel, payload string) int {
 		}
 		frame := fmt.Sprintf("*3\r\n$7\r\nmessage\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n", len(ch), ch, len(payload), payload)
 		sub.writeMu.Lock()
-		_, err := io.WriteString(sub.conn, frame)
+		var err error
+		if !sub.ackSent {
+			sub.buffered = append(sub.buffered, frame)
+		} else {
+			_, err = io.WriteString(sub.conn, frame)
+		}
 		sub.writeMu.Unlock()
 		if err == nil {
 			delivered++
@@ -245,7 +252,12 @@ func (s *MockRESPServer) WriteRawToSubscribers(raw string) int {
 	written := 0
 	for _, sub := range targets {
 		sub.writeMu.Lock()
-		_, err := io.WriteString(sub.conn, raw)
+		var err error
+		if !sub.ackSent {
+			sub.buffered = append(sub.buffered, raw)
+		} else {
+			_, err = io.WriteString(sub.conn, raw)
+		}
 		sub.writeMu.Unlock()
 		if err == nil {
 			written++
@@ -455,11 +467,24 @@ func (s *MockRESPServer) serveConn(conn net.Conn) {
 			sub = &mockSubscriber{connID: connID, channel: ch, conn: conn}
 			s.subscribers[connID] = sub
 			s.mu.Unlock()
-			if err := writeLine(fmt.Sprintf("*3\r\n$9\r\nsubscribe\r\n$%d\r\n%s\r\n:1\r\n", len(ch), ch)); err != nil {
-				return
-			}
 			if s.opts.OnSubscribe != nil {
 				s.opts.OnSubscribe(ch)
+			}
+			ackFrame := fmt.Sprintf("*3\r\n$9\r\nsubscribe\r\n$%d\r\n%s\r\n:1\r\n", len(ch), ch)
+			sub.writeMu.Lock()
+			_, err := io.WriteString(conn, ackFrame)
+			if err == nil {
+				for _, frame := range sub.buffered {
+					if _, err = io.WriteString(conn, frame); err != nil {
+						break
+					}
+				}
+			}
+			sub.buffered = nil
+			sub.ackSent = true
+			sub.writeMu.Unlock()
+			if err != nil {
+				return
 			}
 			select {
 			case s.subscribeCh <- ch:
