@@ -4614,3 +4614,163 @@ func TestExternalStrictV8OnlyFixtureNeverTouchesV0AndRejectsUnknownPaths(t *test
 		t.Fatalf("unknownHits = %d, want 0", got)
 	}
 }
+
+func TestExternalPluginRouteDoesNotLatchRefusalOrHoldCredentialGate(t *testing.T) {
+	pluginEntered := make(chan struct{})
+	pluginRelease := make(chan struct{})
+	// Closing the release channel from a deferred sync.Once (rather than only on
+	// the happy path) means a failed assertion earlier in the test cannot leave
+	// the upstream handler parked on the select below for the rest of the run.
+	var pluginReleaseOnce sync.Once
+	releasePlugin := func() { pluginReleaseOnce.Do(func() { close(pluginRelease) }) }
+	defer releasePlugin()
+	var pluginDelay atomic.Bool
+	var pluginStatus atomic.Int32
+	pluginStatus.Store(http.StatusUnauthorized)
+
+	upstream := newGateUpstream(t, externalAuthorityManagement)
+	upstream.handle.Store(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+externalAuthorityManagement {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/v8/management/plugin-routes/"):
+			if pluginDelay.Load() {
+				close(pluginEntered)
+				select {
+				case <-pluginRelease:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			w.Header().Add("Set-Cookie", "plugin_sid=bad; Path=/")
+			w.Header().Set("Set-Cookie2", "plugin_sid2=bad")
+			w.Header().Set("Content-Type", "application/json")
+			st := int(pluginStatus.Load())
+			w.WriteHeader(st)
+			_, _ = fmt.Fprintf(w, `{"plugin_status":%d}`, st)
+		case r.URL.Path == "/v8/management/plugins":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"plugins_enabled":true,"plugins":[]}`))
+		case r.URL.Path == "/v0/management/config":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"port":8317}`))
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	})
+
+	app := newExternalApp(t, upstream.server.URL, externalAuthorityManagement)
+	app.gatewayConfig = gatewayFor(app)
+
+	// 1. Third-party plugin 401 & 403 must pass through without locking out /v8/management/plugins or /v0/management/config.
+	for _, tc := range []struct {
+		name   string
+		status int
+		via    string
+	}{
+		{name: "legacy_401", status: http.StatusUnauthorized, via: "legacy"},
+		{name: "legacy_403", status: http.StatusForbidden, via: "legacy"},
+		{name: "bridge_401", status: http.StatusUnauthorized, via: "bridge"},
+		{name: "bridge_403", status: http.StatusForbidden, via: "bridge"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pluginStatus.Store(int32(tc.status))
+			var res *httptest.ResponseRecorder
+			if tc.via == "bridge" {
+				res = gatewayRequest(t, app, http.MethodGet, "cpamp/v8/management/plugin-routes/workbuddy/v1/items", "", "")
+			} else {
+				res = gateRequest(t, app, http.MethodGet, "/v8/management/plugin-routes/workbuddy/v1/items", gateAdmin)
+			}
+			if res.Code != tc.status {
+				t.Fatalf("%s status = %d, want %d (body=%s)", tc.name, res.Code, tc.status, res.Body.String())
+			}
+			if !strings.Contains(res.Body.String(), fmt.Sprintf(`"plugin_status":%d`, tc.status)) {
+				t.Fatalf("%s body = %s, want upstream plugin body", tc.name, res.Body.String())
+			}
+			if cookies := res.Header().Values("Set-Cookie"); len(cookies) != 0 {
+				t.Fatalf("%s leaked Set-Cookie: %v", tc.name, cookies)
+			}
+			if cookies2 := res.Header().Values("Set-Cookie2"); len(cookies2) != 0 {
+				t.Fatalf("%s leaked Set-Cookie2: %v", tc.name, cookies2)
+			}
+			if app.externalReadGrant(t.Context()).Refused {
+				t.Fatalf("%s unexpectedly marked External installation refused", tc.name)
+			}
+			if !gateIsFree(app) {
+				t.Fatalf("%s left legacyCredentialGate held", tc.name)
+			}
+
+			pluginsRes := gateRequest(t, app, http.MethodGet, "/v8/management/plugins", gateAdmin)
+			if pluginsRes.Code != http.StatusOK {
+				t.Fatalf("subsequent /v8/management/plugins = %d %s, want 200", pluginsRes.Code, pluginsRes.Body.String())
+			}
+			cfgRes := gateRequest(t, app, http.MethodGet, "/v0/management/config", gateAdmin)
+			if cfgRes.Code != http.StatusOK {
+				t.Fatalf("subsequent /v0/management/config = %d %s, want 200", cfgRes.Code, cfgRes.Body.String())
+			}
+		})
+	}
+
+	// 2. A slow/hung plugin route must NOT hold legacyCredentialGate across concurrent External calls.
+	// Requests going through the legacy gate are executed on the goroutine that
+	// ultimately asserts on their recorder, so neither helper calls t.Helper
+	// from a goroutine that does not own the test.
+	pluginStatus.Store(http.StatusOK)
+	pluginDelay.Store(true)
+	slowDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		slowResponse := httptest.NewRecorder()
+		app.legacy.ServeHTTP(slowResponse, gateHTTPRequest(http.MethodGet, "/v8/management/plugin-routes/workbuddy/v1/slow", gateAdmin))
+		slowDone <- slowResponse
+	}()
+	select {
+	case <-pluginEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("slow plugin route never reached upstream")
+	}
+	if !gateIsFree(app) {
+		t.Fatal("legacyCredentialGate stayed held while slow plugin route waited on upstream")
+	}
+	concurrentPlugins := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		concurrentResponse := httptest.NewRecorder()
+		app.legacy.ServeHTTP(concurrentResponse, gateHTTPRequest(http.MethodGet, "/v8/management/plugins", gateAdmin))
+		concurrentPlugins <- concurrentResponse
+	}()
+	select {
+	case res := <-concurrentPlugins:
+		if res.Code != http.StatusOK {
+			t.Fatalf("concurrent /v8/management/plugins while plugin route slow = %d %s, want 200", res.Code, res.Body.String())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("concurrent /v8/management/plugins stalled behind slow plugin route")
+	}
+	pluginDelay.Store(false)
+	releasePlugin()
+	select {
+	case res := <-slowDone:
+		if res.Code != http.StatusOK {
+			t.Fatalf("slow plugin route finished with %d %s, want 200", res.Code, res.Body.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("slow plugin route never finished after release")
+	}
+
+	// 3. An ALREADY refused External installation must block /v8/management/plugin-routes/* locally with 409 without contacting upstream.
+	app.noteExternalRejection(t.Context(), app.externalReadGrant(t.Context()), cpa.ErrManagementRejected)
+	beforeHits := upstream.requests.Load()
+	for _, blocked := range []*httptest.ResponseRecorder{
+		gateRequest(t, app, http.MethodGet, "/v8/management/plugin-routes/workbuddy/v1/items", gateAdmin),
+		gatewayRequest(t, app, http.MethodGet, "cpamp/v8/management/plugin-routes/workbuddy/v1/items", "", ""),
+	} {
+		if blocked.Code != http.StatusConflict || gateErrorCode(blocked) != freshconfig.ReasonManagementRejected {
+			t.Fatalf("refused installation plugin-route = %d %s, want 409 %s", blocked.Code, blocked.Body.String(), freshconfig.ReasonManagementRejected)
+		}
+	}
+	if got := upstream.requests.Load() - beforeHits; got != 0 {
+		t.Fatalf("refused installation contacted upstream %d times on plugin-routes", got)
+	}
+}

@@ -446,8 +446,11 @@ func guardFreshExternalLegacy(next http.Handler, app *freshApplication) http.Han
 			grant   externalReadGrant
 			install freshkeyapply.ExternalInstall
 		)
+		isPluginRoute := proxysvc.IsCPAV8PluginRoutePath(r.URL.Path)
 		snapshotCtx := withFreshRecordSnapshot(ctx, record)
-		snapshotCtx = app.withExternalSavedCredentialGate(snapshotCtx)
+		if !isPluginRoute {
+			snapshotCtx = app.withExternalSavedCredentialGate(snapshotCtx)
+		}
 		if app.externalSource != nil {
 			resolvedGrant, resolvedInstall, targetErr := app.externalReadTargetFor(snapshotCtx, record)
 			if targetErr != nil {
@@ -491,6 +494,11 @@ func guardFreshExternalLegacy(next http.Handler, app *freshApplication) http.Han
 		if isCPAMPBridgeExternalConfigWrite(r) {
 			gate.release()
 			writeLegacyRefusal(w, externalLegacyWriteReplaced)
+			return
+		}
+		if isPluginRoute {
+			gate.release()
+			next.ServeHTTP(w, r.WithContext(snapshotCtx))
 			return
 		}
 		markContext, mark := proxysvc.WithSavedKeyMark(snapshotCtx)

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -833,4 +834,201 @@ func TestCompletedUpgradeExternalBridgeHoldFinishCleanup(t *testing.T) {
 		t.Fatal("credentialGate stayed held after 409 refusal")
 	}
 	u.workspace.credentialGate.release()
+}
+
+func TestCompletedUpgradeExternalPluginRouteIsolationAndGateRelease(t *testing.T) {
+	t.Setenv("CPAMP_INGRESS_CONTROL_URL", "")
+	extKey := strings.Repeat("a", 64)
+
+	pluginEntered := make(chan struct{})
+	pluginRelease := make(chan struct{})
+	// Close the release channel from a deferred sync.Once so a failed assertion
+	// on the main goroutine cannot strand the upstream handler on the select
+	// below until the extCPA server shuts down.
+	var pluginReleaseOnce sync.Once
+	releasePlugin := func() { pluginReleaseOnce.Do(func() { close(pluginRelease) }) }
+	defer releasePlugin()
+	var pluginDelay atomic.Bool
+	var pluginStatus atomic.Int32
+	pluginStatus.Store(http.StatusUnauthorized)
+	var cpaPluginHits atomic.Int32
+	var cpaCoreRefuse atomic.Bool
+
+	extCPA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+extKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("X-CPA-Version", "8.1.29")
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/v8/management/plugin-routes/"):
+			cpaPluginHits.Add(1)
+			if pluginDelay.Load() {
+				close(pluginEntered)
+				select {
+				case <-pluginRelease:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			w.Header().Add("Set-Cookie", "plugin_cookie=drop; Path=/")
+			w.Header().Set("Set-Cookie2", "plugin_cookie2=drop")
+			st := int(pluginStatus.Load())
+			w.WriteHeader(st)
+			_, _ = w.Write([]byte(`{"plugin_status":` + strconv.Itoa(st) + `}`))
+		case r.URL.Path == "/v8/management/plugins":
+			if cpaCoreRefuse.Load() {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":"invalid_management_key"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"plugins_enabled":true,"plugins":[]}`))
+		case r.URL.Path == "/v0/management/config":
+			_, _ = w.Write([]byte(`{"port":8317}`))
+		default:
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer extCPA.Close()
+
+	st, cfg, adminKey := seedCompletedExternalUpgradeStore(t, "/ext-console", extCPA.URL)
+	if err := st.SaveManagerConfig(context.Background(), model.ManagerConfig{
+		CPAConnection: model.ManagerCPAConnectionConfig{CPABaseURL: extCPA.URL, ManagementKey: extKey},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	serverApp := httpapi.New(cfg, st, nil)
+	var u *upgradeCanonicalServer
+	if err := attachCompletedUpgradeRouting(context.Background(), cfg, st, serverApp, nil, upgradeCanonicalDependencies{
+		CanonicalOut: &u,
+	}); err != nil {
+		t.Fatalf("attachCompletedUpgradeRouting(External): %v", err)
+	}
+	if u == nil || u.workspace == nil {
+		t.Fatal("expected initialized upgradeCanonicalServer with workspace")
+	}
+	ts := httptest.NewServer(serverApp.Handler())
+	defer ts.Close()
+
+	// reqResult is what a request delivers to the main test goroutine. Every
+	// assertion — including transport errors — happens on the main goroutine so
+	// background callers never touch the testing.T they do not own.
+	type reqResult struct {
+		status int
+		header http.Header
+		body   string
+		err    error
+	}
+	doRequest := func(method, path string) reqResult {
+		req, err := http.NewRequest(method, ts.URL+path, nil)
+		if err != nil {
+			return reqResult{err: err}
+		}
+		req.Header.Set("Authorization", "Bearer "+adminKey)
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			return reqResult{err: err}
+		}
+		defer resp.Body.Close()
+		raw, readErr := io.ReadAll(resp.Body)
+		if readErr != nil {
+			return reqResult{status: resp.StatusCode, header: resp.Header.Clone(), err: readErr}
+		}
+		return reqResult{status: resp.StatusCode, header: resp.Header.Clone(), body: string(raw)}
+	}
+	// doRequest must be called synchronously from the main goroutine here;
+	// background callers only collect the reqResult through their channel.
+	reqDo := func(method, path string) reqResult {
+		t.Helper()
+		res := doRequest(method, path)
+		if res.err != nil {
+			t.Fatalf("%s %s: %v", method, path, res.err)
+		}
+		return res
+	}
+
+	// 1. Plugin route 401 and 403 must pass through cleanly without triggering durable refusal or locking out /v8/management/plugins or /v0/management/config.
+	for _, stCode := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		pluginStatus.Store(int32(stCode))
+		pluginRes := reqDo(http.MethodGet, "/ext-console/api/v2/cpamp/v8/management/plugin-routes/workbuddy/v1/items")
+		if pluginRes.status != stCode || !strings.Contains(pluginRes.body, `"plugin_status":`+strconv.Itoa(stCode)) {
+			t.Fatalf("plugin route status=%d body=%s, want %d with plugin body", pluginRes.status, pluginRes.body, stCode)
+		}
+		if cookies := pluginRes.header.Values("Set-Cookie"); len(cookies) != 0 {
+			t.Fatalf("Set-Cookie leaked: %v", cookies)
+		}
+		if cookies2 := pluginRes.header.Values("Set-Cookie2"); len(cookies2) != 0 {
+			t.Fatalf("Set-Cookie2 leaked: %v", cookies2)
+		}
+		pluginsRes := reqDo(http.MethodGet, "/ext-console/api/v2/cpamp/v8/management/plugins")
+		if pluginsRes.status != http.StatusOK {
+			t.Fatalf("subsequent /v8/management/plugins=%d %s, want 200", pluginsRes.status, pluginsRes.body)
+		}
+		cfgRes := reqDo(http.MethodGet, "/ext-console/api/v2/cpamp/v0/management/config")
+		if cfgRes.status != http.StatusOK {
+			t.Fatalf("subsequent /v0/management/config=%d %s, want 200", cfgRes.status, cfgRes.body)
+		}
+	}
+
+	// 2. Slow/hung plugin route must NOT stall concurrent External reads behind credentialGate.
+	pluginStatus.Store(http.StatusOK)
+	pluginDelay.Store(true)
+	slowDone := make(chan reqResult, 1)
+	go func() {
+		slowDone <- doRequest(http.MethodGet, "/ext-console/api/v2/cpamp/v8/management/plugin-routes/workbuddy/v1/slow")
+	}()
+	select {
+	case <-pluginEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("slow plugin route never reached upstream")
+	}
+	if !u.workspace.credentialGate.acquire(context.Background()) {
+		t.Fatal("credentialGate stayed held while slow plugin route was waiting on upstream")
+	}
+	u.workspace.credentialGate.release()
+	concurrentPlugins := make(chan reqResult, 1)
+	go func() {
+		concurrentPlugins <- doRequest(http.MethodGet, "/ext-console/api/v2/cpamp/v8/management/plugins")
+	}()
+	select {
+	case res := <-concurrentPlugins:
+		if res.err != nil {
+			t.Fatalf("concurrent /v8/management/plugins error: %v", res.err)
+		}
+		if res.status != http.StatusOK {
+			t.Fatalf("concurrent /v8/management/plugins while plugin route slow=%d, want 200", res.status)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("concurrent /v8/management/plugins stalled behind slow plugin route")
+	}
+	pluginDelay.Store(false)
+	releasePlugin()
+	select {
+	case res := <-slowDone:
+		if res.err != nil {
+			t.Fatalf("slow plugin route error: %v", res.err)
+		}
+		if res.status != http.StatusOK {
+			t.Fatalf("slow plugin route finished with %d, want 200", res.status)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("slow plugin route never completed")
+	}
+
+	// 3. Once the External installation IS refused (e.g. via /v8/management/plugins returning 401),
+	// /v8/management/plugin-routes/* must fail closed locally with 409 without contacting upstream.
+	cpaCoreRefuse.Store(true)
+	refuseRes := reqDo(http.MethodGet, "/ext-console/api/v2/cpamp/v8/management/plugins")
+	if refuseRes.status != http.StatusConflict || !strings.Contains(refuseRes.body, freshconfig.ReasonManagementRejected) {
+		t.Fatalf("core /v8/management/plugins refusal = %d %s, want 409 %s", refuseRes.status, refuseRes.body, freshconfig.ReasonManagementRejected)
+	}
+	beforePluginHits := cpaPluginHits.Load()
+	blockedRes := reqDo(http.MethodGet, "/ext-console/api/v2/cpamp/v8/management/plugin-routes/workbuddy/v1/items")
+	if blockedRes.status != http.StatusConflict || !strings.Contains(blockedRes.body, freshconfig.ReasonManagementRejected) {
+		t.Fatalf("plugin route under active refusal = %d %s, want 409 %s", blockedRes.status, blockedRes.body, freshconfig.ReasonManagementRejected)
+	}
+	if got := cpaPluginHits.Load() - beforePluginHits; got != 0 {
+		t.Fatalf("refused External installation contacted upstream plugin-route %d times", got)
+	}
 }
