@@ -4755,6 +4755,7 @@
       "collector_mode_http": "HTTP",
       "collector_mode_resp": "RESP",
       "collector_mode_subscribe": "RESP Pub/Sub",
+      "collector_mode_embedded_locked": "內建執行模式已強制鎖定為 RESP Pub/Sub。",
       "poll_interval_ms": "讀取間隔（毫秒）",
       "poll_interval_hint": "讀取間隔不能超過 CPA 保存用量資料的時間，目前按 {{seconds}} 秒驗證。",
       "batch_size": "每批最多拉取筆數",
@@ -5137,7 +5138,8 @@
     "usage_archive_coverage_incomplete": "按小時彙總覆蓋尚未完成，請等待彙總就緒後再繼續。",
     "usage_archive_delete_unavailable": "目前伺服器尚未啟用已歸檔原始用量列的安全清理功能。",
     "usage_archive_not_found": "找不到對應的用量歸檔任務。",
-    "usage_archive_unavailable": "用量歸檔服務目前無法使用。"
+    "usage_archive_unavailable": "用量歸檔服務目前無法使用。",
+    "embedded_collector_mode_locked": "內建執行模式強制使用 subscribe 採集模式，無法修改。"
   },
   "usage_analytics": {
     "title": "用量分析",

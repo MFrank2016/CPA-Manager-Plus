@@ -25,6 +25,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeyapply"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshstrategy"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/legacypreflight"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/testutil"
 )
 
 // The fixture's own secrets. Every leak check below greps for these exact
@@ -44,7 +45,7 @@ type migrationFakeCPA struct {
 	mu          sync.Mutex
 	auth        string
 	authFn      func() string
-	server      *httptest.Server
+	server      *testutil.MockRESPServer
 	credentials map[string][]byte
 	types       map[string]string
 	disabled    map[string]bool
@@ -64,6 +65,8 @@ type migrationFakeCPA struct {
 	// retryable and the next run may attempt it again.
 	downloadFailures map[string]bool
 	serveUsageAPI    bool
+	configJSON       string
+	onPop            func(poll int, count int) ([]string, string, bool)
 	usageQueueMu     sync.Mutex
 	usageQueue       []string
 	usageQueuePolls  int
@@ -79,12 +82,46 @@ func newMigrationFakeCPA(t *testing.T) *migrationFakeCPA {
 		downloadFailures: map[string]bool{},
 		config:           map[string]any{"config-version": json.Number("8")},
 	}
-	fake.server = httptest.NewServer(http.HandlerFunc(fake.serve))
-	t.Cleanup(fake.server.Close)
+	fake.server = testutil.NewDualProtoCPAServer(t, http.HandlerFunc(fake.serve), testutil.MockRESPOptions{
+		CheckAuthFunc: func(k string) bool {
+			expected := fake.key()
+			return expected == "" || k == expected
+		},
+		PopFunc: func(_, _ string, count int) ([]string, string, bool) {
+			fake.usageQueueMu.Lock()
+			serveUsage := fake.serveUsageAPI
+			if !serveUsage {
+				fake.usageQueueMu.Unlock()
+				return nil, "ERR usage queue disabled", true
+			}
+			fake.usageQueuePolls++
+			poll := fake.usageQueuePolls
+			hook := fake.onUsageQueuePoll
+			popHook := fake.onPop
+			fake.usageQueueMu.Unlock()
+			if popHook != nil {
+				if items, msg, reject := popHook(poll, count); reject || len(items) > 0 {
+					return items, msg, reject
+				}
+			}
+			if hook != nil {
+				hook(poll)
+			}
+			fake.usageQueueMu.Lock()
+			var items []string
+			if len(fake.usageQueue) > 0 {
+				n := min(max(1, count), len(fake.usageQueue))
+				items = append([]string(nil), fake.usageQueue[:n]...)
+				fake.usageQueue = append([]string(nil), fake.usageQueue[n:]...)
+			}
+			fake.usageQueueMu.Unlock()
+			return items, "", false
+		},
+	})
 	return fake
 }
 
-func (f *migrationFakeCPA) URL() string { return f.server.URL }
+func (f *migrationFakeCPA) URL() string { return f.server.URL() }
 
 func (f *migrationFakeCPA) key() string {
 	f.mu.Lock()
@@ -137,7 +174,13 @@ func (f *migrationFakeCPA) serve(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(body)
 	case f.serveUsageAPI && path == "/v0/management/config" && r.Method == http.MethodGet:
 		w.Header().Set("X-CPA-Version", "v8.0.13")
-		_, _ = w.Write([]byte(`{}`))
+		f.mu.Lock()
+		cfg := f.configJSON
+		f.mu.Unlock()
+		if cfg == "" {
+			cfg = `{}`
+		}
+		_, _ = w.Write([]byte(cfg))
 	case f.serveUsageAPI && path == "/v0/management/usage-queue" && r.Method == http.MethodGet:
 		f.usageQueueMu.Lock()
 		f.usageQueuePolls++

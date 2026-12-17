@@ -256,6 +256,7 @@ type freshApplication struct {
 	usageAwaitID                     uint64
 	usageAwaitArmed                  atomic.Bool
 	usageStartupPending              atomic.Bool
+	embeddedLifecycleEpoch           atomic.Uint64
 	lastStartedDisableSeq            int64
 	obsMu                            sync.Mutex
 	warmStartPending                 bool
@@ -387,6 +388,9 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 	// GET external/usage), and Managed/Adopt reconcile the host-bound Collector
 	// after PUT.
 	legacyContext.ManagerConfigService.UseExternalCollectorLifecycle()
+	legacyContext.ManagerConfigService.SetRuntimeModeResolver(func(modeCtx context.Context) (model.RuntimeMode, error) {
+		return a.resolveEffectiveRuntimeMode(modeCtx)
+	})
 	legacyContext.ManagerConfigService.SetCPAUsageProbeAllowed(func(probeCtx context.Context) bool {
 		if a.store == nil {
 			return true
@@ -428,6 +432,7 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 	legacyCollector.SetPreObserveSeqFunc(a.readUsageDisableSeq)
 	legacyCollector.SetObservationCallbacks(a.handleCollectorObserved, a.handleCollectorUnreplayedDisconnect)
 	legacyCollector.SetFirstPollErrorHandler(a.handleCollectorFirstPollError)
+	legacyCollector.SetRuntimeIncarnationFunc(a.embeddedRuntimeIncarnation)
 	// derived usage rollups so archive verification and retention have complete coverage.
 	initialProjection := identityprojection.NewWorker(legacyStore.IdentityProjections)
 	a.usageProjection = initialProjection
@@ -595,6 +600,16 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 		// The explicit private profile keeps its own host-supplied Collector
 		// authority. Managed and External installs never reach this branch and
 		// therefore never fall back to it.
+		a.collectorWorker.SetRuntimeStarter(func(startCtx context.Context, runtimeCfg collector.RuntimeConfig, start func(context.Context, collector.RuntimeConfig) error) {
+			mode, modeErr := a.resolveEffectiveRuntimeMode(startCtx)
+			if modeErr != nil {
+				return
+			}
+			if mode == model.RuntimeModeEmbedded {
+				runtimeCfg.CollectorMode = "subscribe"
+			}
+			_ = start(startCtx, runtimeCfg)
+		})
 		a.privateCollector = func(ctx context.Context) bool {
 			if a.collectorWorker == nil {
 				return false

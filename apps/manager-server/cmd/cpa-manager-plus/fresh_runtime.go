@@ -1094,6 +1094,9 @@ func (c gatedEmbeddedRuntimeClient) dispatchLifecycleMutation(
 		out     model.RuntimeOperationResult
 		callErr error
 	)
+	if c.app != nil {
+		c.app.embeddedLifecycleEpoch.Add(1)
+	}
 	switch operationType {
 	case model.RuntimeOperationStart:
 		out, callErr = client.Start(ctx, request)
@@ -1168,6 +1171,9 @@ func (c gatedEmbeddedRuntimeClient) ActivateUpdate(ctx context.Context, request 
 		release()
 		return model.RuntimeOperationResult{}, err
 	}
+	if c.app != nil {
+		c.app.embeddedLifecycleEpoch.Add(1)
+	}
 	out, callErr := client.ActivateUpdate(ctx, request)
 	c.app.finishEmbeddedStartIntent(intentKey, out, callErr)
 	release()
@@ -1207,15 +1213,26 @@ func (a *freshApplication) runtimeModeFor(op bootstrap.FreshOperation) model.Run
 	return model.RuntimeModeEmbedded
 }
 
-func (a *freshApplication) effectiveRuntimeMode(ctx context.Context) model.RuntimeMode {
+func (a *freshApplication) resolveEffectiveRuntimeMode(ctx context.Context) (model.RuntimeMode, error) {
 	if a == nil || a.store == nil {
-		return ""
+		return "", errors.New("fresh runtime mode authority unavailable")
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	op, err := a.current(ctx)
 	if err != nil {
+		return "", err
+	}
+	return a.runtimeModeFor(op), nil
+}
+
+func (a *freshApplication) effectiveRuntimeMode(ctx context.Context) model.RuntimeMode {
+	mode, err := a.resolveEffectiveRuntimeMode(ctx)
+	if err != nil {
 		return ""
 	}
-	return a.runtimeModeFor(op)
+	return mode
 }
 
 func (a *freshApplication) runtimeStatusClientFor(mode model.RuntimeMode) runtimeservice.RuntimeClient {

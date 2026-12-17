@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/app"
@@ -64,6 +65,7 @@ type upgradeCanonicalServer struct {
 	configService      *upgradeConfigService
 	runtimeLifecycleMu runtimeLifecycleMutex
 	pluginCapability   *pluginCapabilityProbe
+	managedLifecycleEpoch atomic.Uint64
 	reconcileMu                sync.Mutex
 	managedCollectorWaitMu        sync.Mutex
 	managedCollectorWaitID        uint64

@@ -4762,6 +4762,7 @@
       "collector_mode_http": "HTTP",
       "collector_mode_resp": "RESP",
       "collector_mode_subscribe": "RESP Pub/Sub",
+      "collector_mode_embedded_locked": "Встроенный режим работы принудительно использует режим RESP Pub/Sub.",
       "poll_interval_ms": "Интервал чтения (мс)",
       "poll_interval_hint": "Не должен быть больше времени хранения данных CPA. Текущее значение проверки: {{seconds}} сек.",
       "batch_size": "Максимум элементов в пакете",
@@ -5144,7 +5145,8 @@
     "usage_archive_coverage_incomplete": "Покрытие почасовых агрегатов ещё не завершено; дождитесь готовности перед продолжением.",
     "usage_archive_delete_unavailable": "Удаление архивированных сырых строк использования не включено на этом сервере.",
     "usage_archive_not_found": "Указанная задача архивации использования не найдена.",
-    "usage_archive_unavailable": "Служба архивации использования временно недоступна."
+    "usage_archive_unavailable": "Служба архивации использования временно недоступна.",
+    "embedded_collector_mode_locked": "Встроенный режим работы принудительно использует режим subscribe; изменение недоступно."
   },
   "usage_analytics": {
     "title": "Аналитика использования",
