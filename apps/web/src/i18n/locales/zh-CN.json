@@ -6650,5 +6650,21 @@
     "expired": "绑定会话已过期，请重新开始。",
     "detail_status_label": "SIWC 状态",
     "detail_expires_label": "SIWC 到期时间"
+  },
+  "usage_time_range": {
+    "today": "今天",
+    "yesterday": "昨天",
+    "this_week": "本周",
+    "this_month": "本月",
+    "custom": "自定义",
+    "quick_section": "快速选择范围",
+    "quick_24h": "最近 24 小时",
+    "quick_7d": "最近 7 天",
+    "quick_30d": "最近 30 天",
+    "quick_6m": "最近 6 个月",
+    "start_label": "开始时间",
+    "end_label": "结束时间",
+    "error_required": "请选择开始和结束时间。",
+    "error_invalid": "结束时间必须晚于开始时间。"
   }
 }

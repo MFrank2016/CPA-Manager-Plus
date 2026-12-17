@@ -1,4 +1,5 @@
 import type { TFunction } from 'i18next';
+import { formatDateTimeLocalInput } from '@/components/usage/timeRangePresets';
 import i18n from '@/i18n';
 import {
   resolvePluginProviderBrand,
@@ -126,19 +127,6 @@ export type PaginationState<T> = {
   endItem: number;
 };
 
-const padDateUnit = (value: number) => String(value).padStart(2, '0');
-
-export const formatDateTimeLocalValue = (date: Date) =>
-  `${date.getFullYear()}-${padDateUnit(date.getMonth() + 1)}-${padDateUnit(date.getDate())}T${padDateUnit(date.getHours())}:${padDateUnit(date.getMinutes())}`;
-
-export const getTodayStartInputValue = () => {
-  const date = new Date();
-  date.setHours(0, 0, 0, 0);
-  return formatDateTimeLocalValue(date);
-};
-
-export const getCurrentInputValue = () => formatDateTimeLocalValue(new Date());
-
 const formatFullNumber = (value: number, locale?: string) => {
   const num = Number(value);
   if (!Number.isFinite(num)) return '0';
@@ -150,12 +138,6 @@ const formatFullNumber = (value: number, locale?: string) => {
   } catch {
     return String(Math.round(num));
   }
-};
-
-export const parseDateTimeLocalValue = (value: string) => {
-  if (!value) return null;
-  const timestamp = new Date(value).getTime();
-  return Number.isFinite(timestamp) ? timestamp : null;
 };
 
 const parseQueryTimestamp = (params: URLSearchParams, key: string) => {
@@ -184,6 +166,14 @@ export const buildMonitoringInitialStateFromQuery = (
   const cacheStatus = params.get('cache_status')?.trim();
   const headerTraceId = params.get('header_trace_id')?.trim();
   const hasRange = fromMs !== null && toMs !== null && fromMs < toMs;
+  // datetime-local inputs truncate to minute precision; bump a sub-minute range
+  // end so a same-minute deep link still formats to a valid start < end pair.
+  const formattedRangeStart = hasRange ? formatDateTimeLocalInput(fromMs) : '';
+  const formattedRangeEnd = hasRange ? formatDateTimeLocalInput(toMs) : '';
+  const customEndInput =
+    hasRange && formattedRangeStart === formattedRangeEnd
+      ? formatDateTimeLocalInput(fromMs + 60_000)
+      : formattedRangeEnd;
   const hasStructuredScopeFilter = Boolean(
     authFile ||
     authIndex ||
@@ -197,10 +187,8 @@ export const buildMonitoringInitialStateFromQuery = (
   return {
     ...state,
     timeRange: hasRange ? 'custom' : state.timeRange,
-    customStartInput: hasRange
-      ? formatDateTimeLocalValue(new Date(fromMs))
-      : state.customStartInput,
-    customEndInput: hasRange ? formatDateTimeLocalValue(new Date(toMs)) : state.customEndInput,
+    customStartInput: hasRange ? formattedRangeStart : state.customStartInput,
+    customEndInput: hasRange ? customEndInput : state.customEndInput,
     selectedModel: model || state.selectedModel,
     selectedProvider: provider || state.selectedProvider,
     selectedApiKeyHash: apiKeyHash || (apiKeyId ? 'all' : state.selectedApiKeyHash),

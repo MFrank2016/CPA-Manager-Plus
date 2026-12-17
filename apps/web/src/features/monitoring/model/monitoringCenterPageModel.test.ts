@@ -393,6 +393,20 @@ describe('monitoringCenterPageModel filter options', () => {
     expect(state.customEndInput).toBeTruthy();
   });
 
+  it('keeps sub-minute drilldown ranges valid after minute-precision formatting', () => {
+    const fromMs = new Date(2026, 7, 28, 10, 5, 10, 0).getTime();
+    const toMs = new Date(2026, 7, 28, 10, 5, 50, 0).getTime();
+    const state = buildMonitoringInitialStateFromQuery(
+      `?from_ms=${fromMs}&to_ms=${toMs}`,
+      getDefaultMonitoringCenterUiState()
+    );
+    expect(state.timeRange).toBe('custom');
+    expect(state.customStartInput).toBe('2026-08-28T10:05');
+    expect(new Date(state.customEndInput).getTime()).toBeGreaterThan(
+      new Date(state.customStartInput).getTime()
+    );
+  });
+
   it('keeps alternate candidates when a dynamic filter already has a selected value', () => {
     expect(
       buildProviderOptionsFromValues(['codex', 'gemini'], 'codex', t).map((item) => item.value)

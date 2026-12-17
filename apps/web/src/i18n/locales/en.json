@@ -6651,5 +6651,21 @@
     "expired": "The binding session expired. Please start over.",
     "detail_status_label": "SIWC Status",
     "detail_expires_label": "SIWC Expires"
+  },
+  "usage_time_range": {
+    "today": "Today",
+    "yesterday": "Yesterday",
+    "this_week": "This Week",
+    "this_month": "This Month",
+    "custom": "Custom",
+    "quick_section": "Quick range",
+    "quick_24h": "Last 24 hours",
+    "quick_7d": "Last 7 days",
+    "quick_30d": "Last 30 days",
+    "quick_6m": "Last 6 months",
+    "start_label": "Start",
+    "end_label": "End",
+    "error_required": "Select both start and end times.",
+    "error_invalid": "End time must be later than start time."
   }
 }
