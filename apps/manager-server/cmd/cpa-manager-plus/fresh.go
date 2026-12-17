@@ -434,7 +434,7 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 	legacyCollector.SetFirstPollErrorHandler(a.handleCollectorFirstPollError)
 	// derived usage rollups so archive verification and retention have complete coverage.
 	initialProjection := identityprojection.NewWorker(legacyStore.IdentityProjections)
-	initialProjection.SetInitialDelay(9 * time.Second)
+	initialProjection.SetPeriodicPhaseOffset(9 * time.Second)
 	a.usageProjection = initialProjection
 	a.initialUsageProjection = initialProjection
 	if legacyContext.UsageService != nil {

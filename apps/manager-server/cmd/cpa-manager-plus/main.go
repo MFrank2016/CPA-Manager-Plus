@@ -519,7 +519,7 @@ func runServerWithOptions(options legacypreflight.Options) {
 		usageHourlyAggregateWorker.SetInitialDelay(6 * time.Second)
 	}
 	identityProjectionWorker := identityprojectionapp.NewWorker(db.IdentityProjections)
-	identityProjectionWorker.SetInitialDelay(9 * time.Second)
+	identityProjectionWorker.SetPeriodicPhaseOffset(9 * time.Second)
 	usageArchiveRetentionWorker := newUsageArchiveRetentionWorker(cfg, serverApp)
 
 	serverApp.AppContext().UsageService.SetEventsInsertedNotifier(func() {

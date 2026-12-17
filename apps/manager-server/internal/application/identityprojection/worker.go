@@ -32,7 +32,7 @@ type Worker struct {
 	checkInterval     time.Duration
 	continuationDelay time.Duration
 	mu                sync.Mutex
-	initialDelay      time.Duration
+	phaseOffset       time.Duration
 	busyStreak        int
 	wg                sync.WaitGroup
 }
@@ -59,8 +59,11 @@ func (w *Worker) SetBatchLimits(batchLimit, maxBatches int) {
 	}
 }
 
-// SetInitialDelay overrides the initial delay before the first catch-up pass.
-func (w *Worker) SetInitialDelay(d time.Duration) {
+// SetPeriodicPhaseOffset configures the phase offset before the recurring
+// periodic check ticker starts. Start still triggers an immediate initial
+// catch-up pass so fresh/adopt projection state settles without startup lag,
+// while steady-state 30s periodic ticks remain staggered across workers.
+func (w *Worker) SetPeriodicPhaseOffset(d time.Duration) {
 	if w == nil {
 		return
 	}
@@ -68,7 +71,7 @@ func (w *Worker) SetInitialDelay(d time.Duration) {
 		d = 0
 	}
 	w.mu.Lock()
-	w.initialDelay = d
+	w.phaseOffset = d
 	w.mu.Unlock()
 }
 
@@ -78,16 +81,14 @@ func (w *Worker) Start(ctx context.Context) {
 		return
 	}
 	w.mu.Lock()
-	initialDelay := w.initialDelay
+	phaseOffset := w.phaseOffset
 	w.mu.Unlock()
 	w.wg.Add(1)
 	go func() {
 		defer w.wg.Done()
-		w.loop(ctx, initialDelay)
+		w.loop(ctx, phaseOffset)
 	}()
-	if initialDelay <= 0 {
-		w.Wake()
-	}
+	w.Wake()
 }
 
 // Wait blocks until any started background loop has exited.
@@ -117,7 +118,7 @@ func (w *Worker) HandleUsageEvents(ctx context.Context, events []usage.Event) {
 	w.Wake()
 }
 
-func (w *Worker) loop(ctx context.Context, initialDelay time.Duration) {
+func (w *Worker) loop(ctx context.Context, phaseOffset time.Duration) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -161,8 +162,8 @@ func (w *Worker) loop(ctx context.Context, initialDelay time.Duration) {
 		ticker     *time.Ticker
 		tickC      <-chan time.Time
 	)
-	if initialDelay > 0 {
-		delayTimer = time.NewTimer(initialDelay)
+	if phaseOffset > 0 {
+		delayTimer = time.NewTimer(phaseOffset)
 		delayC = delayTimer.C
 	} else {
 		ticker = time.NewTicker(w.checkInterval)

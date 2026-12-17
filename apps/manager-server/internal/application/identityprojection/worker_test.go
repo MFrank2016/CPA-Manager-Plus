@@ -176,73 +176,80 @@ func TestWorkerBusyBackoffAndSkipsRecordFailure(t *testing.T) {
 	}
 }
 
-func TestWorkerInitialDelay(t *testing.T) {
-	t.Run("SetInitialDelay clamps negative values", func(t *testing.T) {
+func TestWorkerPeriodicPhaseOffset(t *testing.T) {
+	t.Run("SetPeriodicPhaseOffset clamps negative values", func(t *testing.T) {
 		w := NewWorker(&mockRepo{})
-		w.SetInitialDelay(-5 * time.Second)
-		if w.initialDelay != 0 {
-			t.Fatalf("initialDelay = %v, want 0", w.initialDelay)
+		w.SetPeriodicPhaseOffset(-5 * time.Second)
+		if w.phaseOffset != 0 {
+			t.Fatalf("phaseOffset = %v, want 0", w.phaseOffset)
 		}
 		var nilWorker *Worker
-		nilWorker.SetInitialDelay(time.Second)
+		nilWorker.SetPeriodicPhaseOffset(time.Second)
 	})
 
-	t.Run("delays idle start until initialDelay elapses", func(t *testing.T) {
-		hitCh := make(chan time.Time, 2)
+	t.Run("runs initial catchUp immediately and anchors periodic ticker to phaseOffset", func(t *testing.T) {
+		hitCh := make(chan time.Time, 8)
 		repo := &mockRepo{
 			onCatchUp: func(ts time.Time) {
-				select {
-				case hitCh <- ts:
-				default:
-				}
+				hitCh <- ts
 			},
 		}
 		w := NewWorker(repo)
-		w.checkInterval = time.Hour
-		w.SetInitialDelay(120 * time.Millisecond)
+		w.checkInterval = 120 * time.Millisecond
+		w.SetPeriodicPhaseOffset(350 * time.Millisecond)
 
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		start := time.Now()
 		w.Start(ctx)
 
+		var hit1, hit2, hit3 time.Time
 		select {
-		case ts := <-hitCh:
-			t.Fatalf("catchUp ran too early after %v (want >= 120ms)", ts.Sub(start))
-		case <-time.After(20 * time.Millisecond):
-		}
-
-		select {
-		case ts := <-hitCh:
-			if elapsed := ts.Sub(start); elapsed < 80*time.Millisecond {
-				t.Fatalf("catchUp ran after %v, want staggered initialDelay", elapsed)
+		case hit1 = <-hitCh:
+			if elapsed := hit1.Sub(start); elapsed >= 150*time.Millisecond {
+				t.Fatalf("initial catchUp took %v, want immediate startup execution", elapsed)
 			}
 		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for delayed catchUp")
+			t.Fatal("timed out waiting for immediate initial catchUp")
+		}
+
+		// Trigger an extra early Wake during phaseOffset; it should run promptly
+		// without shifting the periodic ticker anchor away from phaseOffset.
+		time.Sleep(40 * time.Millisecond)
+		w.Wake()
+		select {
+		case earlyHit := <-hitCh:
+			if elapsed := earlyHit.Sub(start); elapsed >= 220*time.Millisecond {
+				t.Fatalf("early Wake took %v, want prompt execution before phaseOffset", elapsed)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for early Wake catchUp")
+		}
+
+		select {
+		case hit2 = <-hitCh:
+			if fromStart := hit2.Sub(start); fromStart < 290*time.Millisecond {
+				t.Fatalf("phase-anchored catchUp ran after %v, want phaseOffset ~350ms preserved", fromStart)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for phaseOffset-anchored catchUp")
+		}
+
+		select {
+		case hit3 = <-hitCh:
+			if delta := hit3.Sub(hit2); delta < 80*time.Millisecond || delta > 500*time.Millisecond {
+				t.Fatalf("periodic tick occurred %v after phaseOffset catchUp, want ~120ms checkInterval", delta)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for periodic tick anchored to phaseOffset")
 		}
 
 		cancel()
 		w.Wait()
 	})
 
-	t.Run("cancels cleanly during initialDelay without catchUp", func(t *testing.T) {
-		repo := &mockRepo{}
-		w := NewWorker(repo)
-		w.checkInterval = time.Hour
-		w.SetInitialDelay(time.Hour)
-
-		ctx, cancel := context.WithCancel(context.Background())
-		w.Start(ctx)
-		cancel()
-		w.Wait()
-
-		if got := atomic.LoadInt32(&repo.catchUpCount); got != 0 {
-			t.Fatalf("catchUpCount after early cancel = %d, want 0", got)
-		}
-	})
-
-	t.Run("wakes immediately when Wake is called during initialDelay", func(t *testing.T) {
-		hitCh := make(chan struct{}, 1)
+	t.Run("cancels promptly during phaseOffset after initial catchUp", func(t *testing.T) {
+		hitCh := make(chan struct{}, 2)
 		repo := &mockRepo{
 			onCatchUp: func(time.Time) {
 				select {
@@ -253,76 +260,29 @@ func TestWorkerInitialDelay(t *testing.T) {
 		}
 		w := NewWorker(repo)
 		w.checkInterval = time.Hour
-		w.SetInitialDelay(time.Hour)
+		w.SetPeriodicPhaseOffset(time.Hour)
 
 		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
 		w.Start(ctx)
-		w.Wake()
-
 		select {
 		case <-hitCh:
 		case <-time.After(2 * time.Second):
-			t.Fatal("early Wake did not bypass initialDelay")
+			t.Fatal("timed out waiting for initial catchUp")
 		}
-
 		cancel()
-		w.Wait()
+		done := make(chan struct{})
+		go func() {
+			w.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Wait blocked on phaseOffset after cancel")
+		}
 	})
 
-	t.Run("early Wake during initialDelay runs immediately while periodic ticker stays anchored to initialDelay", func(t *testing.T) {
-		hitCh := make(chan time.Time, 8)
-		repo := &mockRepo{
-			onCatchUp: func(ts time.Time) {
-				hitCh <- ts
-			},
-		}
-		w := NewWorker(repo)
-		w.checkInterval = 120 * time.Millisecond
-		w.SetInitialDelay(350 * time.Millisecond)
-
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		start := time.Now()
-		w.Start(ctx)
-		w.Wake()
-
-		var hit1, hit2, hit3 time.Time
-		select {
-		case hit1 = <-hitCh:
-			if elapsed := hit1.Sub(start); elapsed >= 200*time.Millisecond {
-				t.Fatalf("early Wake took %v, want immediate execution before initialDelay", elapsed)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for early Wake catchUp")
-		}
-
-		select {
-		case hit2 = <-hitCh:
-			if fromStart := hit2.Sub(start); fromStart < 290*time.Millisecond {
-				t.Fatalf("second catchUp ran after %v, want initialDelay ~350ms preserved", fromStart)
-			}
-			if delta := hit2.Sub(hit1); delta < 180*time.Millisecond {
-				t.Fatalf("second catchUp ran %v after early Wake, ticker phase shifted to early Wake", delta)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for initialDelay-anchored catchUp")
-		}
-
-		select {
-		case hit3 = <-hitCh:
-			if delta := hit3.Sub(hit2); delta < 80*time.Millisecond || delta > 500*time.Millisecond {
-				t.Fatalf("periodic tick occurred %v after initialDelay catchUp, want ~120ms checkInterval", delta)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for periodic tick anchored to initialDelay")
-		}
-
-		cancel()
-		w.Wait()
-	})
-
-	t.Run("SetInitialDelay synchronizes with Start under race detector", func(t *testing.T) {
+	t.Run("SetPeriodicPhaseOffset synchronizes with Start under race detector", func(t *testing.T) {
 		w := NewWorker(&mockRepo{})
 		w.checkInterval = time.Hour
 		ctx, cancel := context.WithCancel(context.Background())
@@ -330,7 +290,7 @@ func TestWorkerInitialDelay(t *testing.T) {
 		go func() {
 			defer close(doneSet)
 			for range 50 {
-				w.SetInitialDelay(time.Hour)
+				w.SetPeriodicPhaseOffset(time.Hour)
 			}
 		}()
 		w.Start(ctx)
