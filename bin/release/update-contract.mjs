@@ -55,8 +55,22 @@ export const nativeAssets = (tag) =>
 export const v2EmbeddedComposeFilename = 'docker-compose.v2-embedded.yml';
 export const v2PairingFilename = 'embedded-release-pairing.json';
 export const v2MinimumDirectUpgradeVersion = 'v1.14.10';
-export const v2MinimumCPAVersion = 'v8.1.12';
+// The active embedded CPA baseline for every new v2 release.
+export const v2MinimumCPAVersion = 'v8.1.29';
+// Published single-arch v2.0.0-beta.1/beta.2 releases shipped CPA v8.0.55.
+export const v2LegacySingleArchTags = Object.freeze(['v2.0.0-beta.1', 'v2.0.0-beta.2']);
 export const v2LegacyMinimumCPAVersions = Object.freeze(['v8.0.55']);
+// Published dual-arch v2.0.0-beta.3..beta.7 releases shipped CPA v8.1.12 before
+// the baseline moved to v8.1.29; only these exact historical tags may keep it.
+export const v2LegacyDualArchCPATags = Object.freeze([
+  'v2.0.0-beta.3',
+  'v2.0.0-beta.4',
+  'v2.0.0-beta.5',
+  'v2.0.0-beta.6',
+  'v2.0.0-beta.7',
+]);
+export const v2LegacyDualArchCPAVersions = Object.freeze(['v8.1.12']);
+export const v2LegacyDualArchPairingCPAVersions = Object.freeze(['8.1.12']);
 export const v2LegacyPlatforms = ['linux/amd64'];
 export const v2Platforms = ['linux/amd64', 'linux/arm64'];
 export const v2DockerPlatforms = v2Platforms;
@@ -416,7 +430,7 @@ export function assertV2UpgradeGuideUrl(raw) {
   throw new Error('Invalid v2 upgrade guide');
 }
 
-export function validateV2Pairing(pairing, { tag, sourceCommit }) {
+export function validateV2Pairing(pairing, { tag, sourceCommit, requireCurrentCPA = false }) {
   if (!isPlainObject(pairing) || pairing.schema_version !== 2)
     throw new Error('Invalid v2 pairing record');
   const expectedVersionTag = v2DockerVersionTag(tag);
@@ -435,7 +449,12 @@ export function validateV2Pairing(pairing, { tag, sourceCommit }) {
   )
     throw new Error('v2 pairing platforms must equal linux/amd64 and linux/arm64');
   if (!isPlainObject(pairing.cpa)) throw new Error('v2 pairing is missing CPA metadata');
-  if (pairing.cpa.version !== v2MinimumCPAVersion.replace(/^v/, ''))
+  const activeBareCPAVersion = v2MinimumCPAVersion.slice(1);
+  const validLegacyDualArchCPA =
+    !requireCurrentCPA &&
+    v2LegacyDualArchCPATags.includes(tag) &&
+    v2LegacyDualArchPairingCPAVersions.includes(pairing.cpa.version);
+  if (pairing.cpa.version !== activeBareCPAVersion && !validLegacyDualArchCPA)
     throw new Error(`v2 pairing must record CPA ${v2MinimumCPAVersion}`);
   if (pairing.cpa.artifact_id !== undefined)
     throw new Error('v2 pairing Schema v2 must declare CPA artifacts per platform');
@@ -713,11 +732,26 @@ export function validateV2Info(info, tag, options = {}) {
   )
     throw new Error('Invalid v2 native distribution');
   const isLegacySingleArch =
-    !requireDualArch && JSON.stringify(declaredPlatforms) === JSON.stringify(v2LegacyPlatforms);
+    !requireDualArch &&
+    v2LegacySingleArchTags.includes(tag) &&
+    JSON.stringify(declaredPlatforms) === JSON.stringify(v2LegacyPlatforms);
+  const isLegacyDualArch =
+    !requireDualArch &&
+    v2LegacyDualArchCPATags.includes(tag) &&
+    JSON.stringify(declaredPlatforms) === JSON.stringify(v2Platforms);
   const actualMinimumCPAVersion = info.compatibility?.minimum_cpa_version;
   const validLegacyCPAVersion =
     isLegacySingleArch && v2LegacyMinimumCPAVersions.includes(actualMinimumCPAVersion);
-  if (actualMinimumCPAVersion !== v2MinimumCPAVersion && !validLegacyCPAVersion)
+  // Published dual-arch beta.3..beta.7 releases recorded the retired v8.1.12
+  // baseline; every other tag (including beta.8+, RC and stable) must use the
+  // active v2MinimumCPAVersion.
+  const validLegacyDualArchCPAVersion =
+    isLegacyDualArch && v2LegacyDualArchCPAVersions.includes(actualMinimumCPAVersion);
+  if (
+    actualMinimumCPAVersion !== v2MinimumCPAVersion &&
+    !validLegacyCPAVersion &&
+    !validLegacyDualArchCPAVersion
+  )
     throw new Error(`v2 release must require CPA ${v2MinimumCPAVersion}`);
   if (info.distribution?.compose?.filename !== v2EmbeddedComposeFilename)
     throw new Error('Invalid v2 compose distribution');
@@ -756,6 +790,8 @@ export function assertV2AssetBindings(
     tag: info.release.version,
     sourceCommit: info.release.source_commit,
   });
+  if (info.compatibility?.minimum_cpa_version !== `v${validated.cpa.version}`)
+    throw new Error('v2 pairing CPA version does not match release info');
   if (JSON.stringify(info.supported_platforms?.docker) !== JSON.stringify(validated.platforms))
     throw new Error('v2 pairing platforms do not match release info');
   if (
