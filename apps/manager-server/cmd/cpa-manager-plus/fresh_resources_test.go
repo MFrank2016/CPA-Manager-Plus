@@ -423,6 +423,12 @@ func TestLegacyBridgePathAllowlistCoversExistingReadAndAuthFlows(t *testing.T) {
 		{resource: "v8/management/plugins/bad%2Fid/quota", method: http.MethodPost, allowed: false},
 		{resource: "v0/management/model-prices/runtime-models", method: http.MethodGet, allowed: true},
 		{resource: "v0/management/model-prices/runtime-models", method: http.MethodPost, allowed: false},
+		{resource: "v0/management/workbuddy/status", method: http.MethodGet, allowed: true},
+		{resource: "v0/management/workbuddy/status", method: http.MethodPost, allowed: true},
+		{resource: "v8/management/plugin-routes/workbuddy/status", method: http.MethodGet, allowed: true},
+		{resource: "v8/management/plugin-routes/workbuddy/status", method: http.MethodPost, allowed: true},
+		{resource: "v8/management/plugin-routes/workbuddy/status", method: http.MethodTrace, allowed: false},
+		{resource: "v8/management/plugin-routes/workbuddy", method: http.MethodGet, allowed: false},
 	} {
 		t.Run(test.method+" "+test.resource, func(t *testing.T) {
 			if got := legacyBridgePathAllowed(test.resource, test.method); got != test.allowed {

@@ -136,7 +136,7 @@ func TestExternalPluginResourceTakesNoCredentialGate(t *testing.T) {
 	}
 	defer app.legacyCredentialGate.release()
 	request := gateHTTPRequest(http.MethodGet, "/v0/resource/plugins/demo/index.html", "")
-	request.Header.Set("Sec-Fetch-Site", "cross-site")
+	request.Header.Set("Sec-Fetch-Site", "same-origin")
 	request.Header.Set("Sec-Fetch-Dest", "iframe")
 	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() {

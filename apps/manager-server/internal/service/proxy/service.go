@@ -39,8 +39,8 @@ type Service struct {
 	apiKeyMutationMu         sync.Mutex
 	credentialDeletes        atomic.Pointer[credentialdeletemutation.Service]
 	embeddedMutationsEnabled func(context.Context) (bool, error)
-	configuredPublicOrigin   atomic.Pointer[string]
 	callerAuthGuard          callerAuthGuard
+	pluginRoutes             pluginRouteCache
 }
 
 type authFileOwnershipMutation struct {
@@ -116,6 +116,7 @@ const (
 	cpaV8OAuthSessionPath  = "/v8/management/oauth/session"
 )
 const cpaV8PluginsPrefix = "/v8/management/plugins"
+const cpaV8PluginRoutesPrefix = "/v8/management/plugin-routes"
 const codexInviteOriginHeader = "X-Codex-Invite-Origin"
 const managementOriginJSONField = "management_origin"
 const authFilePhysicalNameHeader = "X-CPAMP-Auth-File-Physical-Name"
@@ -135,6 +136,7 @@ var errPluginManagementBodyTooLarge = errors.New("plugin management request body
 var cpaBuiltinManagementPathHeads = map[string]struct{}{
 	"account-action-candidates":  {},
 	"accounts":                   {},
+	"ampcode":                    {},
 	"api-call":                   {},
 	"api-key-aliases":            {},
 	"api-key-usage":              {},
@@ -143,6 +145,7 @@ var cpaBuiltinManagementPathHeads = map[string]struct{}{
 	"claude-api-key":             {},
 	"codex-api-key":              {},
 	"codex-inspection":           {},
+	"collector":                  {},
 	"config":                     {},
 	"config.yaml":                {},
 	"cpa-connection":             {},
@@ -231,27 +234,6 @@ func (s *Service) SetEmbeddedMutationsEnabled(enabled func(context.Context) (boo
 	s.embeddedMutationsEnabled = enabled
 }
 
-// SetPublicOrigin configures the externally reachable HTTP(S) origin
-// (CPAMP_PUBLIC_ORIGIN) used by plugin resource isolation.
-func (s *Service) SetPublicOrigin(origin string) {
-	if s == nil {
-		return
-	}
-	trimmed := strings.TrimSpace(origin)
-	s.configuredPublicOrigin.Store(&trimmed)
-}
-
-func (s *Service) publicOrigin() string {
-	if s == nil {
-		return ""
-	}
-	value := s.configuredPublicOrigin.Load()
-	if value == nil {
-		return ""
-	}
-	return *value
-}
-
 var errEmbeddedMutationFenceUnavailable = errors.New("embedded mutation fence is unavailable")
 
 func (s *Service) resolveEmbeddedMutations(
@@ -282,12 +264,19 @@ func (s *Service) ProxyManagement(w http.ResponseWriter, r *http.Request, writeE
 		rejectNonCanonicalRequest(w, writeError, errNonCanonicalProxyRequestPath)
 		return
 	}
+	if IsCPAPluginManagementPath(r.URL.Path) {
+		s.ProxyPluginManagement(w, r, writeError)
+		return
+	}
 	s.proxyWithSavedManagementKey(w, r, writeError)
 }
 
 func (s *Service) ProxyPluginManagement(w http.ResponseWriter, r *http.Request, writeError func(http.ResponseWriter, int, error)) {
 	if !IsCanonicalProxyRequest(r) || !IsCPAPluginManagementPath(r.URL.Path) {
 		rejectNonCanonicalRequest(w, writeError, errors.New("proxy path must be a CPA plugin management path"))
+		return
+	}
+	if !s.admitRegisteredPluginManagementRoute(w, r, writeError) {
 		return
 	}
 	s.proxyToSavedSetup(w, r, writeError, true, true)
@@ -341,16 +330,15 @@ func (s *Service) admitPluginResource(w http.ResponseWriter, r *http.Request, wr
 		rejectNonCanonicalRequest(w, writeError, errors.New("proxy path must be under /v0/resource/plugins/"))
 		return false
 	}
-	if !pluginResourceRequestAllowed(r, s.publicOrigin()) {
+	if !pluginResourceRequestAllowed(r) {
 		writeError(w, http.StatusForbidden, errors.New("plugin resource request rejected by fetch metadata policy"))
 		return false
 	}
 	return true
 }
 
-// proxyPluginResource proxies one admitted plugin resource request and rewrites
-// the response into an opaque-origin sandbox document, refusing redirects and
-// cookies that would otherwise leave the plugin's own prefix.
+// proxyPluginResource proxies one admitted plugin resource request and applies
+// non-sandbox response hardening while confining redirects to the plugin prefix.
 func (s *Service) proxyPluginResource(w http.ResponseWriter, r *http.Request, writeError func(http.ResponseWriter, int, error), useSavedManagementKey bool) {
 	if !IsCanonicalProxyRequest(r) {
 		rejectNonCanonicalRequest(w, writeError, errNonCanonicalProxyRequestPath)
@@ -361,16 +349,12 @@ func (s *Service) proxyPluginResource(w http.ResponseWriter, r *http.Request, wr
 		rejectNonCanonicalRequest(w, writeError, errors.New("plugin resource path must name one plugin"))
 		return
 	}
-	// The plugin prefix is granted before the upstream is known; a later
-	// failure can only narrow the response, never widen it.
 	s.proxyWithResponseHook(w, r, writeError, useSavedManagementKey, true, true, func(response *http.Response) error {
-		location := response.Header.Get("Location")
-		if location != "" {
-			if !pluginResourceRedirectAllowed(location, r.URL.Path, pluginPrefix) {
-				return errPluginResourceRedirectOutsidePrefix
-			}
+		locations := response.Header.Values("Location")
+		if len(locations) > 1 || (len(locations) == 1 && !pluginResourceRedirectAllowed(locations[0], r.URL.Path, pluginPrefix)) {
+			return errPluginResourceRedirectOutsidePrefix
 		}
-		applyPluginResourceSandboxHeaders(response.Header)
+		applyPluginResourceResponseHeaders(response.Header)
 		response.Trailer = nil
 		return nil
 	})
@@ -471,6 +455,21 @@ func (s *Service) ProxyV8PluginQuota(w http.ResponseWriter, r *http.Request, wri
 		return
 	}
 	s.proxyToSavedSetup(w, r, writeError, true, false)
+}
+
+// ProxyV8PluginRoute forwards CPA v8 scoped plugin management routes
+// (`/v8/management/plugin-routes/:id/*subpath`) for verified admins only,
+// substituting the saved CPA management key upstream.
+func (s *Service) ProxyV8PluginRoute(w http.ResponseWriter, r *http.Request, writeError func(http.ResponseWriter, int, error), methodNotAllowed func(http.ResponseWriter)) {
+	if !IsCanonicalProxyRequest(r) || !IsCPAV8PluginRoutePath(r.URL.Path) {
+		rejectNonCanonicalRequest(w, writeError, errors.New("proxy path must be a canonical CPA v8 plugin route path"))
+		return
+	}
+	if !CPAV8PluginRouteMethodAllowed(r.Method) {
+		methodNotAllowed(w)
+		return
+	}
+	s.proxyToSavedSetup(w, r, writeError, true, true)
 }
 func (s *Service) proxyToSavedSetup(w http.ResponseWriter, r *http.Request, writeError func(http.ResponseWriter, int, error), useSavedManagementKey bool, rewritePluginOrigin bool) {
 	if !IsCanonicalProxyRequest(r) {
@@ -782,6 +781,9 @@ func (s *Service) proxyWithResponseHook(w http.ResponseWriter, r *http.Request, 
 		return s.restoreInspectionOwnershipDetached(r.Context(), ownershipItemsNotMutated(revokedOwnership, mutation))
 	}
 	proxy.ServeHTTP(newNoInformationalResponseWriter(w), stripInboundTeForReverseProxy(r))
+	if isPluginRouteMutationRequest(r.Method, originalRequestPath) {
+		s.InvalidatePluginManagementRoutesCache()
+	}
 }
 
 func stripUpstreamCORSHeaders(header http.Header) {
@@ -794,6 +796,17 @@ func stripUpstreamCORSHeaders(header http.Header) {
 	header.Del("Access-Control-Allow-Credentials")
 	header.Del("Access-Control-Max-Age")
 	header.Del("Access-Control-Expose-Headers")
+}
+
+func hasNonEmptyHeaderValue(header http.Header, names ...string) bool {
+	for _, name := range names {
+		for _, value := range header.Values(name) {
+			if strings.TrimSpace(value) != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *Service) acquireAuthFileMutation(ctx context.Context, mutation authFileOwnershipMutation) (func(), error) {
@@ -2662,7 +2675,7 @@ func IsCPAPluginManagementPath(path string) bool {
 	}
 	rest := strings.TrimPrefix(cleaned, cpaManagementPrefix+"/")
 	head, _, _ := strings.Cut(rest, "/")
-	if head == "" {
+	if head == "" || head[0] == '-' || head[0] == '.' {
 		return false
 	}
 	lowerHead := strings.ToLower(head)
@@ -2827,6 +2840,34 @@ func isCPAV8PluginsSubtree(requestPath string) bool {
 	return requestPath == cpaV8PluginsPrefix || strings.HasPrefix(requestPath, cpaV8PluginsPrefix+"/")
 }
 
+// IsCPAV8PluginRoutePath matches canonical CPA v8 scoped plugin management
+// routes `/v8/management/plugin-routes/<id>/<subpath...>`.
+func IsCPAV8PluginRoutePath(requestPath string) bool {
+	const prefix = cpaV8PluginRoutesPrefix + "/"
+	if !isCanonicalDecodedProxyPath(requestPath) || !strings.HasPrefix(requestPath, prefix) || strings.HasSuffix(requestPath, "/") {
+		return false
+	}
+	rest := strings.TrimPrefix(requestPath, prefix)
+	pluginID, subpath, hasSubpath := strings.Cut(rest, "/")
+	if !hasSubpath || subpath == "" || !isValidCPAV8PluginID(pluginID) {
+		return false
+	}
+	if strings.ContainsAny(subpath, ":*") {
+		return false
+	}
+	return true
+}
+
+// CPAV8PluginRouteMethodAllowed reports whether method is permitted on CPA v8
+// scoped plugin management routes (GET, POST, PUT, PATCH, DELETE, HEAD).
+func CPAV8PluginRouteMethodAllowed(method string) bool {
+	return pluginManagementMethodAllowed(method)
+}
+
+func isCPAV8PluginRoutesSubtree(requestPath string) bool {
+	return requestPath == cpaV8PluginRoutesPrefix || strings.HasPrefix(requestPath, cpaV8PluginRoutesPrefix+"/")
+}
+
 // IsUnexposedCPAV8ManagementSubtreePath reports whether requestPath falls
 // inside one of the CPA v8 management subtrees Manager guards (/config/api-keys/*,
 // /models/refresh/*, /credentials/*, /oauth/*, /plugins/*) without matching a
@@ -2845,6 +2886,9 @@ func IsUnexposedCPAV8ManagementSubtreePath(requestPath string) bool {
 		return true
 	}
 	if isCPAV8PluginsSubtree(requestPath) && !IsCPAV8PluginQuotaPath(requestPath) {
+		return true
+	}
+	if isCPAV8PluginRoutesSubtree(requestPath) && !IsCPAV8PluginRoutePath(requestPath) {
 		return true
 	}
 	return false
@@ -2981,6 +3025,31 @@ func IsNonCanonicalV8PluginQuotaRequest(r *http.Request) bool {
 	}
 	cleaned := cleanRequestPath(r.URL.Path)
 	return isCPAV8PluginsSubtree(cleaned) || isCPAV8PluginsSubtree(strings.TrimSuffix(cleaned, "/"))
+}
+
+// IsCanonicalV8PluginRouteRequest reports whether r targets a canonical CPA v8
+// scoped plugin management route.
+func IsCanonicalV8PluginRouteRequest(r *http.Request) bool {
+	return IsCanonicalProxyRequest(r) && IsCPAV8PluginRoutePath(r.URL.Path)
+}
+
+// IsNonCanonicalV8PluginRouteRequest reports whether r is a dirty path targeting
+// or traversing /v8/management/plugin-routes that must be refused with 404.
+func IsNonCanonicalV8PluginRouteRequest(r *http.Request) bool {
+	if r == nil || r.URL == nil {
+		return false
+	}
+	if strings.HasSuffix(r.URL.Path, "/") && IsCPAV8PluginRoutePath(strings.TrimSuffix(r.URL.Path, "/")) {
+		return true
+	}
+	if IsCanonicalProxyRequest(r) {
+		return false
+	}
+	if isCPAV8PluginRoutesSubtree(r.URL.Path) {
+		return true
+	}
+	cleaned := cleanRequestPath(r.URL.Path)
+	return isCPAV8PluginRoutesSubtree(cleaned) || isCPAV8PluginRoutesSubtree(strings.TrimSuffix(cleaned, "/"))
 }
 // cleanRequestPath mirrors the cleaning http.ServeMux performs before dispatch:
 // duplicate slashes collapse, dot segments resolve, and a trailing slash survives.

@@ -3,6 +3,7 @@ package router
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/app"
@@ -196,5 +197,140 @@ func TestRouterV8PluginQuotaGuardsCanonicalPathsMethodsAndCrossSite(t *testing.T
 				t.Fatalf("%s %s redirected to %q", tc.method, tc.target, loc)
 			}
 		})
+	}
+}
+
+func TestRouterV8PluginRouteGuardsCanonicalPathsMethodsAndCrossSite(t *testing.T) {
+	appCtx := &app.Context{}
+	appCtx.Config.CORSOrigins = []string{"http://localhost:5173"}
+	handler := New(appCtx)
+
+	for _, tc := range []struct {
+		name       string
+		method     string
+		target     string
+		headers    map[string]string
+		wantStatus int
+	}{
+		{
+			name:       "trusted GET preflight admitted",
+			method:     http.MethodOptions,
+			target:     "/v8/management/plugin-routes/workbuddy/status",
+			headers:    map[string]string{"Origin": "http://localhost:5173", "Access-Control-Request-Method": http.MethodGet},
+			wantStatus: http.StatusNoContent,
+		},
+		{
+			name:       "trusted DELETE preflight admitted",
+			method:     http.MethodOptions,
+			target:     "/v8/management/plugin-routes/workbuddy/item",
+			headers:    map[string]string{"Origin": "http://localhost:5173", "Access-Control-Request-Method": http.MethodDelete},
+			wantStatus: http.StatusNoContent,
+		},
+		{
+			name:       "TRACE preflight rejected with 405",
+			method:     http.MethodOptions,
+			target:     "/v8/management/plugin-routes/workbuddy/status",
+			headers:    map[string]string{"Origin": "http://localhost:5173", "Access-Control-Request-Method": http.MethodTrace},
+			wantStatus: http.StatusMethodNotAllowed,
+		},
+		{
+			name:       "bare OPTIONS rejected with 405",
+			method:     http.MethodOptions,
+			target:     "/v8/management/plugin-routes/workbuddy/status",
+			wantStatus: http.StatusMethodNotAllowed,
+		},
+		{
+			name:       "cross-site fetch rejected with 403",
+			method:     http.MethodPost,
+			target:     "/v8/management/plugin-routes/workbuddy/status",
+			headers:    map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "empty"},
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "opaque origin rejected with 403",
+			method:     http.MethodPost,
+			target:     "/v8/management/plugin-routes/workbuddy/status",
+			headers:    map[string]string{"Origin": "null"},
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "trailing slash refused with 404",
+			method:     http.MethodGet,
+			target:     "/v8/management/plugin-routes/workbuddy/status/",
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:       "duplicate slash refused with 404",
+			method:     http.MethodGet,
+			target:     "/v8//management/plugin-routes/workbuddy/status",
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:       "encoded plugin id refused with 404",
+			method:     http.MethodGet,
+			target:     "/v8/management/plugin-routes/%77orkbuddy/status",
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:       "plugin-routes root unexposed returns 404",
+			method:     http.MethodGet,
+			target:     "/v8/management/plugin-routes",
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:       "plugin-routes missing subpath returns 404",
+			method:     http.MethodGet,
+			target:     "/v8/management/plugin-routes/workbuddy",
+			wantStatus: http.StatusNotFound,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, "http://example.test"+tc.target, nil)
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+			res := httptest.NewRecorder()
+			handler.ServeHTTP(res, req)
+			if res.Code != tc.wantStatus {
+				t.Fatalf("%s %s status = %d, want %d", tc.method, tc.target, res.Code, tc.wantStatus)
+			}
+			if loc := res.Header().Get("Location"); loc != "" {
+				t.Fatalf("%s %s redirected to %q", tc.method, tc.target, loc)
+			}
+			if tc.wantStatus == http.StatusNoContent && tc.target == "/v8/management/plugin-routes/workbuddy/status" {
+				allowHeaders := res.Header().Get("Access-Control-Allow-Headers")
+				for _, headerName := range []string{"X-CPA-Plugin-Generation", "X-CPA-Plugin-SHA256"} {
+					if !strings.Contains(allowHeaders, headerName) {
+						t.Fatalf("Access-Control-Allow-Headers = %q, want %s", allowHeaders, headerName)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestRouterPluginResourceOptionsReturns405WithoutCORS(t *testing.T) {
+	appCtx := &app.Context{}
+	appCtx.Config.CORSOrigins = []string{"*"}
+	handler := New(appCtx)
+
+	req := httptest.NewRequest(http.MethodOptions, "http://example.test/v0/resource/plugins/demo/index.html", nil)
+	req.Header.Set("Origin", "https://evil.example")
+	req.Header.Set("Access-Control-Request-Method", http.MethodGet)
+	res := httptest.NewRecorder()
+	handler.ServeHTTP(res, req)
+
+	if res.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("OPTIONS /v0/resource/plugins/... status = %d, want 405", res.Code)
+	}
+	for _, headerName := range []string{
+		"Access-Control-Allow-Origin",
+		"Access-Control-Allow-Methods",
+		"Access-Control-Allow-Headers",
+		"Access-Control-Allow-Credentials",
+	} {
+		if got := res.Header().Values(headerName); len(got) != 0 {
+			t.Fatalf("OPTIONS plugin resource leaked CORS header %s: %v", headerName, got)
+		}
 	}
 }
