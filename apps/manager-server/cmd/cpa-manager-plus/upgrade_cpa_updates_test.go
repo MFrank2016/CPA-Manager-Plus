@@ -2354,14 +2354,47 @@ func TestUpgradeRound4ExternalUsageCollectorAndReconcileInvariants(t *testing.T)
 			w.Header().Set("X-CPA-Version", "v8.0.55")
 			w.Header().Set("Content-Type", "application/json")
 			switch r.URL.Path {
-			case "/v0/management/usage-statistics-enabled":
-				if statsEnabled.Load() {
-					_, _ = w.Write([]byte(`{"usage-statistics-enabled":true}`))
-				} else {
-					_, _ = w.Write([]byte(`{"usage-statistics-enabled":false}`))
+			case "/v8/management/config", "/v0/management/config":
+				enabled := statsEnabled.Load()
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"config-version": 8,
+					"observability": map[string]any{
+						"usage": map[string]any{
+							"usage-statistics-enabled":            enabled,
+							"redis-usage-queue-retention-seconds": 60,
+						},
+					},
+					"usage-statistics-enabled":            enabled,
+					"redis-usage-queue-retention-seconds": 60,
+				})
+			case "/v8/management/config/observability/usage/usage-statistics-enabled":
+				if r.Method == http.MethodPut {
+					var enabled bool
+					if err := json.NewDecoder(r.Body).Decode(&enabled); err != nil {
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					statsEnabled.Store(enabled)
+					_, _ = w.Write([]byte(`{"status":"ok"}`))
+					return
 				}
+				_ = json.NewEncoder(w).Encode(statsEnabled.Load())
+			case "/v0/management/usage-statistics-enabled":
+				if r.Method == http.MethodPut {
+					var payload struct {
+						Value bool `json:"value"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					statsEnabled.Store(payload.Value)
+					_, _ = w.Write([]byte(`{"status":"ok"}`))
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"usage-statistics-enabled": statsEnabled.Load()})
 			default:
-				_, _ = w.Write([]byte(`{"status":"ok"}`))
+				http.NotFound(w, r)
 			}
 		}))
 		defer extCPA.Close()
@@ -2489,8 +2522,28 @@ func TestUpgradeRound4ExternalUsageCollectorAndReconcileInvariants(t *testing.T)
 			w.Header().Set("X-CPA-Version", ver)
 			w.Header().Set("Content-Type", "application/json")
 			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/v0/management/config":
+			case r.Method == http.MethodGet && (r.URL.Path == "/v8/management/config" || r.URL.Path == "/v0/management/config"):
 				configGetCalls.Add(1)
+				_, _ = w.Write([]byte(`{"config-version":8,"observability":{"usage":{"redis-usage-queue-retention-seconds":60}}}`))
+				return
+			case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config/observability/usage/usage-statistics-enabled":
+				statsGetCalls.Add(1)
+				hookMu.Lock()
+				fn := onStatsRead
+				hookMu.Unlock()
+				if fn != nil {
+					fn()
+				}
+				_ = json.NewEncoder(w).Encode(statsEnabled.Load())
+				return
+			case r.Method == http.MethodPut && r.URL.Path == "/v8/management/config/observability/usage/usage-statistics-enabled":
+				statsPutCalls.Add(1)
+				var enabled bool
+				if err := json.NewDecoder(r.Body).Decode(&enabled); err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				statsEnabled.Store(enabled)
 				_, _ = w.Write([]byte(`{"status":"ok"}`))
 				return
 			case r.Method == http.MethodGet && r.URL.Path == "/v0/management/usage-statistics-enabled":
@@ -2509,7 +2562,7 @@ func TestUpgradeRound4ExternalUsageCollectorAndReconcileInvariants(t *testing.T)
 				_, _ = w.Write([]byte(`{"status":"ok"}`))
 				return
 			}
-			_, _ = w.Write([]byte(`{"status":"ok"}`))
+			http.NotFound(w, r)
 		}))
 		defer extCPA.Close()
 
@@ -2524,6 +2577,13 @@ func TestUpgradeRound4ExternalUsageCollectorAndReconcileInvariants(t *testing.T)
 			CanonicalOut: &canonical,
 		}); err != nil {
 			t.Fatalf("attachCompletedUpgradeRouting: %v", err)
+		}
+		// Warm the background plugin capability probe so its async /v8/management/config
+		// refresh does not race with the per-request CPA call assertions below.
+		if canonical.pluginCapability != nil {
+			_ = canonical.pluginCapability.capable(context.Background())
+			canonical.pluginCapability.wg.Wait()
+			configGetCalls.Store(0)
 		}
 
 		// 1. POST /external/usage when statistics start disabled performs 1 version GET, 1 PUT, and 2 statistics GETs (initial + read-back), with zero duplicate GETs in reconcile.

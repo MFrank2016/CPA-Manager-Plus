@@ -964,6 +964,9 @@ func newStatefulExternalCPA(t *testing.T, initialKey string) *statefulExternalCP
 			_, _ = w.Write([]byte(`{"usage-statistics-enabled":false,"redis-usage-queue-retention-seconds":60}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/v0/management/usage-statistics-enabled":
 			_, _ = w.Write([]byte(`{"usage-statistics-enabled":false}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v0/management/api-keys":
+			rawKeys, _ := json.Marshal(keysSnapshot)
+			_, _ = w.Write([]byte(`{"api-keys":` + string(rawKeys) + `}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/v0/management/auth-files":
 			_, _ = w.Write([]byte(`{"files":[{"id":"codex-1.json","name":"codex-1.json","auth_index":"idx-1","type":"codex","account":"acct-1@example.com","disabled":true},{"id":"codex-2.json","name":"codex-2.json","auth_index":"idx-2","type":"codex","account":"acct-2@example.com","disabled":false}]}`))
 		case r.Method == http.MethodPatch && r.URL.Path == "/v0/management/auth-files/status":
@@ -971,10 +974,10 @@ func newStatefulExternalCPA(t *testing.T, initialKey string) *statefulExternalCP
 		case r.Method == http.MethodDelete && r.URL.Path == "/v0/management/auth-files":
 			_, _ = w.Write([]byte(`{"status":"ok"}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/v0/management/api-call":
-			_, _ = w.Write([]byte(`{"status_code":200,"body":{"plan_type":"plus"}}`))
+			_, _ = w.Write([]byte(`{"status_code":200,"body":"{\"plan_type\":\"plus\"}"}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config":
 			rawKeys, _ := json.Marshal(keysSnapshot)
-			_, _ = w.Write([]byte(`{"routing":{"strategy":"round-robin","retry":{"request-retry":3}},"plugins":{"dir":"/var/lib/cpa/plugins"},"access":{"api-keys":` + string(rawKeys) + `}}`))
+			_, _ = w.Write([]byte(`{"config-version":8,"server":{"port":8317},"routing":{"strategy":"round-robin","retry":{"request-retry":3}},"plugins":{"dir":"/var/lib/cpa/plugins"},"access":{"api-keys":` + string(rawKeys) + `},"observability":{"usage":{"usage-statistics-enabled":false,"redis-usage-queue-retention-seconds":60}}}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config.yaml":
 			rawKeys, _ := json.Marshal(keysSnapshot)
 			_, _ = w.Write([]byte(`{"config-version":8,"access":{"api-keys":` + string(rawKeys) + `}}`))
@@ -991,10 +994,32 @@ func newStatefulExternalCPA(t *testing.T, initialKey string) *statefulExternalCP
 			s.clientKeys = updated
 			s.mu.Unlock()
 			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config/observability/usage/usage-statistics-enabled":
+			_, _ = w.Write([]byte(`false`))
+		case r.Method == http.MethodPut && r.URL.Path == "/v8/management/config/observability/usage/usage-statistics-enabled":
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/observability/usage/queue":
+			_, _ = w.Write([]byte(`[]`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials":
+			_, _ = w.Write([]byte(`{"observed_at":"2026-12-17T00:00:00Z","files":[{"id":"codex-1.json","name":"codex-1.json","auth_index":"idx-1","provider":"codex","account":"acct-1@example.com","disabled":true},{"id":"codex-2.json","name":"codex-2.json","auth_index":"idx-2","provider":"codex","account":"acct-2@example.com","disabled":false}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials/download":
+			name := r.URL.Query().Get("name")
+			if name == "codex-1.json" || name == "codex-2.json" {
+				_, _ = w.Write([]byte(`{"type":"codex"}`))
+			} else {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":"file not found"}`))
+			}
+		case r.Method == http.MethodPatch && r.URL.Path == "/v8/management/credentials/status":
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case r.Method == http.MethodDelete && r.URL.Path == "/v8/management/credentials":
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v8/management/requests/api-call":
+			_, _ = w.Write([]byte(`{"status_code":200,"body":"{\"plan_type\":\"plus\"}"}`))
 		case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/v8/management/config/"):
 			_, _ = w.Write([]byte(`{"status":"ok"}`))
 		default:
-			_, _ = w.Write([]byte(`{}`))
+			http.NotFound(w, r)
 		}
 	}))
 	t.Cleanup(s.server.Close)
@@ -2090,7 +2115,11 @@ func TestExternalFreshNativeHeaderReceiptReleasesGateBeforeSlowBody(t *testing.T
 		w.Header().Set("X-CPA-Version", "v8.0.13")
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Path == "/v8/management/config" {
-			slowOnce.Do(func() {
+			// Only the first config read is the slow body: a concurrent sibling
+			// surface must reach its own v8 config read while that body streams.
+			slow := false
+			slowOnce.Do(func() { slow = true })
+			if slow {
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte(`{"routing":`))
 				if f, ok := w.(http.Flusher); ok {
@@ -2099,8 +2128,8 @@ func TestExternalFreshNativeHeaderReceiptReleasesGateBeforeSlowBody(t *testing.T
 				close(headersFlushed)
 				<-releaseBody
 				_, _ = w.Write([]byte(`{"strategy":"round-robin"}}`))
-			})
-			return
+				return
+			}
 		}
 		_, _ = w.Write([]byte(`{"usage-statistics-enabled":false}`))
 	}))
@@ -3724,14 +3753,14 @@ func TestExternalPostPrecheckRejectionReadFailureFailsClosedAcrossWireSurfaces(t
 				return
 			}
 			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/v0/management/auth-files":
+			case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials":
 				authListCalls.Add(1)
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(`{"files":[{"id":"runtime-auth-2","name":"codex-2.json","provider":"codex","account":"acct-2@example.com","auth_index":"idx-2","disabled":false,"status":"ok","state":"ready"}]}`))
-			case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v0/management/api-call"):
+			case r.Method == http.MethodPost && r.URL.Path == "/v8/management/requests/api-call":
 				probeCalls.Add(1)
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"status_code":200,"body":{}}`))
+				_, _ = w.Write([]byte(`{"status_code":200,"body":"{}"}`))
 			default:
 				mutationCalls.Add(1)
 				w.WriteHeader(http.StatusOK)
@@ -4515,5 +4544,73 @@ func TestExternalModelPricesRuntimeModelsClient401DoesNotTripManagementRefusal(t
 	checkRes := gatewayRequest(t, app, http.MethodGet, "gateway/config", "", "")
 	if checkRes.Code != http.StatusOK {
 		t.Fatalf("follow-up gateway/config = %d %s, want 200", checkRes.Code, checkRes.Body.String())
+	}
+}
+
+func TestExternalStrictV8OnlyFixtureNeverTouchesV0AndRejectsUnknownPaths(t *testing.T) {
+	var v0Hits atomic.Int32
+	var unknownHits atomic.Int32
+	cpaServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"gpt-5"}]}`))
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer "+externalAuthorityManagement {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/v0/management/") {
+			v0Hits.Add(1)
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("X-CPA-Version", "v8.1.29")
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config":
+			_, _ = w.Write([]byte(`{"config-version":8,"server":{"port":8317},"routing":{"strategy":"round-robin"},"access":{"api-keys":["client-1"]},"observability":{"usage":{"usage-statistics-enabled":false,"redis-usage-queue-retention-seconds":60}}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config/access/api-keys":
+			_, _ = w.Write([]byte(`["client-1"]`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config/observability/usage/usage-statistics-enabled":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"not_found"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials":
+			_, _ = w.Write([]byte(`{"observed_at":"2026-12-17T00:00:00Z","files":[{"id":"runtime-2","name":"codex-2.json","auth_index":"idx-2","provider":"codex","account":"acct-2@example.com","disabled":false}]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v8/management/requests/api-call":
+			_, _ = w.Write([]byte(`{"status_code":200,"body":"{\"plan_type\":\"plus\"}"}`))
+		default:
+			unknownHits.Add(1)
+			http.NotFound(w, r)
+		}
+	}))
+	defer cpaServer.Close()
+
+	app := newExternalApp(t, cpaServer.URL, externalAuthorityManagement)
+	app.gatewayConfig = gatewayFor(app)
+	t.Cleanup(func() { _ = app.legacyApp.CodexInspectionService.StopAndWait(context.Background()) })
+
+	runtimeRes := gatewayRequest(t, app, http.MethodGet, "cpamp/v0/management/model-prices/runtime-models", "", "")
+	if runtimeRes.Code != http.StatusOK {
+		t.Fatalf("runtime-models = %d %s, want 200", runtimeRes.Code, runtimeRes.Body.String())
+	}
+
+	inspectRes := gatewayRequest(t, app, http.MethodPost, "cpamp/v0/management/codex-inspection/run", `{"async":false}`, "application/json")
+	if inspectRes.Code != http.StatusOK {
+		t.Fatalf("codex-inspection/run = %d %s, want 200", inspectRes.Code, inspectRes.Body.String())
+	}
+
+	usageEnabled, err := cpa.FetchExternalUsageStatistics(app.withExternalSavedCredentialGate(t.Context()), cpaServer.URL, externalAuthorityManagement)
+	if err != nil || usageEnabled {
+		t.Fatalf("FetchExternalUsageStatistics() = (%v, %v), want (false, nil)", usageEnabled, err)
+	}
+
+	if got := v0Hits.Load(); got != 0 {
+		t.Fatalf("v0Hits = %d, want 0", got)
+	}
+	if got := unknownHits.Load(); got != 0 {
+		t.Fatalf("unknownHits = %d, want 0", got)
 	}
 }

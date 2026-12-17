@@ -98,12 +98,23 @@ func (c *Client) Pop(ctx context.Context, count int) ([]string, error) {
 	if count <= 0 {
 		count = 1
 	}
-	endpoint, err := c.endpoint(count)
-	if err != nil {
-		return nil, err
-	}
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
+	}
+	items, status, err := c.popAt(ctx, count, c.endpoint)
+	if status != 0 && isLegacyFallbackStatus(status) {
+		// Only a server that predates the v8 usage queue route answers 404/405 to
+		// the v8 path; every other status, transport error and uncertain response
+		// stays terminal so a destructive pop is never replayed on a second path.
+		items, _, err = c.popAt(ctx, count, c.legacyEndpoint)
+	}
+	return items, err
+}
+
+func (c *Client) popAt(ctx context.Context, count int, endpointFor func(int) (string, error)) ([]string, int, error) {
+	endpoint, err := endpointFor(count)
+	if err != nil {
+		return nil, 0, err
 	}
 	var sentOnWire atomic.Bool
 	reqCtx := ctx
@@ -130,7 +141,7 @@ func (c *Client) Pop(ctx context.Context, count int) ([]string, error) {
 	// Transfer-Encoding: chunked on the wire, so keep-alive reuse still works.
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nonReplayableEmptyBody{})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	req.GetBody = nil
 	req.ContentLength = 0
@@ -144,17 +155,17 @@ func (c *Client) Pop(ctx context.Context, count int) ([]string, error) {
 	}
 	res, err := client.Do(req)
 	if err != nil {
-		return nil, classifyDoError(ctx != nil && ctx.Err() != nil && !sentOnWire.Load(), sentOnWire.Load(), err)
+		return nil, 0, classifyDoError(ctx != nil && ctx.Err() != nil && !sentOnWire.Load(), sentOnWire.Load(), err)
 	}
 	defer res.Body.Close()
 
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(res.Body, 1024))
 		if isUnsupportedStatus(res.StatusCode) {
-			return nil, fmt.Errorf("%w: %s", ErrUnsupported, res.Status)
+			return nil, res.StatusCode, fmt.Errorf("%w: %s", ErrUnsupported, res.Status)
 		}
 		uncertain := res.StatusCode != http.StatusUnauthorized && res.StatusCode != http.StatusForbidden
-		return nil, &StatusError{
+		return nil, res.StatusCode, &StatusError{
 			StatusCode: res.StatusCode,
 			Status:     res.Status,
 			Body:       strings.TrimSpace(string(body)),
@@ -172,8 +183,8 @@ func (c *Client) Pop(ctx context.Context, count int) ([]string, error) {
 	decoder := json.NewDecoder(limited)
 	var items []string
 	var totalBytes int64
-	uncertain := func() ([]string, error) {
-		return items, fmt.Errorf("%w: incomplete or invalid usage queue response", ErrUncertainPop)
+	uncertain := func() ([]string, int, error) {
+		return items, 0, fmt.Errorf("%w: incomplete or invalid usage queue response", ErrUncertainPop)
 	}
 	opening, err := decoder.Token()
 	if err != nil {
@@ -225,7 +236,7 @@ func (c *Client) Pop(ctx context.Context, count int) ([]string, error) {
 	if _, err := decoder.Token(); err != io.EOF || limited.N == 0 {
 		return uncertain()
 	}
-	return items, nil
+	return items, res.StatusCode, nil
 }
 
 // nonReplayableEmptyBody is an empty request body that net/http cannot probe
@@ -242,7 +253,20 @@ func classifyDoError(ctxCanceledBeforeDo bool, sentOnWire bool, err error) error
 	return fmt.Errorf("%w: %w", ErrUncertainPop, err)
 }
 
+const (
+	usageQueueV8Path = "/v8/management/observability/usage/queue"
+	usageQueueV0Path = "/v0/management/usage-queue"
+)
+
 func (c *Client) endpoint(count int) (string, error) {
+	return c.endpointAt(usageQueueV8Path, count)
+}
+
+func (c *Client) legacyEndpoint(count int) (string, error) {
+	return c.endpointAt(usageQueueV0Path, count)
+}
+
+func (c *Client) endpointAt(path string, count int) (string, error) {
 	base := strings.TrimRight(strings.TrimSpace(c.BaseURL), "/")
 	if base == "" {
 		return "", errors.New("upstream URL is empty")
@@ -250,7 +274,7 @@ func (c *Client) endpoint(count int) (string, error) {
 	if !strings.Contains(base, "://") {
 		base = "http://" + base
 	}
-	parsed, err := url.Parse(base + "/v0/management/usage-queue")
+	parsed, err := url.Parse(base + path)
 	if err != nil {
 		return "", err
 	}
@@ -264,4 +288,11 @@ func isUnsupportedStatus(status int) bool {
 	return status == http.StatusNotFound ||
 		status == http.StatusMethodNotAllowed ||
 		status == http.StatusNotImplemented
+}
+
+// isLegacyFallbackStatus reports the statuses that prove an upstream CPA predates
+// the v8 usage queue route. Anything else, including authentication refusals and
+// transport errors, is never retried on another path.
+func isLegacyFallbackStatus(status int) bool {
+	return status == http.StatusNotFound || status == http.StatusMethodNotAllowed
 }
