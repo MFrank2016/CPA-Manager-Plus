@@ -6661,5 +6661,21 @@
     "expired": "Сеанс привязки истёк. Начните заново.",
     "detail_status_label": "Статус SIWC",
     "detail_expires_label": "Срок действия SIWC"
+  },
+  "usage_time_range": {
+    "today": "Сегодня",
+    "yesterday": "Вчера",
+    "this_week": "Эта неделя",
+    "this_month": "Этот месяц",
+    "custom": "Произвольный",
+    "quick_section": "Быстрый выбор",
+    "quick_24h": "Последние 24 часа",
+    "quick_7d": "Последние 7 дней",
+    "quick_30d": "Последние 30 дней",
+    "quick_6m": "Последние 6 месяцев",
+    "start_label": "Начало",
+    "end_label": "Конец",
+    "error_required": "Укажите время начала и окончания.",
+    "error_invalid": "Время окончания должно быть позже времени начала."
   }
 }

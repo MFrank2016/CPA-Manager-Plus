@@ -6650,5 +6650,21 @@
     "expired": "綁定工作階段已過期，請重新開始。",
     "detail_status_label": "SIWC 狀態",
     "detail_expires_label": "SIWC 到期時間"
+  },
+  "usage_time_range": {
+    "today": "今天",
+    "yesterday": "昨天",
+    "this_week": "本週",
+    "this_month": "本月",
+    "custom": "自訂",
+    "quick_section": "快速選擇範圍",
+    "quick_24h": "最近 24 小時",
+    "quick_7d": "最近 7 天",
+    "quick_30d": "最近 30 天",
+    "quick_6m": "最近 6 個月",
+    "start_label": "開始時間",
+    "end_label": "結束時間",
+    "error_required": "請選擇開始和結束時間。",
+    "error_invalid": "結束時間必須晚於開始時間。"
   }
 }
