@@ -610,7 +610,9 @@ func (s *Service) PatchRetention(ctx context.Context, patch store.ManagerRetenti
 }
 
 func (s *Service) ResolveRetention(ctx context.Context) (bool, int, error) {
-	cfg, _, _, err := s.ResolveManagerConfigWithSource(ctx)
+	// Retention settings are runtime-mode independent; avoid extra runtime-mode
+	// checkpoint reads here.
+	cfg, _, _, err := s.resolveManagerConfigWithSourceForMode(ctx, "")
 	if err != nil {
 		return false, 0, err
 	}
@@ -636,7 +638,9 @@ func (s *Service) ResolveSetupWithSource(ctx context.Context) (store.Setup, Sour
 			PopSide:        s.cfg.PopSide,
 		}, SourceEnv, true, nil
 	}
-	if managerCfg, _, ok, err := s.ResolveManagerConfigWithSource(ctx); err != nil {
+	// store.Setup carries only CPA connection and queue/popSide fields (no
+	// CollectorMode); keep proxy/setup resolution free of runtime-mode reads.
+	if managerCfg, _, ok, err := s.resolveManagerConfigWithSourceForMode(ctx, ""); err != nil {
 		return store.Setup{}, SourceNone, false, err
 	} else if ok && managerCfg.CPAConnection.CPABaseURL != "" && managerCfg.CPAConnection.ManagementKey != "" {
 		return SetupFromManagerConfig(managerCfg), SourceDB, true, nil
