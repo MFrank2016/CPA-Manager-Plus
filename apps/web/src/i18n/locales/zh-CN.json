@@ -250,9 +250,11 @@
     "unknown_happened": "暂时无法获取最新网关观测。",
     "unknown_impact": "无法确认网关当前状态。",
     "unknown_next": "刷新页面或查看系统日志。",
-    "manual_happened": "自动恢复需要人工处理。",
-    "manual_impact": "网关可能无法就绪。",
-    "manual_next": "查看日志后再执行生命周期操作。",
+    "manual_happened": "自动恢复已暂停并等待人工干预（可能因重试次数耗尽或发生了 Supervisor 生命周期异常）。",
+    "manual_impact": "在问题处理完成前，内置 CPA 网关不会再自动重启。",
+    "manual_next": "请先查看日志排查原因，允许时可通过启动或重启网关恢复；若涉及选型歧义或持久化异常，需先处理底层状态。",
+    "recover_start": "启动网关",
+    "recover_restart": "重启网关",
     "not_ready_happened": "网关进程正在运行，但尚未就绪。",
     "not_ready_impact": "就绪前网关请求可能失败。",
     "not_ready_next": "等待就绪；若能力允许，也可以重启。",
@@ -832,6 +834,7 @@
     "copied": "已复制",
     "copied_to_clipboard": "已复制 {{label}}",
     "hide": "隐藏",
+    "show": "显示",
     "reveal": "显示明文",
     "select_all": "全选当前"
   },
@@ -2607,7 +2610,12 @@
     "value_output_tokens": "输出 Token",
     "value_recent": "最近出现",
     "value_source_monitoring": "请求监控",
-    "value_source_recent": "最近请求"
+    "value_source_recent": "最近请求",
+    "detail_quota_unavailable_windows": "待移除 / 已停用配额窗口",
+    "detail_plugin_tab_load_failed": "无法加载插件标签页",
+    "detail_plugin_tab_load_failed_desc": "插件扩展页面加载失败。",
+    "runtime_only_reauth_unavailable": "运行时凭证暂不支持重新认证",
+    "reauth_select_oauth_entry": "该提供方存在多个 OAuth 登录入口，请在 OAuth 页面手动选择"
   },
   "auth_files": {
     "upload_button": "上传文件",
@@ -3301,6 +3309,9 @@
     "plugin_section_title": "插件扩展登录",
     "plugin_section_hint": "仅显示已启用且支持 OAuth 的插件渠道",
     "plugins_load_failed": "加载 OAuth 插件列表失败，请重试。",
+    "plugins_loading": "正在加载插件…",
+    "plugin_extension_badge": "扩展",
+    "target_provider_unavailable": "提供方“{{provider}}”不可用，插件可能已停用或未安装。",
     "import_section_title": "凭证文件导入",
     "import_section_hint": "直接上传服务端密钥文件，无需浏览器回调",
     "other_methods_section_title": "其他登录与绑定方式",
@@ -4755,6 +4766,7 @@
       "collector_mode_http": "HTTP",
       "collector_mode_resp": "RESP",
       "collector_mode_subscribe": "RESP Pub/Sub",
+      "collector_mode_embedded_locked": "内置运行模式已强制锁定为 RESP Pub/Sub。",
       "poll_interval_ms": "读取间隔 (毫秒)",
       "poll_interval_hint": "读取间隔不能超过 CPA 保存用量数据的时间，当前按 {{seconds}} 秒校验。",
       "batch_size": "每批最多拉取条数",
@@ -5137,7 +5149,8 @@
     "usage_archive_coverage_incomplete": "按小时汇总覆盖尚未完成，请等待聚合就绪后再继续。",
     "usage_archive_delete_unavailable": "当前服务器尚未启用已归档原始用量行的安全清理功能。",
     "usage_archive_not_found": "未找到对应的用量归档任务。",
-    "usage_archive_unavailable": "用量归档服务当前不可用。"
+    "usage_archive_unavailable": "用量归档服务当前不可用。",
+    "embedded_collector_mode_locked": "内置运行模式强制使用 subscribe 采集模式，无法修改。"
   },
   "usage_analytics": {
     "title": "用量分析",
@@ -5587,6 +5600,8 @@
     "more_actions_for": "{{name}} 的更多操作",
     "edit_config": "编辑配置",
     "oauth_login": "OAuth 登录",
+    "oauth_login_for": "OAuth 登录 · {{name}}",
+    "oauth_entry_deeplink": "打开 {{name}} OAuth 登录",
     "reinstall_plugin": "重新安装",
     "reinstall_confirm_title": "重新安装插件",
     "reinstall_confirm_message": "将先删除插件 {{name}}，再从插件商店重新安装。若删除成功但安装失败，插件会保持已删除状态。是否继续？",
@@ -5625,7 +5640,9 @@
     "invalid_json": "请输入有效的 JSON 内容",
     "expected_array": "请输入 JSON 列表",
     "expected_object": "请输入 JSON 对象",
-    "invalid_enum": "请选择列表中的可用选项"
+    "invalid_enum": "请选择列表中的可用选项",
+    "state_refresh_timeout": "更新请求已发送，但插件状态未在预期时间内收敛，正在刷新插件列表。",
+    "catalog_access_revoked": "插件目录访问已被撤销（{{status}}）"
   },
   "plugin_store": {
     "title": "插件商店",
@@ -5743,7 +5760,8 @@
     "gate_step3_prompt": "输入 “{{token}}” 以确认",
     "gate_step3_action": "安装此插件",
     "gate_step3_action_update": "更新此插件",
-    "gate_step3_hint": "请输入上方显示的完整标识。"
+    "gate_step3_hint": "请输入上方显示的完整标识。",
+    "install_refresh_timeout": "安装请求已发送，但商店状态未在预期时间内收敛，正在刷新插件商店。"
   },
   "plugin_resource": {
     "title": "插件页面",
@@ -5756,7 +5774,10 @@
     "empty_src": "插件页面地址为空",
     "empty_src_desc": "该插件菜单没有提供可打开的页面地址。",
     "unsupported_target": "无法显示该插件页面",
-    "unsupported_target_desc": "插件页面必须由本站点的 /v0/resource/plugins/ 命名空间提供。外部地址、data: 与 blob: URL 不受支持。"
+    "unsupported_target_desc": "插件页面必须由本站点的 /v0/resource/plugins/ 命名空间提供。外部地址、data: 与 blob: URL 不受支持。",
+    "manage_plugins": "管理插件",
+    "plugins_disabled": "插件功能已关闭",
+    "plugins_disabled_desc": "请在插件管理中启用插件功能以访问插件页面。"
   },
   "system_info": {
     "title": "系统信息",

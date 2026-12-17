@@ -270,7 +270,9 @@ import {
   parsePriorityValue,
   resolveWindowDurationSeconds,
   selectAccountQuotaMainListWindows,
+  registerActivePluginProviderLabelResolver,
   toAuthFileCodexInspectionSnapshot,
+  type AccountDetailActiveTab,
   type AccountSortFieldValue,
   type AccountQuotaLifecycleBarOverride,
   type AccountsView,
@@ -358,6 +360,7 @@ import {
   type CodexResetCreditModalNotice,
   type CodexResetUnknownOutcomeStatus,
 } from '@/features/accounts/components';
+import { AccountPluginTab } from '@/features/accounts/components/accountDetail';
 import {
   accountQuotaSnapshotApi,
   authFilesApi,
@@ -439,11 +442,20 @@ import {
   useAuthStore,
   useNotificationStore,
   usePinnedAccountsStore,
+  usePluginCatalogStore,
   useQuotaStore,
   useThemeStore,
 } from '@/stores';
+import {
+  getPluginInstanceKey,
+  parsePluginDetailTabId,
+  resolveAccountDetailPluginTabs,
+  resolvePluginProviderBrand,
+  type PluginCatalogSelectorState,
+} from '@/stores/usePluginCatalogStore';
 import { useUsageHeaderSnapshotStore } from '@/stores/useUsageHeaderSnapshotStore';
 import { normalizeAuthIndex } from '@/utils/authIndex';
+import { isReservedBuiltInProvider } from '@/utils/providerKeys';
 import { copyToClipboard } from '@/utils/clipboard';
 import {
   buildUsageHeaderSnapshotLookup,
@@ -1288,7 +1300,8 @@ const readAccountsSearchFromHash = (hash: string): string => {
   return queryIndex >= 0 ? hash.slice(queryIndex) : '';
 };
 
-const isConfigurationDetailTab = (tab: DetailTab): boolean => tab === 'config' || tab === 'models';
+const isConfigurationDetailTab = (tab: AccountDetailActiveTab): boolean =>
+  tab === 'config' || tab === 'models';
 
 const getHealthStatusClass = (status: AccountListHealthStatusKey) => {
   switch (status) {
@@ -1456,7 +1469,83 @@ export function AccountsPage() {
   const apiBase = useAuthStore((state) => state.apiBase);
   const managementKey = useAuthStore((state) => state.managementKey);
   const connectionStatus = useAuthStore((state) => state.connectionStatus);
+  const supportsPlugin = useAuthStore((state) => state.supportsPlugin);
   const resolvedTheme = useThemeStore((state) => state.resolvedTheme);
+  const pluginsEnabled = usePluginCatalogStore((state) => state.pluginsEnabled);
+  const catalogPlugins = usePluginCatalogStore((state) => state.plugins);
+  const catalogManifests = usePluginCatalogStore((state) => state.manifestsByPluginId);
+  const catalogStatus = usePluginCatalogStore((state) => state.status);
+  const catalogLoading = usePluginCatalogStore((state) => state.loading);
+  const catalogLoaded = usePluginCatalogStore((state) => state.loaded);
+  const catalogError = usePluginCatalogStore((state) => state.error);
+  const catalogManifestsSettled = usePluginCatalogStore((state) => state.manifestsSettled);
+  const ensurePluginCatalogLoaded = usePluginCatalogStore((state) => state.ensureLoaded);
+  const pluginCatalog = useMemo<PluginCatalogSelectorState>(
+    () => ({
+      pluginsEnabled,
+      plugins: catalogPlugins,
+      manifestsByPluginId: catalogManifests,
+    }),
+    [catalogManifests, catalogPlugins, pluginsEnabled]
+  );
+  const computePluginCatalogPending = useCallback(
+    (
+      connStatus: string,
+      pluginSupported: boolean,
+      state: {
+        status: string;
+        loading: boolean;
+        loaded: boolean;
+        error: string | null;
+        manifestsSettled: boolean;
+      }
+    ): boolean => {
+      if (connStatus === 'connecting') return true;
+      if (connStatus !== 'connected' || !pluginSupported) return false;
+      if (
+        state.status === 'error' ||
+        state.status === 'revoked' ||
+        (!state.loading && Boolean(state.error))
+      ) {
+        return false;
+      }
+      return (
+        state.status === 'loading' ||
+        (state.status === 'idle' && !state.loaded && !state.error) ||
+        (state.loaded && !state.manifestsSettled)
+      );
+    },
+    []
+  );
+  const pluginCatalogPending = computePluginCatalogPending(
+    connectionStatus,
+    supportsPlugin === true,
+    {
+      status: catalogStatus,
+      loading: catalogLoading,
+      loaded: catalogLoaded,
+      error: catalogError,
+      manifestsSettled: catalogManifestsSettled,
+    }
+  );
+  const activeLocale = i18n.resolvedLanguage || i18n.language || 'en';
+  const apiBaseRef = useRef(apiBase);
+  apiBaseRef.current = apiBase;
+  const connectionStatusRef = useRef(connectionStatus);
+  connectionStatusRef.current = connectionStatus;
+  const supportsPluginRef = useRef(supportsPlugin);
+  supportsPluginRef.current = supportsPlugin;
+  const activeLocaleRef = useRef(activeLocale);
+  activeLocaleRef.current = activeLocale;
+  const locationRef = useRef(location);
+  locationRef.current = location;
+  const resolveProviderBrand = useCallback(
+    (provider: string) =>
+      isReservedBuiltInProvider(provider)
+        ? null
+        : resolvePluginProviderBrand(pluginCatalog, provider, resolvedTheme, activeLocale, apiBase),
+    [activeLocale, apiBase, pluginCatalog, resolvedTheme]
+  );
   const featureAvailability = usePanelFeatureAvailability();
   const [initialWorkspaceUiState] = useState<AccountsWorkspaceUiState>(() =>
     readAccountsWorkspaceUiState()
@@ -1470,6 +1559,8 @@ export function AccountsPage() {
     () => createCodexInspectionConnectionFingerprint(apiBase, managementKey) ?? '',
     [apiBase, managementKey]
   );
+  const connectionFingerprintRef = useRef(connectionFingerprint);
+  connectionFingerprintRef.current = connectionFingerprint;
   const authFilesRequestScope = useMemo(
     () => ({ apiBase, managementKey }),
     [apiBase, managementKey]
@@ -1608,6 +1699,8 @@ export function AccountsPage() {
   });
   const inspectionSnapshotRef = useRef(inspectionSnapshot);
   inspectionSnapshotRef.current = inspectionSnapshot;
+  const inspectionResultsRef = useRef(inspectionResults);
+  inspectionResultsRef.current = inspectionResults;
   const [quotaRefreshing, setQuotaRefreshing] = useState(false);
   const [manualQuotaRefreshingKeys, setManualQuotaRefreshingKeys] = useState<ReadonlySet<string>>(
     () => new Set()
@@ -1625,7 +1718,7 @@ export function AccountsPage() {
     () => initialWorkspaceUrlState.account
   );
   const [isSelectionMode, setIsSelectionMode] = useState(false);
-  const [detailTab, setDetailTab] = useState<DetailTab>(
+  const [detailTab, setDetailTab] = useState<AccountDetailActiveTab>(
     () => initialWorkspaceUrlState.detailTab
   );
   const [providerFilter, setProviderFilter] = useState(
@@ -2009,6 +2102,18 @@ export function AccountsPage() {
     checking: featureAvailability.checking,
     requestMonitoringAvailable: featureAvailability.requestMonitoringAvailable,
   });
+
+  useEffect(() => {
+    if (connectionStatus === 'connected' && supportsPlugin) {
+      void ensurePluginCatalogLoaded();
+    }
+  }, [connectionStatus, ensurePluginCatalogLoaded, supportsPlugin]);
+
+  useEffect(() => {
+    return registerActivePluginProviderLabelResolver(
+      (provider) => resolveProviderBrand(provider)?.displayName ?? null
+    );
+  }, [resolveProviderBrand]);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -3953,59 +4058,6 @@ export function AccountsPage() {
     t,
   ]);
 
-  const handleReauthAccount = useCallback(
-    (file: AuthFileItem) => {
-      const action = resolveAccountReauthAction(file);
-      if (action.kind === 'codex-dialog') {
-        const target = createCodexReauthTargetFromAuthFile(file);
-        const targetIdentityKey = getAuthFileCodexInspectionKeyForFile(file);
-        const baseline = createAccountDirectReauthBaseline({
-          target,
-          file,
-          files,
-          resultKeys: getHandledAccountInspectionResultKeys(
-            inspectionResults,
-            targetIdentityKey,
-            file.name,
-            files
-          ),
-        });
-        if (!baseline) {
-          showNotification(t('notification.refresh_failed'), 'error');
-          return;
-        }
-        codexReauthBaselineRef.current = baseline;
-        setCodexReauthTarget(target);
-        return;
-      }
-      if (action.kind === 'navigate') {
-        const targetIdentityKey = getAuthFileCodexInspectionKeyForFile(file);
-        const handledResultKeys = getHandledAccountInspectionResultKeys(
-          inspectionResults,
-          targetIdentityKey,
-          file.name,
-          files
-        );
-        const sessionId = beginAccountOAuthReauthSession({
-          connectionFingerprint,
-          oauthProvider: action.oauthProvider,
-          resultKeys: handledResultKeys,
-        });
-        navigate(
-          sessionId ? buildAccountOAuthReauthPath(action.oauthProvider, sessionId) : action.path
-        );
-        return;
-      }
-      showNotification(
-        t('accounts.reauth_unsupported', {
-          defaultValue: '该 Provider 暂不支持从凭证工作区重新认证：{{provider}}',
-          provider: action.provider,
-        }),
-        'info'
-      );
-    },
-    [connectionFingerprint, files, inspectionResults, navigate, showNotification, t]
-  );
 
   const accountHistoryIdentityByRowKey = useMemo(
     () =>
@@ -4842,6 +4894,26 @@ export function AccountsPage() {
     () => rows.find((row) => row.selectionKey === selectedRowKey) ?? null,
     [rows, selectedRowKey]
   );
+  const rowsRef = useRef(rows);
+  rowsRef.current = rows;
+  const selectedRowRef = useRef(selectedRow);
+  selectedRowRef.current = selectedRow;
+  const selectedPluginTabs = useMemo(() => {
+    if (!selectedRow) return [];
+    return resolveAccountDetailPluginTabs(
+      pluginCatalog,
+      {
+        provider: selectedRow.provider,
+        quotaProvider: selectedRow.quotaProvider,
+        quotaPluginId: selectedRow.quotaPluginId,
+      },
+      activeLocale,
+      apiBase
+    );
+  }, [activeLocale, apiBase, pluginCatalog, selectedRow]);
+  const lastAutoDegradeAttemptKeyRef = useRef<string | null>(null);
+  const suppressedAutoDegradeWhileDirtyKeyRef = useRef<string | null>(null);
+  const autoDegradeInFlightKeyRef = useRef<string | null>(null);
   const accountHistoryTargets = useMemo(() => buildAccountHistoryTargetEntries(rows), [rows]);
   const selectedRowIdentitySignature = selectedRow
     ? (accountHistoryIdentityByRowKey.get(selectedRow.selectionKey) ?? '')
@@ -4934,6 +5006,13 @@ export function AccountsPage() {
   });
   const configurationDirty = configurationEditor.dirty;
   const configurationReload = configurationEditor.reload;
+  const configurationDirtyRef = useRef(configurationDirty);
+  configurationDirtyRef.current = configurationDirty;
+  useEffect(() => {
+    if (!configurationDirty) {
+      suppressedAutoDegradeWhileDirtyKeyRef.current = null;
+    }
+  }, [configurationDirty]);
   const configurationSaving = configurationEditor.state?.saving === true;
   const handleAccountModelsRefresh = useCallback(async () => {
     if (!selectedRow) return;
@@ -5042,11 +5121,209 @@ export function AccountsPage() {
   );
   const handleAccountDelete = useCallback(
     async (item: AuthFileItem) => {
-      const deletesOpenCredential = getAuthFileSelectionKey(item) === selectedRowKey;
+      const initialConnectionFingerprint = connectionFingerprintRef.current;
+      const initialApiBase = apiBaseRef.current;
+      const targetKey = getAuthFileSelectionKey(item);
+      const hadRowBefore = rowsRef.current.some((row) => row.selectionKey === targetKey);
+      const deletesOpenCredential = targetKey === selectedRowKeyRef.current;
       if (deletesOpenCredential && !(await confirmConfigurationDiscard(false))) return;
+      if (deletesOpenCredential) {
+        if (!isMountedRef.current) return;
+        if (
+          connectionFingerprintRef.current !== initialConnectionFingerprint ||
+          apiBaseRef.current !== initialApiBase
+        ) {
+          return;
+        }
+        const liveRow = rowsRef.current.find((row) => row.selectionKey === targetKey);
+        if (hadRowBefore && !liveRow) return;
+        handleDelete(liveRow?.raw ?? item);
+        return;
+      }
       handleDelete(item);
     },
-    [confirmConfigurationDiscard, handleDelete, selectedRowKey]
+    [confirmConfigurationDiscard, handleDelete]
+  );
+  const handleReauthAccount = useCallback(
+    async (
+      file: AuthFileItem,
+      options?: {
+        sourcePluginId?: string;
+        sourcePluginInstanceKey?: string;
+        expectedSelectionKey?: string;
+      }
+    ) => {
+      const initialConnectionFingerprint = connectionFingerprintRef.current;
+      const initialApiBase = apiBaseRef.current;
+      const targetSelectionKey = options?.expectedSelectionKey ?? getAuthFileSelectionKey(file);
+      const hadRowBefore = rowsRef.current.some(
+        (row) => row.selectionKey === targetSelectionKey
+      );
+      const action = resolveAccountReauthAction(file, pluginCatalog);
+      if (
+        options?.sourcePluginId &&
+        action.kind === 'navigate' &&
+        (action.pluginId !== options.sourcePluginId ||
+          (options.sourcePluginInstanceKey &&
+            action.pluginInstanceKey !== options.sourcePluginInstanceKey))
+      ) {
+        return;
+      }
+      if (action.kind === 'codex-dialog') {
+        const target = createCodexReauthTargetFromAuthFile(file);
+        const targetIdentityKey = getAuthFileCodexInspectionKeyForFile(file);
+        const baseline = createAccountDirectReauthBaseline({
+          target,
+          file,
+          files,
+          resultKeys: getHandledAccountInspectionResultKeys(
+            inspectionResults,
+            targetIdentityKey,
+            file.name,
+            files
+          ),
+        });
+        if (!baseline) {
+          showNotification(t('notification.refresh_failed'), 'error');
+          return;
+        }
+        codexReauthBaselineRef.current = baseline;
+        setCodexReauthTarget(target);
+        return;
+      }
+      if (action.kind === 'navigate' || action.kind === 'navigate-ambiguous') {
+        const hadDirtyConfiguration = configurationEditor.dirty;
+        if (!(await confirmConfigurationDiscard())) return;
+        if (!isMountedRef.current) return;
+        if (
+          connectionFingerprintRef.current !== initialConnectionFingerprint ||
+          apiBaseRef.current !== initialApiBase
+        ) {
+          return;
+        }
+        const liveTargetRow = rowsRef.current.find(
+          (row) => row.selectionKey === targetSelectionKey
+        );
+        if (hadRowBefore && !liveTargetRow) return;
+        if (
+          options?.expectedSelectionKey &&
+          selectedRowKeyRef.current !== options.expectedSelectionKey
+        ) {
+          return;
+        }
+        const liveFile = liveTargetRow?.raw ?? file;
+        const liveCatalogState = usePluginCatalogStore.getState();
+        const livePluginCatalog: PluginCatalogSelectorState = {
+          pluginsEnabled: liveCatalogState.pluginsEnabled,
+          plugins: liveCatalogState.plugins,
+          manifestsByPluginId: liveCatalogState.manifestsByPluginId,
+        };
+        if (options?.sourcePluginId) {
+          const liveRowContext = liveTargetRow ?? selectedRowRef.current;
+          if (
+            !liveRowContext ||
+            liveRowContext.selectionKey !== targetSelectionKey ||
+            liveRowContext.runtimeOnly
+          ) {
+            return;
+          }
+          const owningPluginStillValid = resolveAccountDetailPluginTabs(
+            livePluginCatalog,
+            {
+              provider: liveRowContext.provider,
+              quotaProvider: liveRowContext.quotaProvider,
+              quotaPluginId: liveRowContext.quotaPluginId,
+            },
+            activeLocaleRef.current,
+            apiBaseRef.current
+          ).some(
+            (item) =>
+              item.pluginId === options.sourcePluginId &&
+              (!options.sourcePluginInstanceKey ||
+                getPluginInstanceKey(item.plugin) === options.sourcePluginInstanceKey)
+          );
+          if (!owningPluginStillValid) return;
+        }
+        const liveAction = resolveAccountReauthAction(liveFile, livePluginCatalog);
+        if (action.kind === 'navigate') {
+          if (
+            liveAction.kind !== 'navigate' ||
+            liveAction.oauthProvider !== action.oauthProvider ||
+            liveAction.pluginId !== action.pluginId ||
+            liveAction.pluginInstanceKey !== action.pluginInstanceKey
+          ) {
+            if (liveAction.kind === 'unsupported') {
+              showNotification(
+                t('accounts.reauth_unsupported', {
+                  defaultValue: '该 Provider 暂不支持从凭证工作区重新认证：{{provider}}',
+                  provider: liveAction.provider,
+                }),
+                'info'
+              );
+            }
+            return;
+          }
+          if (hadDirtyConfiguration) {
+            allowNextNavigation();
+          }
+          const liveFiles = filesRef.current;
+          const liveInspectionResults = inspectionResultsRef.current;
+          const targetIdentityKey = getAuthFileCodexInspectionKeyForFile(liveFile);
+          const handledResultKeys = getHandledAccountInspectionResultKeys(
+            liveInspectionResults,
+            targetIdentityKey,
+            liveFile.name,
+            liveFiles
+          );
+          const sessionId = beginAccountOAuthReauthSession({
+            connectionFingerprint: connectionFingerprintRef.current,
+            oauthProvider: liveAction.oauthProvider,
+            resultKeys: handledResultKeys,
+          });
+          navigate(
+            sessionId
+              ? buildAccountOAuthReauthPath(liveAction.oauthProvider, sessionId)
+              : liveAction.path
+          );
+          return;
+        }
+        if (
+          liveAction.kind !== 'navigate-ambiguous' ||
+          liveAction.pluginId !== action.pluginId
+        ) {
+          return;
+        }
+        if (hadDirtyConfiguration) {
+          allowNextNavigation();
+        }
+        showNotification(
+          t('accounts.reauth_select_oauth_entry', {
+            defaultValue: '该 Provider 存在多个 OAuth 登录入口，请在 OAuth 页面手动选择认证方式',
+          }),
+          'info'
+        );
+        navigate(liveAction.path);
+        return;
+      }
+      showNotification(
+        t('accounts.reauth_unsupported', {
+          defaultValue: '该 Provider 暂不支持从凭证工作区重新认证：{{provider}}',
+          provider: action.provider,
+        }),
+        'info'
+      );
+    },
+    [
+      allowNextNavigation,
+      configurationEditor.dirty,
+      confirmConfigurationDiscard,
+      files,
+      inspectionResults,
+      navigate,
+      pluginCatalog,
+      showNotification,
+      t,
+    ]
   );
   const hasSelectedAccountDetail = activeView === 'accounts' && Boolean(selectedRowKey);
   const needsInspectionSummary = canLoadInspectionSummary;
@@ -5476,10 +5753,10 @@ export function AccountsPage() {
       { value: '', label: t('accounts.oauth_preview_provider_all') },
       ...oauthPreviewProviders.map((provider) => ({
         value: provider,
-        label: getProviderLabel(provider, t),
+        label: getProviderLabel(provider, t, { pluginBrand: resolveProviderBrand(provider) }),
       })),
     ],
-    [oauthPreviewProviders, t]
+    [oauthPreviewProviders, resolveProviderBrand, t]
   );
   const oauthPreviewRows = useMemo(
     () =>
@@ -5569,18 +5846,133 @@ export function AccountsPage() {
       statusFilter,
     ]
   );
+  const workspaceUrlStateRef = useRef(workspaceUrlState);
+  workspaceUrlStateRef.current = workspaceUrlState;
 
   const openAccountDetail = useCallback(
-    async (row: AccountRow, tab: DetailTab = 'overview', anchor?: string) => {
+    async (
+      row: AccountRow,
+      tab: AccountDetailActiveTab = 'overview',
+      anchor?: string,
+      options?: { expectedSourcePluginId?: string }
+    ): Promise<boolean> => {
+      const initialConnectionFingerprint = connectionFingerprintRef.current;
+      const initialApiBase = apiBaseRef.current;
+      const hadRowBefore = rowsRef.current.some(
+        (item) => item.selectionKey === row.selectionKey
+      );
+      const readLiveCatalogSelector = (): PluginCatalogSelectorState => {
+        const state = usePluginCatalogStore.getState();
+        return {
+          pluginsEnabled: state.pluginsEnabled,
+          plugins: state.plugins,
+          manifestsByPluginId: state.manifestsByPluginId,
+        };
+      };
+      if (options?.expectedSourcePluginId) {
+        if (selectedRowKeyRef.current !== row.selectionKey) return false;
+        const initialOwns = resolveAccountDetailPluginTabs(
+          readLiveCatalogSelector(),
+          {
+            provider: row.provider,
+            quotaProvider: row.quotaProvider,
+            quotaPluginId: row.quotaPluginId,
+          },
+          activeLocaleRef.current,
+          apiBaseRef.current
+        ).some((item) => item.pluginId === options.expectedSourcePluginId);
+        if (!initialOwns) return false;
+      }
+
+      let resolvedTab: AccountDetailActiveTab = tab;
+      if (parsePluginDetailTabId(resolvedTab)) {
+        const targetPluginTabs = resolveAccountDetailPluginTabs(
+          pluginCatalog,
+          {
+            provider: row.provider,
+            quotaProvider: row.quotaProvider,
+            quotaPluginId: row.quotaPluginId,
+          },
+          activeLocale,
+          apiBase
+        );
+        const targetOwnsTab = targetPluginTabs.some((item) => item.fullTabId === resolvedTab);
+        const switchingAccount = selectedRowKey !== null && row.selectionKey !== selectedRowKey;
+        if (!targetOwnsTab && (switchingAccount || !pluginCatalogPending)) {
+          resolvedTab = 'overview';
+        }
+      }
+
       const preservesConfigurationDraft =
         row.selectionKey === selectedRowKey &&
         (detailTab === 'config' || detailTab === 'models') &&
-        (tab === 'config' || tab === 'models');
+        (resolvedTab === 'config' || resolvedTab === 'models');
       const hadDirtyConfiguration = configurationEditor.dirty;
-      if (!preservesConfigurationDraft && !(await confirmConfigurationDiscard())) return;
+      if (!preservesConfigurationDraft) {
+        if (!(await confirmConfigurationDiscard())) return false;
+        if (!isMountedRef.current) return false;
+        if (
+          connectionFingerprintRef.current !== initialConnectionFingerprint ||
+          apiBaseRef.current !== initialApiBase
+        ) {
+          return false;
+        }
+      }
+
+      const liveRow = rowsRef.current.find((item) => item.selectionKey === row.selectionKey);
+      if (!preservesConfigurationDraft && hadRowBefore && !liveRow) return false;
+      const targetRow = liveRow ?? row;
+      const liveCatalogState = usePluginCatalogStore.getState();
+      const liveCatalog: PluginCatalogSelectorState = {
+        pluginsEnabled: liveCatalogState.pluginsEnabled,
+        plugins: liveCatalogState.plugins,
+        manifestsByPluginId: liveCatalogState.manifestsByPluginId,
+      };
+
+      if (!preservesConfigurationDraft && options?.expectedSourcePluginId) {
+        if (selectedRowKeyRef.current !== targetRow.selectionKey) return false;
+        const stillOwns = resolveAccountDetailPluginTabs(
+          liveCatalog,
+          {
+            provider: targetRow.provider,
+            quotaProvider: targetRow.quotaProvider,
+            quotaPluginId: targetRow.quotaPluginId,
+          },
+          activeLocaleRef.current,
+          apiBaseRef.current
+        ).some((item) => item.pluginId === options.expectedSourcePluginId);
+        if (!stillOwns) return false;
+      }
+
+      if (!preservesConfigurationDraft && parsePluginDetailTabId(resolvedTab)) {
+        const livePending = computePluginCatalogPending(
+          connectionStatusRef.current,
+          supportsPluginRef.current === true,
+          liveCatalogState
+        );
+        const livePluginTabs = resolveAccountDetailPluginTabs(
+          liveCatalog,
+          {
+            provider: targetRow.provider,
+            quotaProvider: targetRow.quotaProvider,
+            quotaPluginId: targetRow.quotaPluginId,
+          },
+          activeLocaleRef.current,
+          apiBaseRef.current
+        );
+        const liveOwnsTab = livePluginTabs.some((item) => item.fullTabId === resolvedTab);
+        const switchingAccount =
+          selectedRowKeyRef.current !== null && targetRow.selectionKey !== selectedRowKeyRef.current;
+        if (!liveOwnsTab && (switchingAccount || !livePending)) {
+          resolvedTab = 'overview';
+        }
+      }
+
       if (
         hadDirtyConfiguration &&
-        (!preservesConfigurationDraft || row.selectionKey !== selectedRowKey || tab !== detailTab)
+        (!preservesConfigurationDraft ||
+          targetRow.selectionKey !== selectedRowKey ||
+          resolvedTab !== detailTab)
       ) {
         allowNextNavigation();
       }
@@ -5593,36 +5985,94 @@ export function AccountsPage() {
         setDetailAnchor(null);
       }
 
+      const liveLocation = locationRef.current;
       const searchValue = writeAccountsWorkspaceUrlSearch(
-        location.search,
+        liveLocation.search,
         {
-          ...workspaceUrlState,
+          ...workspaceUrlStateRef.current,
           view: 'accounts',
-          account: row.selectionKey,
-          detailTab: tab,
+          account: targetRow.selectionKey,
+          detailTab: resolvedTab,
         },
         DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE
       );
-      setSelectedRowKey(row.selectionKey);
-      setDetailTab(tab);
-      if (searchValue !== location.search) {
+      setSelectedRowKey(targetRow.selectionKey);
+      setDetailTab(resolvedTab);
+      if (searchValue !== liveLocation.search) {
         lastWorkspaceNavigationRef.current = searchValue;
         pendingWorkspaceSearchesRef.current.push(searchValue);
-        navigate({ pathname: location.pathname, search: searchValue }, { replace: true });
+        navigate({ pathname: liveLocation.pathname, search: searchValue }, { replace: true });
       }
+      return true;
     },
     [
+      activeLocale,
       allowNextNavigation,
+      apiBase,
+      computePluginCatalogPending,
       configurationEditor.dirty,
       confirmConfigurationDiscard,
       detailTab,
-      location.pathname,
-      location.search,
       navigate,
+      pluginCatalog,
+      pluginCatalogPending,
       selectedRowKey,
-      workspaceUrlState,
     ]
   );
+
+  useEffect(() => {
+    if (!selectedRow) {
+      lastAutoDegradeAttemptKeyRef.current = null;
+      return;
+    }
+    if (!parsePluginDetailTabId(detailTab)) {
+      lastAutoDegradeAttemptKeyRef.current = null;
+      return;
+    }
+    if (pluginCatalogPending) return;
+    if (selectedPluginTabs.some((item) => item.fullTabId === detailTab)) {
+      lastAutoDegradeAttemptKeyRef.current = null;
+      return;
+    }
+    const attemptKey = `${selectedRow.selectionKey}:${detailTab}`;
+    if (
+      lastAutoDegradeAttemptKeyRef.current === attemptKey ||
+      suppressedAutoDegradeWhileDirtyKeyRef.current === attemptKey ||
+      autoDegradeInFlightKeyRef.current === attemptKey
+    ) {
+      return;
+    }
+    autoDegradeInFlightKeyRef.current = attemptKey;
+    let cancelled = false;
+    void openAccountDetail(selectedRow, 'overview')
+      .then((committed) => {
+        if (cancelled) return;
+        if (committed) {
+          lastAutoDegradeAttemptKeyRef.current = attemptKey;
+          suppressedAutoDegradeWhileDirtyKeyRef.current = null;
+        } else if (configurationDirtyRef.current) {
+          suppressedAutoDegradeWhileDirtyKeyRef.current = attemptKey;
+        }
+      })
+      .finally(() => {
+        if (autoDegradeInFlightKeyRef.current === attemptKey) {
+          autoDegradeInFlightKeyRef.current = null;
+        }
+      });
+    return () => {
+      cancelled = true;
+      if (autoDegradeInFlightKeyRef.current === attemptKey) {
+        autoDegradeInFlightKeyRef.current = null;
+      }
+    };
+  }, [
+    configurationDirty,
+    detailTab,
+    openAccountDetail,
+    pluginCatalogPending,
+    selectedPluginTabs,
+    selectedRow,
+  ]);
 
   const closeAccountDetail = useCallback(() => {
     detailAnchorRef.current = null;
@@ -5788,12 +6238,22 @@ export function AccountsPage() {
 
   const changeActiveView = useCallback(
     async (view: AccountsView) => {
+      const initialConnectionFingerprint = connectionFingerprintRef.current;
+      const initialApiBase = apiBaseRef.current;
       const hadDirtyConfiguration = configurationEditor.dirty;
       if (!(await confirmConfigurationDiscard())) return;
+      if (!isMountedRef.current) return;
+      if (
+        connectionFingerprintRef.current !== initialConnectionFingerprint ||
+        apiBaseRef.current !== initialApiBase
+      ) {
+        return;
+      }
+      const liveLocation = locationRef.current;
       setActiveView(view);
       const searchValue = writeAccountsWorkspaceUrlSearch(
-        location.search,
-        { ...workspaceUrlState, view },
+        liveLocation.search,
+        { ...workspaceUrlStateRef.current, view },
         DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE
       );
       lastWorkspaceNavigationRef.current = searchValue;
@@ -5801,21 +6261,13 @@ export function AccountsPage() {
       if (hadDirtyConfiguration) allowNextNavigation();
       navigate(
         {
-          pathname: location.pathname,
+          pathname: liveLocation.pathname,
           search: searchValue,
         },
         { replace: false }
       );
     },
-    [
-      allowNextNavigation,
-      configurationEditor.dirty,
-      confirmConfigurationDiscard,
-      location.pathname,
-      location.search,
-      navigate,
-      workspaceUrlState,
-    ]
+    [allowNextNavigation, configurationEditor.dirty, confirmConfigurationDiscard, navigate]
   );
 
   const changeHealthMode = useCallback(
@@ -5961,23 +6413,38 @@ export function AccountsPage() {
 
   const handleOpenInspectionCredential = useCallback(
     async (target: CredentialInspectionTarget) => {
-      const targetRow = findAccountRowForInspectionTarget(rows, target);
+      const initialConnectionFingerprint = connectionFingerprintRef.current;
+      const initialApiBase = apiBaseRef.current;
+      const targetRow = findAccountRowForInspectionTarget(rowsRef.current, target);
       if (!targetRow) {
         showNotification(t('accounts.inspection_credential_not_found'), 'warning');
         return;
       }
       const hadDirtyConfiguration = configurationEditor.dirty;
       if (!(await confirmConfigurationDiscard())) return;
+      if (!isMountedRef.current) return;
+      if (
+        connectionFingerprintRef.current !== initialConnectionFingerprint ||
+        apiBaseRef.current !== initialApiBase
+      ) {
+        return;
+      }
+      const liveTargetRow = findAccountRowForInspectionTarget(rowsRef.current, target);
+      if (!liveTargetRow) {
+        showNotification(t('accounts.inspection_credential_not_found'), 'warning');
+        return;
+      }
 
+      const liveLocation = locationRef.current;
       setActiveView('accounts');
-      setSelectedRowKey(targetRow.selectionKey);
+      setSelectedRowKey(liveTargetRow.selectionKey);
       setDetailTab('diagnostics');
       const searchValue = writeAccountsWorkspaceUrlSearch(
-        location.search,
+        liveLocation.search,
         {
-          ...workspaceUrlState,
+          ...workspaceUrlStateRef.current,
           view: 'accounts',
-          account: targetRow.selectionKey,
+          account: liveTargetRow.selectionKey,
           detailTab: 'diagnostics',
         },
         DEFAULT_ACCOUNTS_WORKSPACE_UI_STATE
@@ -5985,20 +6452,9 @@ export function AccountsPage() {
       lastWorkspaceNavigationRef.current = searchValue;
       pendingWorkspaceSearchesRef.current.push(searchValue);
       if (hadDirtyConfiguration) allowNextNavigation();
-      navigate({ pathname: location.pathname, search: searchValue }, { replace: false });
+      navigate({ pathname: liveLocation.pathname, search: searchValue }, { replace: false });
     },
-    [
-      allowNextNavigation,
-      configurationEditor.dirty,
-      confirmConfigurationDiscard,
-      location.pathname,
-      location.search,
-      navigate,
-      rows,
-      showNotification,
-      t,
-      workspaceUrlState,
-    ]
+    [allowNextNavigation, configurationEditor.dirty, confirmConfigurationDiscard, navigate, showNotification, t]
   );
 
   useEffect(() => {
@@ -11371,6 +11827,87 @@ export function AccountsPage() {
     await Promise.all([loadOauthExcluded(), loadOauthModelAlias()]);
   }, [loadOauthExcluded, loadOauthModelAlias]);
 
+  const handlePluginRefreshAccount = useCallback(
+    async (selectionKey: string) => {
+      if (selectedRowKeyRef.current !== selectionKey) return;
+      const targetRow =
+        rowsRef.current.find((item) => item.selectionKey === selectionKey) ?? selectedRowRef.current;
+      if (!targetRow || targetRow.selectionKey !== selectionKey) return;
+      if (isCredentialQuotaSupported(targetRow)) {
+        await Promise.all([loadFiles({ silent: true }), refreshAccountQuota(targetRow, 'detail')]);
+      } else {
+        await loadFiles({ silent: true });
+      }
+    },
+    [loadFiles, refreshAccountQuota]
+  );
+
+  const handlePluginOpenNativeTab = useCallback(
+    (nextTab: DetailTab, sourcePluginId?: string) => {
+      const currentSelected = selectedRowRef.current;
+      if (!currentSelected) return;
+      void openAccountDetail(currentSelected, nextTab, undefined, {
+        expectedSourcePluginId: sourcePluginId,
+      });
+    },
+    [openAccountDetail]
+  );
+
+  const handlePluginStartReauth = useCallback(
+    async (
+      targetRow: AccountRow,
+      sourcePluginId: string,
+      sourcePluginInstanceKey?: string
+    ) => {
+      if (selectedRowKeyRef.current !== targetRow.selectionKey) return;
+      if (targetRow.runtimeOnly) {
+        showNotification(
+          t('accounts.runtime_only_reauth_unavailable', {
+            defaultValue: '运行时凭证暂不支持重新认证',
+          }),
+          'warning'
+        );
+        return;
+      }
+      const liveCatalogState = usePluginCatalogStore.getState();
+      const livePluginCatalog: PluginCatalogSelectorState = {
+        pluginsEnabled: liveCatalogState.pluginsEnabled,
+        plugins: liveCatalogState.plugins,
+        manifestsByPluginId: liveCatalogState.manifestsByPluginId,
+      };
+      const owningPluginTab = resolveAccountDetailPluginTabs(
+        livePluginCatalog,
+        {
+          provider: targetRow.provider,
+          quotaProvider: targetRow.quotaProvider,
+          quotaPluginId: targetRow.quotaPluginId,
+        },
+        activeLocaleRef.current,
+        apiBaseRef.current
+      ).find(
+        (item) =>
+          item.pluginId === sourcePluginId &&
+          (!sourcePluginInstanceKey ||
+            getPluginInstanceKey(item.plugin) === sourcePluginInstanceKey)
+      );
+      if (!owningPluginTab) return;
+      await handleReauthAccount(targetRow.raw, {
+        sourcePluginId,
+        sourcePluginInstanceKey:
+          sourcePluginInstanceKey ?? getPluginInstanceKey(owningPluginTab.plugin),
+        expectedSelectionKey: targetRow.selectionKey,
+      });
+    },
+    [handleReauthAccount, showNotification, t]
+  );
+
+  const handlePluginNotify = useCallback(
+    (tone: 'info' | 'success' | 'warning' | 'error', message: string) => {
+      showNotification(message, tone);
+    },
+    [showNotification]
+  );
+
   const selectedAccountSortOption = getAccountSortFieldOption(accountSort.key);
   const selectedAccountSortLabel = t(selectedAccountSortOption.labelKey);
   const selectedStatusFilterLabel =
@@ -11631,6 +12168,8 @@ export function AccountsPage() {
         value={providerFilter}
         onChange={setProviderFilter}
         resolvedTheme={resolvedTheme}
+        pluginCatalog={pluginCatalog}
+        apiBase={apiBase}
       />
       <section className={styles.toolbar}>
         <div className={styles.searchField}>
@@ -11757,7 +12296,7 @@ export function AccountsPage() {
       }, new Map<string, number>())
     )
       .sort((left, right) => right[1] - left[1])
-      .map(([provider, count]) => `${getProviderLabel(provider, t)} × ${count}`)
+      .map(([provider, count]) => `${getProviderLabel(provider, t, { pluginBrand: resolveProviderBrand(provider) })} × ${count}`)
       .join(', ');
     const deletePreviewNames = selectedFileNames.slice(0, 6);
     const moreItems: DropdownMenuItem[] = [
@@ -11949,7 +12488,7 @@ export function AccountsPage() {
         size="sm"
         iconOnly
         className={`${styles.accountIconButton} ${styles.accountIconButtonRefresh}`}
-        onClick={() => handleReauthAccount(row.raw)}
+        onClick={() => void handleReauthAccount(row.raw)}
         disabled={disableControls || row.runtimeOnly}
         title={t('accounts.recommend_action_reauth')}
         aria-label={t('accounts.recommend_action_reauth')}
@@ -12404,12 +12943,45 @@ export function AccountsPage() {
     const accountHistory = verifiedAccountHistoryByRowKey.get(row.selectionKey) ?? null;
     const liveQuotaWindows =
       quotaDisplayWindowsByRowKey.get(row.selectionKey) ?? buildQuotaDisplayWindows(row);
-    const quotaWindows =
-      liveQuotaWindows.length > 0 || isNativeQuotaProvider(row.provider)
-        ? liveQuotaWindows
-        : (effectiveQuotaWindowDefinitionsByRowKey.get(row.selectionKey) ?? []).map(
-            (definition) => definition.display
-          );
+    const effectiveDefinitions = effectiveQuotaWindowDefinitionsByRowKey.get(row.selectionKey);
+    const activeEffectiveDefinitions = effectiveDefinitions?.filter(
+      (definition) =>
+        definition.availability !== 'pending_absent' && definition.availability !== 'inactive'
+    );
+    const preferredDefinitions =
+      activeEffectiveDefinitions && activeEffectiveDefinitions.length > 0
+        ? activeEffectiveDefinitions
+        : effectiveDefinitions;
+    const quotaWindows = (() => {
+      if (!preferredDefinitions || preferredDefinitions.length === 0) {
+        return liveQuotaWindows;
+      }
+      const mergedByKey = new Map<string, AccountQuotaDisplayWindow>();
+      const consumedKeys = new Set<string>();
+      for (const definition of preferredDefinitions) {
+        const mergedWindow: AccountQuotaDisplayWindow = {
+          ...definition.display,
+          resetAtMs: definition.cycleEndMs ?? definition.display.resetAtMs,
+        };
+        mergedByKey.set(definition.display.key, mergedWindow);
+      }
+      const orderedWindows: AccountQuotaDisplayWindow[] = [];
+      for (const liveWindow of liveQuotaWindows) {
+        const mergedWindow = mergedByKey.get(liveWindow.key);
+        if (mergedWindow) {
+          orderedWindows.push(mergedWindow);
+          consumedKeys.add(liveWindow.key);
+        }
+      }
+      for (const definition of preferredDefinitions) {
+        if (consumedKeys.has(definition.display.key)) continue;
+        const mergedWindow = mergedByKey.get(definition.display.key);
+        if (mergedWindow) {
+          orderedWindows.push(mergedWindow);
+        }
+      }
+      return orderedWindows;
+    })();
     const quotaLifecycleBarOverride = getAccountQuotaLifecycleBarOverride(row.quota.status);
     const mainListWindows = selectAccountQuotaMainListWindows(
       row,
@@ -12461,7 +13033,8 @@ export function AccountsPage() {
         : codexResetCreditsCount;
     const hasResetCredits =
       hasCodexResetCredits || (row.provider === CLAUDE_CONFIG.type && (resetCreditsCount ?? 0) > 0);
-    const providerIcon = getAuthFileIcon(row.provider, resolvedTheme);
+    const providerBrand = resolveProviderBrand(row.provider);
+    const providerIcon = getAuthFileIcon(row.provider, resolvedTheme) ?? (providerBrand?.logoUrl || null);
     const siwcSupported = supportsSiwcBinding(row.raw);
     const siwcStatus = siwcSupported ? getSiwcBindingStatus(row.raw) : null;
     const siwcExpiresAt = siwcSupported ? readSiwcExpiresAtForDisplay(row.raw) : undefined;
@@ -13510,7 +14083,10 @@ export function AccountsPage() {
       );
     }
 
-    const providerIcon = getAuthFileIcon(selectedRow.provider, resolvedTheme);
+    const selectedProviderBrand = resolveProviderBrand(selectedRow.provider);
+    const providerIcon =
+      getAuthFileIcon(selectedRow.provider, resolvedTheme) ??
+      (selectedProviderBrand?.logoUrl || null);
     const visualSurface = providerIcon ? 'bare' : 'boxed';
     const valueRow =
       usageRows.find((row) => row.row?.selectionKey === selectedRow.selectionKey) ??
@@ -13521,7 +14097,7 @@ export function AccountsPage() {
     ).map((definition) => ({
       ...definition.display,
       providerWindowId: definition.providerWindowId,
-      resetAtMs: definition.cycleEndMs,
+      resetAtMs: definition.cycleEndMs ?? definition.display.resetAtMs,
       resetAccuracy:
         definition.boundaryAccuracy === 'exact'
           ? ('exact' as const)
@@ -13716,7 +14292,7 @@ export function AccountsPage() {
       modelRuleDiff.added.length > 0 ||
       modelRuleDiff.removed.length > 0 ||
       (configurationEditor.dirty && detailTab === 'models');
-    const detailTabs: DrawerTabItem<DetailTab>[] = [
+    const detailTabs: DrawerTabItem<AccountDetailActiveTab>[] = [
       {
         id: 'overview',
         label: t('accounts.detail_tab_overview'),
@@ -13750,9 +14326,47 @@ export function AccountsPage() {
         tabDomId: 'accounts-detail-tab-diagnostics',
         panelId: 'accounts-detail-tab-panel',
       },
+      ...selectedPluginTabs.map((pluginTab) => ({
+        id: pluginTab.fullTabId as AccountDetailActiveTab,
+        label: pluginTab.label,
+        panelId: 'accounts-detail-tab-panel',
+        testId: `accounts-detail-plugin-tab-${pluginTab.pluginId}-${pluginTab.tabId}`,
+      })),
     ];
 
     const renderActiveDetail = () => {
+      if (parsePluginDetailTabId(detailTab)) {
+        const matchedPluginTab = selectedPluginTabs.find((tab) => tab.fullTabId === detailTab);
+        if (matchedPluginTab) {
+          return (
+            <AccountPluginTab
+              key={`${matchedPluginTab.pluginId}:${matchedPluginTab.tabId}:${selectedRow.selectionKey}`}
+              tab={matchedPluginTab}
+              row={selectedRow}
+              apiBase={apiBase}
+              onRefreshAccount={handlePluginRefreshAccount}
+              onOpenNativeTab={(nextTab) =>
+                handlePluginOpenNativeTab(nextTab, matchedPluginTab.pluginId)
+              }
+              onStartReauth={(targetRow: AccountRow) =>
+                void handlePluginStartReauth(
+                  targetRow,
+                  matchedPluginTab.pluginId,
+                  getPluginInstanceKey(matchedPluginTab.plugin)
+                )
+              }
+              onNotify={handlePluginNotify}
+            />
+          );
+        }
+        if (pluginCatalogPending) {
+          return (
+            <div className={styles.loadingPanel} data-accounts-plugin-tab-pending="true">
+              <LoadingSpinner />
+            </div>
+          );
+        }
+      }
       if (detailTab === 'quota') {
         return (
           <AccountQuotaTab
@@ -13974,7 +14588,7 @@ export function AccountsPage() {
             title={getDisplayAccount(selectedRow)}
             titleText={selectedRow.accountLabel}
             metaItems={[
-              getProviderLabel(selectedRow.provider, t),
+              getProviderLabel(selectedRow.provider, t, { pluginBrand: selectedProviderBrand }),
               detailView.identity.planPresentation?.shortLabel ? (
                 <span key="plan" title={detailView.identity.planPresentation.fullLabel}>
                   {detailView.identity.planPresentation.shortLabel}
@@ -14082,7 +14696,7 @@ export function AccountsPage() {
                     <Button
                       variant="primary"
                       size="sm"
-                      onClick={() => handleReauthAccount(selectedRow.raw)}
+                      onClick={() => void handleReauthAccount(selectedRow.raw)}
                       disabled={disableControls || configurationSaving || selectedRow.runtimeOnly}
                     >
                       <IconShield size={15} />
@@ -14107,7 +14721,7 @@ export function AccountsPage() {
         <DrawerBodyShell
           dataAttributes={{ 'data-detail-tab': detailTab }}
           tabs={
-            <DrawerTabBar<DetailTab>
+            <DrawerTabBar<AccountDetailActiveTab>
               items={detailTabs}
               activeTab={detailTab}
               onChange={(nextTab) => void openAccountDetail(selectedRow, nextTab)}
@@ -14192,7 +14806,7 @@ export function AccountsPage() {
         data-oauth-preview-status={row.effectiveStatus}
       >
         <div className={styles.previewRowHeader}>
-          <strong>{getProviderLabel(row.provider, t)}</strong>
+          <strong>{getProviderLabel(row.provider, t, { pluginBrand: resolveProviderBrand(row.provider) })}</strong>
           <span className={styles.previewStatus}>
             {t(`accounts.oauth_preview_status_${row.effectiveStatus}`)}
           </span>

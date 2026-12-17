@@ -28,10 +28,21 @@ type Client struct {
 	timeout          time.Duration
 	subscribed       bool
 	poisoned         atomic.Bool
+	partialFrame     atomic.Bool
 	MaxEntryBytes    int64
 	MaxResponseBytes int64
 	MaxArrayElements int
 	MaxArrayDepth    int
+}
+
+// AtIdleBoundary reports whether the stream is not poisoned, did not stop
+// mid-frame, and has no unread buffered bytes awaiting framing. Callers must
+// invoke it from the single reader goroutine (not concurrently with Read*).
+func (c *Client) AtIdleBoundary() bool {
+	if c == nil || c.poisoned.Load() || c.partialFrame.Load() {
+		return false
+	}
+	return c.reader == nil || c.reader.Buffered() == 0
 }
 
 func (c *Client) maxEntryBytes() int64 {
@@ -63,6 +74,7 @@ func (c *Client) maxArrayDepth() int {
 }
 
 var ErrUnsupportedSubscribe = errors.New("RESP server does not support SUBSCRIBE")
+var ErrNonRESPProtocol = errors.New("non-RESP protocol response")
 
 // ErrUncertainPop marks a RESP Pop failure after the LPOP/RPOP command started
 // writing to the socket without a clean protocol error frame.
@@ -392,9 +404,22 @@ func (c *Client) Subscribe(channel string) error {
 	}
 	value, err := c.readValueMode(false)
 	if err != nil {
+		var replyErr *ErrorReply
+		if errors.As(err, &replyErr) {
+			lower := strings.ToLower(replyErr.Message)
+			if strings.Contains(lower, "unknown command") ||
+				strings.Contains(lower, "unsupported") ||
+				strings.Contains(lower, "disabled") ||
+				strings.Contains(lower, "not enabled") ||
+				strings.Contains(lower, "home mode") {
+				return fmt.Errorf("%w: %w", ErrUnsupportedSubscribe, err)
+			}
+		}
 		lower := strings.ToLower(err.Error())
-		if strings.Contains(lower, "unknown command") || strings.Contains(lower, "unsupported") {
-			return ErrUnsupportedSubscribe
+		if strings.Contains(lower, "unknown command") ||
+			strings.Contains(lower, "unsupported") ||
+			strings.Contains(lower, "home mode") {
+			return fmt.Errorf("%w: %w", ErrUnsupportedSubscribe, err)
 		}
 		return err
 	}
@@ -412,19 +437,28 @@ func (c *Client) Subscribe(channel string) error {
 }
 
 func (c *Client) ReadMessage() (string, string, error) {
+	channel, payload, _, err := c.readMessage(false)
+	return channel, payload, err
+}
+
+func (c *Client) ReadMessageOrPong() (string, string, bool, error) {
+	return c.readMessage(true)
+}
+
+func (c *Client) readMessage(returnPong bool) (string, string, bool, error) {
 	if c == nil || c.conn == nil {
-		return "", "", errors.New("RESP client is closed")
+		return "", "", false, errors.New("RESP client is closed")
 	}
 	if c.poisoned.Load() {
-		return "", "", ErrStreamPoisoned
+		return "", "", false, ErrStreamPoisoned
 	}
 	if !c.subscribed {
-		return "", "", errors.New("RESP client is not in subscribe mode")
+		return "", "", false, errors.New("RESP client is not in subscribe mode")
 	}
 	for {
 		value, err := c.readValueMode(true)
 		if err != nil {
-			return "", "", err
+			return "", "", false, err
 		}
 		switch frame := value.(type) {
 		case []any:
@@ -435,23 +469,31 @@ func (c *Client) ReadMessage() (string, string, error) {
 			switch strings.ToLower(kind) {
 			case "message":
 				if len(frame) < 3 {
-					return "", "", fmt.Errorf("invalid message frame: %v", frame)
+					return "", "", false, fmt.Errorf("invalid message frame: %v", frame)
 				}
 				channel, _ := frame[1].(string)
 				payload, _ := frame[2].(string)
-				return channel, payload, nil
-			case "subscribe", "unsubscribe", "pong":
+				return channel, payload, false, nil
+			case "pong":
+				if returnPong {
+					return "", "", true, nil
+				}
+				continue
+			case "subscribe", "unsubscribe":
 				continue
 			default:
-				return "", "", fmt.Errorf("unsupported subscribe frame: %v", frame)
+				return "", "", false, fmt.Errorf("unsupported subscribe frame: %v", frame)
 			}
 		case string:
 			if strings.EqualFold(frame, "PONG") {
+				if returnPong {
+					return "", "", true, nil
+				}
 				continue
 			}
-			return "", "", fmt.Errorf("unexpected RESP value: %q", frame)
+			return "", "", false, fmt.Errorf("unexpected RESP value: %q", frame)
 		default:
-			return "", "", fmt.Errorf("unexpected RESP frame type: %T", frame)
+			return "", "", false, fmt.Errorf("unexpected RESP frame type: %T", frame)
 		}
 	}
 }
@@ -511,18 +553,29 @@ func (c *Client) readValueMode(allowIdleTimeout bool) (any, error) {
 	consumed := false
 	value, err := c.readValueBounded(&remaining, &remainingElements, 0, &consumed)
 	if err == nil {
+		c.partialFrame.Store(false)
 		return value, nil
 	}
 	var replyErr *ErrorReply
 	if errors.As(err, &replyErr) {
+		c.partialFrame.Store(false)
 		return nil, err
 	}
-	if allowIdleTimeout && !consumed && isNetTimeout(err) {
+	idleBoundary := !consumed && (c.reader == nil || c.reader.Buffered() == 0)
+	closedErr := errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe)
+	if allowIdleTimeout && idleBoundary && (isNetTimeout(err) || closedErr) {
+		c.partialFrame.Store(false)
 		return nil, err
+	}
+	if !idleBoundary {
+		c.partialFrame.Store(true)
 	}
 	c.poison()
 	if isNetTimeout(err) {
 		return nil, fmt.Errorf("%w: read timeout: %v", ErrStreamPoisoned, err)
+	}
+	if closedErr {
+		return nil, fmt.Errorf("%w: %v", ErrStreamPoisoned, err)
 	}
 	return nil, fmt.Errorf("%w: %w", ErrStreamPoisoned, err)
 }
@@ -570,6 +623,9 @@ func (c *Client) readValueBounded(remaining *int64, remainingElements *int, dept
 		}
 		return nil, nil
 	default:
+		if depth == 0 {
+			return nil, fmt.Errorf("%w: unsupported RESP prefix %q", ErrNonRESPProtocol, prefix)
+		}
 		return nil, fmt.Errorf("unsupported RESP prefix %q", prefix)
 	}
 }

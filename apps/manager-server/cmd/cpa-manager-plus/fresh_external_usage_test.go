@@ -34,6 +34,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeys"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/legacypreflight"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/testutil"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
 )
 
@@ -61,6 +62,7 @@ type externalUsageCPA struct {
 	version     atomic.Value
 	alsoAccept  atomic.Value
 	onQueueRead atomic.Value
+	configured  atomic.Value
 	server      *httptest.Server
 }
 
@@ -70,6 +72,7 @@ func newExternalUsageCPA(t *testing.T, management string) *externalUsageCPA {
 	f.management.Store(management)
 	f.alsoAccept.Store("")
 	f.version.Store("v8.0.13")
+	f.configured.Store(`{"usage-statistics-enabled":true,"redis-usage-queue-retention-seconds":60}`)
 	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.requests.Add(1)
 		if r.URL.Path == "/v1/models" {
@@ -107,7 +110,7 @@ func newExternalUsageCPA(t *testing.T, management string) *externalUsageCPA {
 		switch r.URL.Path {
 		case "/v0/management/config":
 			w.Header().Set("X-CPA-Version", f.version.Load().(string))
-			_, _ = w.Write([]byte(`{}`))
+			_, _ = w.Write([]byte(f.configured.Load().(string)))
 		case "/v0/management/usage-statistics-enabled":
 			if r.Method == http.MethodPut {
 				f.statWrites.Add(1)
@@ -223,6 +226,115 @@ func newExternalUsageHarness(t *testing.T) *externalUsageHarness {
 		t.Fatal(err)
 	}
 	protected, err := opened.Protector.ProtectString(externalAuthorityManagement)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op := opened.Record.Operation
+	if _, err = app.store.Update(hostCtx, op.Identity, op.Revision, func(r *freshstore.Record) error {
+		r.Operation.Routing.OperationID = op.Identity.OperationID
+		r.Operation.Routing.Revision = 1
+		r.Operation.Routing.Target = "/cpamp-admin"
+		r.Operation.Routing.Stage = bootstrap.PrefixCommitted
+		r.Operation.Routing.Committed = true
+		r.Operation.Strategy = bootstrap.FreshStrategyCheckpoint{
+			Strategy: bootstrap.ConnectExternal, Stage: "committed",
+			TargetIdentity: freshkeyapply.ExternalIdentity(normalized), TargetGeneration: 1,
+		}
+		r.Operation.ProductComplete = true
+		r.Connection = &model.ManagerCPAConnectionConfig{CPABaseURL: normalized, ManagementKey: protected}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	app.externalSource = externalInstallSource(app.store, opened.Protector)
+	app.keyApply = freshkeyapply.NewExternal(app.keyRepo, app.keys, app.externalSource)
+	return &externalUsageHarness{app: app, cpa: fake, db: opened.DB}
+}
+
+func newExternalUsageHarnessWithCPA(t *testing.T, fake *externalUsageCPA, collectorMode string) *externalUsageHarness {
+	t.Helper()
+	hostCtx, stopHost := context.WithCancel(t.Context())
+	paths := legacypreflight.DefaultPaths(filepath.Join(t.TempDir(), "manager.sqlite"))
+	paths.Config = filepath.Join(filepath.Dir(paths.Database), "config.json")
+	opened, err := fresh.Open(hostCtx, paths, fresh.OpenOptions{Initialize: true, AdminKey: strategyTestAdmin})
+	if err != nil {
+		stopHost()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		stopHost()
+		_ = opened.Close()
+	})
+	app := newFreshApplication(opened, config.Config{CollectorMode: collectorMode}, nil)
+	app.runCtx = hostCtx
+
+	normalized, err := cpa.NormalizeV8BaseURL(fake.server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	protected, err := opened.Protector.ProtectString(externalAuthorityManagement)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op := opened.Record.Operation
+	if _, err = app.store.Update(hostCtx, op.Identity, op.Revision, func(r *freshstore.Record) error {
+		r.Operation.Routing.OperationID = op.Identity.OperationID
+		r.Operation.Routing.Revision = 1
+		r.Operation.Routing.Target = "/cpamp-admin"
+		r.Operation.Routing.Stage = bootstrap.PrefixCommitted
+		r.Operation.Routing.Committed = true
+		r.Operation.Strategy = bootstrap.FreshStrategyCheckpoint{
+			Strategy: bootstrap.ConnectExternal, Stage: "committed",
+			TargetIdentity: freshkeyapply.ExternalIdentity(normalized), TargetGeneration: 1,
+		}
+		r.Operation.ProductComplete = true
+		r.Connection = &model.ManagerCPAConnectionConfig{CPABaseURL: normalized, ManagementKey: protected}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	app.externalSource = externalInstallSource(app.store, opened.Protector)
+	app.keyApply = freshkeyapply.NewExternal(app.keyRepo, app.keys, app.externalSource)
+	return &externalUsageHarness{app: app, cpa: fake, db: opened.DB}
+}
+
+// newExternalUsageHarnessWithPopHook wires the fake CPA behind a MockRESPServer
+// whose LPOP/RPOP allows per-test pre-pop fault injection while preserving the
+// fake's own HTTP management/configuration handler.
+func newExternalUsageHarnessWithPopHook(t *testing.T, fake *externalUsageCPA, collectorMode string, beforePop func(command, queue string, count int) (string, bool)) *externalUsageHarness {
+	t.Helper()
+	fake.enabled.Store(true)
+	fake.mu.Lock()
+	handler := fake.server.Config.Handler
+	management := fake.management.Load().(string)
+	fake.mu.Unlock()
+	stringKey := management
+	// The fake's server is still used for HTTP management via a bridge handler;
+	// RESP is served by MockRESPServer on a separate port pointing to the same
+	// management key.
+	srv := testutil.NewDualProtoCPAServer(t, handler, testutil.MockRESPOptions{
+		CheckAuthFunc: func(key string) bool { return key == stringKey },
+		BeforePop:     beforePop,
+	})
+	hostCtx, stopHost := context.WithCancel(t.Context())
+	paths := legacypreflight.DefaultPaths(filepath.Join(t.TempDir(), "manager.sqlite"))
+	paths.Config = filepath.Join(filepath.Dir(paths.Database), "config.json")
+	opened, err := fresh.Open(hostCtx, paths, fresh.OpenOptions{Initialize: true, AdminKey: strategyTestAdmin})
+	if err != nil {
+		stopHost()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		stopHost()
+		_ = opened.Close()
+	})
+	app := newFreshApplication(opened, config.Config{CollectorMode: collectorMode}, nil)
+	app.runCtx = hostCtx
+	normalized, err := cpa.NormalizeV8BaseURL(srv.URL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	protected, err := opened.Protector.ProtectString(stringKey)
 	if err != nil {
 		t.Fatal(err)
 	}

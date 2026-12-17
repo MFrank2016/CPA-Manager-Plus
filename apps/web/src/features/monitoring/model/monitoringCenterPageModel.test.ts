@@ -38,6 +38,7 @@ import {
   buildAccountOptions,
   buildAccountOverviewColumns,
   buildPrimarySummaryCards,
+  getAccountQuotaProviderLabel,
   buildAccountQuotaEntryFromProviderState,
   buildCachedAccountQuotaEntry,
   buildApiKeyOptionsFromRows,
@@ -2396,5 +2397,67 @@ describe('monitoringCenterPageModel pricing unavailability', () => {
     const columns = buildAccountOverviewColumns(t, true);
     const costColumn = columns.find((col) => col.key === 'estimated-cost');
     expect(costColumn?.sortKey).toBeUndefined();
+  });
+});
+
+describe('monitoringCenterPageModel plugin provider label resolution', () => {
+  it('resolves localized plugin display name for generic providers while keeping fallback and built-in precedence', () => {
+    const pluginCatalog = {
+      pluginsEnabled: true,
+      plugins: [
+        {
+          id: 'acme-plugin',
+          path: 'plugins/acme',
+          configured: true,
+          registered: true,
+          enabled: true,
+          effectiveEnabled: true,
+          supportsOAuth: false,
+          logo: '',
+          configFields: [],
+          menus: [],
+          metadata: null,
+          quotaProvider: 'acme-ai',
+        },
+      ],
+      manifestsByPluginId: {
+        'acme-plugin': {
+          schemaVersion: 1 as const,
+          providers: {
+            'acme-ai': {
+              locales: {
+                en: { name: 'Acme Cloud AI' },
+                'zh-CN': { name: 'Acme 云端 AI' },
+              },
+            },
+          },
+        },
+      },
+    };
+
+    expect(
+      getAccountQuotaProviderLabel('generic', t, 'acme-ai', {
+        pluginCatalog,
+        locale: 'en',
+      })
+    ).toBe('Acme Cloud AI');
+
+    expect(
+      getAccountQuotaProviderLabel('generic', t, 'acme-ai', {
+        pluginCatalog,
+        locale: 'zh-CN',
+      })
+    ).toBe('Acme 云端 AI');
+
+    expect(
+      getAccountQuotaProviderLabel('generic', t, 'unknown-provider', {
+        pluginCatalog,
+        locale: 'en',
+      })
+    ).toBe('unknown-provider');
+
+    expect(getAccountQuotaProviderLabel('codex', t, 'acme-ai', { pluginCatalog })).toBe(
+      'Codex Quota'
+    );
   });
 });
