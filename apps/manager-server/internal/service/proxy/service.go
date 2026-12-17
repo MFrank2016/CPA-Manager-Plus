@@ -264,6 +264,12 @@ func (s *Service) ProxyManagement(w http.ResponseWriter, r *http.Request, writeE
 		rejectNonCanonicalRequest(w, writeError, errNonCanonicalProxyRequestPath)
 		return
 	}
+	if isCPAV8ManagementSubtree(r.URL.Path) {
+		s.ProxyV8Management(w, r, writeError, func(rw http.ResponseWriter) {
+			writeError(rw, http.StatusMethodNotAllowed, errors.New("method not allowed"))
+		})
+		return
+	}
 	if IsCPAPluginManagementPath(r.URL.Path) {
 		s.ProxyPluginManagement(w, r, writeError)
 		return
@@ -1049,7 +1055,7 @@ func (s *Service) prepareAuthFileStatusMutation(
 		return authFileOwnershipMutation{}, err
 	}
 	forwardSelector := target.Selector
-	if strings.TrimRight(r.URL.Path, "/") == "/v0/management/auth-files" {
+	if trimmed := strings.TrimRight(r.URL.Path, "/"); trimmed == "/v0/management/auth-files" || trimmed == cpaV8CredentialsPath {
 		forwardSelector = mutation.statusMutation.selector
 	}
 	if err := rewriteAuthFileStatusMutationRequest(r, target, forwardSelector); err != nil {
@@ -1343,10 +1349,13 @@ func inspectAuthFileOwnershipMutation(r *http.Request) (authFileOwnershipMutatio
 	}
 	if path != "/v0/management/auth-files" &&
 		path != "/v0/management/auth-files/status" &&
-		path != "/v0/management/auth-files/fields" {
+		path != "/v0/management/auth-files/fields" &&
+		path != cpaV8CredentialsPath &&
+		path != cpaV8CredentialsStatusPath &&
+		path != cpaV8CredentialsFieldsPath {
 		return authFileOwnershipMutation{}, nil
 	}
-	if path == "/v0/management/auth-files/fields" {
+	if path == "/v0/management/auth-files/fields" || path == cpaV8CredentialsFieldsPath {
 		if r.Method != http.MethodPatch {
 			return authFileOwnershipMutation{}, nil
 		}
@@ -1361,7 +1370,7 @@ func inspectAuthFileOwnershipMutation(r *http.Request) (authFileOwnershipMutatio
 		if hasUnsupportedContentEncoding(r.Header) {
 			return authFileOwnershipMutation{}, errUnsupportedContentEncoding
 		}
-		return readJSONAuthFileOwnershipMutation(r, path == "/v0/management/auth-files/status")
+		return readJSONAuthFileOwnershipMutation(r, path == "/v0/management/auth-files/status" || path == cpaV8CredentialsStatusPath)
 	case http.MethodDelete:
 		if hasUnsupportedContentEncoding(r.Header) {
 			return authFileOwnershipMutation{}, errUnsupportedContentEncoding
@@ -2873,25 +2882,7 @@ func isCPAV8PluginRoutesSubtree(requestPath string) bool {
 // /models/refresh/*, /credentials/*, /oauth/*, /plugins/*) without matching a
 // whitelisted endpoint.
 func IsUnexposedCPAV8ManagementSubtreePath(requestPath string) bool {
-	if isCPAV8APIKeysSubtree(requestPath) && !IsCPAV8APIKeysConfigPath(requestPath) {
-		return true
-	}
-	if strings.HasPrefix(requestPath, cpaV8ModelsRefreshPath+"/") {
-		return true
-	}
-	if isCPAV8CredentialsSubtree(requestPath) && !IsCPAV8CredentialsPath(requestPath) {
-		return true
-	}
-	if isCPAV8OAuthSubtree(requestPath) && !IsCPAV8OAuthPath(requestPath) {
-		return true
-	}
-	if isCPAV8PluginsSubtree(requestPath) && !IsCPAV8PluginQuotaPath(requestPath) {
-		return true
-	}
-	if isCPAV8PluginRoutesSubtree(requestPath) && !IsCPAV8PluginRoutePath(requestPath) {
-		return true
-	}
-	return false
+	return isCPAV8ManagementSubtree(requestPath) && !IsCPAV8ManagementPath(requestPath)
 }
 // IsCanonicalV8APIKeysConfigRequest reports whether r is the one shape of the v8
 // API-key subtree this proxy forwards.

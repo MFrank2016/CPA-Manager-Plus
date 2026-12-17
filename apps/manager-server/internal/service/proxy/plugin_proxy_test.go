@@ -421,3 +421,60 @@ func TestPluginResourceRejectsMultiValuedLocationHeaders(t *testing.T) {
 		t.Fatalf("multi-valued Location leaked: %v", got)
 	}
 }
+
+func TestV8PluginMutationInvalidatesPluginRouteCache(t *testing.T) {
+	for _, tc := range []struct {
+		method string
+		path   string
+		want   bool
+	}{
+		{http.MethodDelete, "/v8/management/plugins/workbuddy", true},
+		{http.MethodPost, "/v8/management/plugins/store/workbuddy/install", true},
+		{http.MethodPut, "/v8/management/config/plugins/configs/workbuddy", true},
+		{http.MethodPatch, "/v8/management/config/plugins/configs/workbuddy", true},
+		{http.MethodDelete, "/v8/management/config/plugins/configs/workbuddy", true},
+		{http.MethodPut, "/v8/management/config.yaml", true},
+		{http.MethodPut, "/v8/management/config", true},
+		{http.MethodGet, "/v8/management/plugins", false},
+		{http.MethodGet, "/v8/management/plugins/store", false},
+		{http.MethodGet, "/v8/management/config/plugins/configs/workbuddy", false},
+	} {
+		if got := isPluginRouteMutationRequest(tc.method, tc.path); got != tc.want {
+			t.Fatalf("isPluginRouteMutationRequest(%s, %q) = %v, want %v", tc.method, tc.path, got, tc.want)
+		}
+	}
+
+	var routeListFetches int
+	fixture := newPluginProxyFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v8/management/plugins" {
+			routeListFetches++
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"plugins_enabled":true,"plugins":[{"id":"workbuddy","registered":true,"effective_enabled":true,"management_routes":[{"method":"GET","path":"/v0/management/workbuddy/status"}]}]}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	})
+
+	// Prime plugin management route cache.
+	primeRec := httptest.NewRecorder()
+	fixture.service.ProxyPluginManagement(primeRec, httptest.NewRequest(http.MethodGet, "/v0/management/workbuddy/status", nil), writeProxyError)
+	if primeRec.Code != http.StatusOK || routeListFetches != 1 {
+		t.Fatalf("prime route status=%d fetches=%d", primeRec.Code, routeListFetches)
+	}
+
+	// Install via v8 store must invalidate the cached plugin routes immediately.
+	installRec := httptest.NewRecorder()
+	fixture.service.ProxyV8Management(installRec, httptest.NewRequest(http.MethodPost, "/v8/management/plugins/store/workbuddy/install", strings.NewReader(`{}`)), writeProxyError, func(w http.ResponseWriter) {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	})
+	if installRec.Code != http.StatusOK {
+		t.Fatalf("POST /v8/management/plugins/store/workbuddy/install status=%d body=%s", installRec.Code, installRec.Body.String())
+	}
+
+	afterRec := httptest.NewRecorder()
+	fixture.service.ProxyPluginManagement(afterRec, httptest.NewRequest(http.MethodGet, "/v0/management/workbuddy/status", nil), writeProxyError)
+	if afterRec.Code != http.StatusOK || routeListFetches != 2 {
+		t.Fatalf("expected cache refresh after v8 plugin install: status=%d fetches=%d", afterRec.Code, routeListFetches)
+	}
+}

@@ -250,6 +250,8 @@ func isPluginRouteMutationRequest(method, requestPath string) bool {
 		cleaned == "/v0/management/reload" ||
 		cleaned == "/v8/management/plugins" ||
 		strings.HasPrefix(cleaned, "/v8/management/plugins/") ||
+		cleaned == cpaV8ConfigPluginsConfigsPrefix ||
+		strings.HasPrefix(cleaned, cpaV8ConfigPluginsConfigsPrefix+"/") ||
 		cleaned == "/v8/management/config" ||
 		cleaned == "/v8/management/config.yaml"
 }

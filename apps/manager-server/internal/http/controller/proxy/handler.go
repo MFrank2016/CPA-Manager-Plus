@@ -172,6 +172,26 @@ func (h *Handler) V8PluginRoute(w http.ResponseWriter, r *http.Request) {
 	h.App.ProxyService.ProxyV8PluginRoute(w, r, response.Error, response.MethodNotAllowed)
 }
 
+// V8Management forwards explicitly whitelisted canonical CPA v8 management
+// endpoints for verified admins only, substituting the saved CPA management
+// key upstream and enforcing single-writer fences.
+func (h *Handler) V8Management(w http.ResponseWriter, r *http.Request) {
+	if !proxysvc.IsCanonicalV8ManagementRequest(r) {
+		rejectNonCanonical(w)
+		return
+	}
+	ok, err := h.App.AdminAuthService.VerifyHeader(r.Context(), r.Header.Get("Authorization"))
+	if err != nil {
+		response.Error(w, http.StatusInternalServerError, err)
+		return
+	}
+	if !ok {
+		response.Error(w, http.StatusUnauthorized, errors.New("invalid admin key"))
+		return
+	}
+	h.App.ProxyService.ProxyV8Management(w, r, response.Error, response.MethodNotAllowed)
+}
+
 func (h *Handler) CPAResource(w http.ResponseWriter, r *http.Request) {
 	if !proxysvc.IsCanonicalProxyRequest(r) || !proxysvc.IsCPAPluginResourcePath(r.URL.Path) {
 		rejectNonCanonical(w)
