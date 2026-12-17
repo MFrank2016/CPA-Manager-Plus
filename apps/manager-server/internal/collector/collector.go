@@ -8,10 +8,12 @@ import (
 	"errors"
 	"io"
 	"log"
+	"math"
 	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -4050,23 +4052,250 @@ const (
 	usageControlNone usageControlPayload = iota
 	usageControlSupportRefresh
 	usageControlRefresh
+	usageControlStateOnly
 )
 
+var topLevelUsageTokenKeys = []string{
+	"input_tokens",
+	"inputTokens",
+	"prompt_tokens",
+	"promptTokens",
+	"output_tokens",
+	"outputTokens",
+	"completion_tokens",
+	"completionTokens",
+	"reasoning_tokens",
+	"reasoningTokens",
+	"cached_tokens",
+	"cachedTokens",
+	"cache_tokens",
+	"cacheTokens",
+	"cache_read_tokens",
+	"cacheReadTokens",
+	"cache_read_input_tokens",
+	"cacheReadInputTokens",
+	"cache_creation_tokens",
+	"cacheCreationTokens",
+	"cache_creation_input_tokens",
+	"cacheCreationInputTokens",
+	"cache_write_tokens",
+	"cacheWriteTokens",
+	"cache_write_input_tokens",
+	"cacheWriteInputTokens",
+	"total_tokens",
+	"totalTokens",
+	"total",
+	"cache_creation_5m_tokens",
+	"cache_creation_30m_tokens",
+	"cache_creation_1h_tokens",
+	"cache_creation_12h_tokens",
+	"text_input_tokens",
+	"image_input_tokens",
+	"audio_input_tokens",
+	"video_input_tokens",
+	"file_input_tokens",
+	"cached_text_tokens",
+	"cached_image_tokens",
+	"cached_audio_tokens",
+	"text_output_tokens",
+	"image_output_tokens",
+	"audio_output_tokens",
+	"accepted_prediction_tokens",
+	"rejected_prediction_tokens",
+}
+
+var nestedUsageContainerKeys = []string{
+	"tokens",
+	"usage",
+	"token_breakdown",
+	"tokenBreakdown",
+	"web_search_requests",
+	"webSearchRequests",
+	"image_count",
+	"imageCount",
+	"cache_details",
+	"cacheDetails",
+	"requested_image_details",
+	"requestedImageDetails",
+	"image_details",
+	"imageDetails",
+	"media_counts",
+	"mediaCounts",
+	"tool_usage_details",
+	"toolUsageDetails",
+	"cost_details",
+	"costDetails",
+}
+
 func classifyUsageControlPayload(payload string) usageControlPayload {
+	if !strings.Contains(payload, "refresh") && !strings.Contains(payload, "state_only") {
+		return usageControlNone
+	}
 	var record map[string]bool
-	if err := json.Unmarshal([]byte(payload), &record); err != nil {
+	if err := json.Unmarshal([]byte(payload), &record); err == nil {
+		if len(record) != 1 {
+			return usageControlNone
+		}
+		if record["refresh"] {
+			return usageControlRefresh
+		}
+		if record["support_refresh"] {
+			return usageControlSupportRefresh
+		}
+		if record["state_only"] {
+			return usageControlStateOnly
+		}
 		return usageControlNone
 	}
-	if len(record) != 1 {
-		return usageControlNone
-	}
-	if record["refresh"] {
-		return usageControlRefresh
-	}
-	if record["support_refresh"] {
-		return usageControlSupportRefresh
+	if isStateOnlyFailureControlPayload(payload) {
+		return usageControlStateOnly
 	}
 	return usageControlNone
+}
+
+// isStateOnlyFailureControlPayload recognizes CPA v8.1.29+ fail.state_only=true
+// health/cooldown notifications enqueued via EnqueueForHome. It stays
+// conservative so malformed payloads still dead-letter and any record carrying
+// real usage volume (or marked non-failed) continues into usage normalization.
+func isStateOnlyFailureControlPayload(payload string) bool {
+	if !strings.Contains(payload, "state_only") {
+		return false
+	}
+	var record map[string]any
+	if err := json.Unmarshal([]byte(payload), &record); err != nil || len(record) == 0 {
+		return false
+	}
+	fail, ok := record["fail"].(map[string]any)
+	if !ok {
+		return false
+	}
+	stateOnly, ok := fail["state_only"].(bool)
+	if !ok || !stateOnly {
+		return false
+	}
+	if payloadExplicitlySucceeded(record) {
+		return false
+	}
+	return !usagePayloadHasRecordedUsage(record)
+}
+
+func payloadExplicitlySucceeded(record map[string]any) bool {
+	for _, key := range []string{"failed", "is_failed", "isFailed"} {
+		if value, ok := record[key].(bool); ok {
+			return !value
+		}
+	}
+	for _, key := range []string{"success", "ok"} {
+		if value, ok := record[key].(bool); ok {
+			return value
+		}
+	}
+	for _, key := range []string{"status", "status_code", "statusCode", "http_status", "httpStatus"} {
+		if raw, ok := record[key]; ok {
+			if status, okNum := parseUsageStatusCode(raw); okNum && status > 0 && status < http.StatusBadRequest {
+				if record["error"] == nil && record["error_message"] == nil && record["errorMessage"] == nil {
+					return true
+				}
+			}
+			break
+		}
+	}
+	return false
+}
+
+func parseUsageStatusCode(raw any) (int64, bool) {
+	switch value := raw.(type) {
+	case float64:
+		if math.IsNaN(value) || math.IsInf(value, 0) {
+			return 0, false
+		}
+		return int64(value), true
+	case json.Number:
+		if n, err := value.Int64(); err == nil {
+			return n, true
+		}
+		return 0, false
+	case string:
+		if n, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64); err == nil {
+			return n, true
+		}
+		return 0, false
+	default:
+		return 0, false
+	}
+}
+
+func usagePayloadHasRecordedUsage(record map[string]any) bool {
+	for _, key := range topLevelUsageTokenKeys {
+		if valueHasPositiveUsageNumber(record[key]) {
+			return true
+		}
+	}
+	for _, key := range nestedUsageContainerKeys {
+		if raw, exists := record[key]; exists && anyHasPositiveUsageNumber(raw) {
+			return true
+		}
+	}
+	for _, key := range []string{"iterations", "measurements"} {
+		if items, ok := record[key].([]any); ok && len(items) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func anyHasPositiveUsageNumber(raw any) bool {
+	switch value := raw.(type) {
+	case map[string]any:
+		for key, item := range value {
+			switch key {
+			case "schema_version", "schemaVersion", "accounting_version", "accountingVersion":
+				continue
+			}
+			if anyHasPositiveUsageNumber(item) {
+				return true
+			}
+		}
+		return false
+	case []any:
+		for _, item := range value {
+			if anyHasPositiveUsageNumber(item) {
+				return true
+			}
+		}
+		return false
+	default:
+		return valueHasPositiveUsageNumber(raw)
+	}
+}
+
+func valueHasPositiveUsageNumber(raw any) bool {
+	switch value := raw.(type) {
+	case float64:
+		return !math.IsNaN(value) && !math.IsInf(value, 0) && value > 0
+	case json.Number:
+		if n, err := value.Int64(); err == nil {
+			return n > 0
+		}
+		if f, err := value.Float64(); err == nil {
+			return !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0
+		}
+		return false
+	case string:
+		trimmed := strings.TrimSpace(value)
+		if trimmed == "" {
+			return false
+		}
+		if n, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+			return n > 0
+		}
+		if f, err := strconv.ParseFloat(trimmed, 64); err == nil {
+			return !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0
+		}
+		return false
+	default:
+		return false
+	}
 }
 
 func insertedEvents(events []usage.Event, insertedHashes []string) []usage.Event {
