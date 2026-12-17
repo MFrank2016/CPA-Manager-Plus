@@ -195,6 +195,7 @@ type freshApplication struct {
 	runtimeExternal    *runtimeservice.ExternalClient
 	embeddedModeLock   sync.Mutex
 	embeddedExecution  freshEmbeddedExecutionGate
+	embeddedReconciler atomic.Pointer[runtimeservice.Reconciler]
 	desiredState       runtimeservice.DesiredStateStore
 	runtimeSettings    setting.Repository
 	runtimeJournal     *freshRuntimeJournal
@@ -1932,6 +1933,7 @@ func serveExistingFresh(ctx context.Context, cfg config.Config, paths sqliterepo
 	workerCtx := app.lifecycleContext(ctx)
 	app.runCtx = workerCtx
 	op := app.prepareCompletedStartup(workerCtx, opened.Record.Operation)
+	h.SetTrialReadiness(app.trialReadiness)
 	h.SetFreshHandler(app)
 	if app.runtime != nil && app.embeddedDesiredStateInner() != nil {
 		app.launchBackground(func() {
