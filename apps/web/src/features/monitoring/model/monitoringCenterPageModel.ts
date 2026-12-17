@@ -1,4 +1,11 @@
 import type { TFunction } from 'i18next';
+import i18n from '@/i18n';
+import {
+  resolvePluginProviderBrand,
+  usePluginCatalogStore,
+  type PluginCatalogSelectorState,
+} from '@/stores/usePluginCatalogStore';
+import { isReservedBuiltInProvider } from '@/utils/providerKeys';
 import type {
   AntigravityQuotaGroup,
   AntigravityQuotaState,
@@ -1469,10 +1476,17 @@ const buildGenericAccountQuotaWindows = (
   }));
 };
 
+export interface AccountQuotaProviderLabelOptions {
+  pluginCatalog?: PluginCatalogSelectorState | null;
+  locale?: string;
+  apiBase?: string;
+}
+
 export const getAccountQuotaProviderLabel = (
   provider: MonitoringAccountQuotaProvider,
   t: TFunction,
-  quotaProvider?: string
+  quotaProvider?: string,
+  options?: AccountQuotaProviderLabelOptions
 ) => {
   switch (provider) {
     case 'antigravity':
@@ -1483,8 +1497,22 @@ export const getAccountQuotaProviderLabel = (
       return t('kimi_quota.title');
     case 'xai':
       return t('xai_quota.title');
-    case 'generic':
-      return quotaProvider?.trim() || t('accounts.col_quota');
+    case 'generic': {
+      const trimmedProvider = quotaProvider?.trim() ?? '';
+      if (trimmedProvider && !isReservedBuiltInProvider(trimmedProvider)) {
+        const catalog = options?.pluginCatalog ?? usePluginCatalogStore.getState();
+        const locale = options?.locale ?? i18n.resolvedLanguage ?? i18n.language ?? 'en';
+        const brand = resolvePluginProviderBrand(
+          catalog,
+          trimmedProvider,
+          'light',
+          locale,
+          options?.apiBase ?? ''
+        );
+        if (brand?.displayName) return brand.displayName;
+      }
+      return trimmedProvider || t('accounts.col_quota');
+    }
     case 'codex':
     default:
       return t('codex_quota.title');

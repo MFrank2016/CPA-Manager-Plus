@@ -118,9 +118,16 @@ const V8_DYNAMIC_PATH_MATCHERS: ReadonlyArray<{
   },
 ];
 
+const PLUGIN_EXTENSION_MANIFEST_PATH_PATTERN =
+  /^\/plugin-routes\/([^/]+)\/cpamp-ext\/([^/]+)\/manifest$/;
+
 const isAllowedV8ManagementPath = (path: string): boolean => {
   if (Object.prototype.hasOwnProperty.call(ALLOWED_V8_MANAGEMENT_PATHS, path)) {
     return true;
+  }
+  const manifestMatch = PLUGIN_EXTENSION_MANIFEST_PATH_PATTERN.exec(path);
+  if (manifestMatch) {
+    return isValidPluginIdSegment(manifestMatch[1]) && manifestMatch[1] === manifestMatch[2];
   }
   return V8_DYNAMIC_PATH_MATCHERS.some(({ pattern, validate }) => {
     const match = pattern.exec(path);

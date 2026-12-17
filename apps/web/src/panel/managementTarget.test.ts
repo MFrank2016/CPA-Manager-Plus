@@ -152,6 +152,8 @@ describe('Panel Lite CPA transport boundary', () => {
     '/server/latest-version',
     '/requests/api-call',
     '/models/refresh',
+    '/plugin-routes/workbuddy/cpamp-ext/workbuddy/manifest',
+    '/plugin-routes/A1.b_2-c/cpamp-ext/A1.b_2-c/manifest',
   ])('permits allowlisted CPA v8 management path %s on standalone and Full Web bases', (resource) => {
     expect(() =>
       assertPanelManagementTarget('http://cpa:8317/v8/management', resource)
@@ -222,6 +224,15 @@ describe('Panel Lite CPA transport boundary', () => {
     '/plugins/store/a%2Fb/install',
     '/plugins/store/..%2Ffoo/install',
     '/plugins/store/install',
+    '/plugin-routes/workbuddy/other',
+    '/plugin-routes/workbuddy/cpamp-ext/other/manifest',
+    '/plugin-routes/workbuddy/cpamp-ext/workbuddy/manifest/extra',
+    '/plugin-routes/workbuddy/cpamp-ext/workbuddy/manifest/',
+    '/plugin-routes/workbuddy/cpamp-ext/workbuddy/other',
+    '/plugin-routes/a..b/cpamp-ext/a..b/manifest',
+    '/plugin-routes/.hidden/cpamp-ext/.hidden/manifest',
+    '/plugin-routes/a%2Fb/cpamp-ext/a%2Fb/manifest',
+    '/plugin-routes/%2e%2e/cpamp-ext/%2e%2e/manifest',
   ])('rejects non-allowlisted or escaping CPA v8 management path %s', (resource) => {
     expect(() =>
       assertPanelManagementTarget('http://cpa:8317/v8/management', resource)
