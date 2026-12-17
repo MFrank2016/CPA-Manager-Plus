@@ -25,6 +25,7 @@ import {
   v2ImageRepositoryName,
   v2ImageRoles,
   v2LegacyDualArchCPATags,
+  v2LegacySingleArchTags,
   v2LegacyPlatforms,
   v2MinimumCPAVersion,
   v2NativeArchiveNames,
@@ -283,6 +284,16 @@ const makeV2Info = () =>
     allowV2Beta: true,
     pairing: v2Pairing(),
   });
+const makeSlotForTag = (targetTag) => ({
+  assets: ['amd64', 'arm64'].map((arch) => ({
+    name: v2SlotArchiveName(targetTag, arch),
+    platform: `linux/${arch}`,
+    sha256: sha256Of(`${targetTag}-slot-${arch}`),
+    size: 4096,
+    min_base_epoch: 1,
+    schema_generation: 1,
+  })),
+});
 
 describe('v2 beta release contract', () => {
   it('requires explicit opt-in and rejects non-Beta v2 releases', () => {
@@ -680,6 +691,7 @@ describe('v2 beta release contract', () => {
         })
       ).toEqual(historicalInfo);
     }
+    expect(v2LegacySingleArchTags).toEqual(['v2.0.0-beta.1', 'v2.0.0-beta.2']);
     expect(v2MinimumCPAVersion).toBe('v8.1.29');
     expect(() =>
       validateInfo(
@@ -787,6 +799,37 @@ describe('v2 beta release contract', () => {
         pairing: v2Pairing(),
       })
     ).toThrow(/compose asset size/);
+    const makeBeta3Info = () =>
+      generateReleaseInfo('v2.0.0-beta.3', v2SourceCommit, v2Notes(), {
+        dryRun: true,
+        allowV2Beta: true,
+        pairing: v2Pairing('v2.0.0-beta.3'),
+        slot: makeSlotForTag('v2.0.0-beta.3'),
+      });
+    const mismatchedCpaInfo = makeBeta3Info();
+    const retiredCpaPairing = v2Pairing('v2.0.0-beta.3');
+    retiredCpaPairing.cpa.version = '8.1.12';
+    expect(() =>
+      assertV2AssetBindings(mismatchedCpaInfo, {
+        composeSha256: sha256Of(v2ComposeContent),
+        pairing: retiredCpaPairing,
+      })
+    ).toThrow(/CPA version does not match release info/);
+
+    const historicalBeta3Info = makeBeta3Info();
+    historicalBeta3Info.compatibility = { minimum_cpa_version: 'v8.1.12' };
+    expect(() =>
+      assertV2AssetBindings(historicalBeta3Info, {
+        composeSha256: sha256Of(v2ComposeContent),
+        pairing: v2Pairing('v2.0.0-beta.3'),
+      })
+    ).toThrow(/CPA version does not match release info/);
+    expect(() =>
+      assertV2AssetBindings(historicalBeta3Info, {
+        composeSha256: sha256Of(v2ComposeContent),
+        pairing: retiredCpaPairing,
+      })
+    ).not.toThrow();
   });
 
   it('requires one digest per role across both registries and distinct slim/full roles', () => {
@@ -862,14 +905,45 @@ describe('v2 beta release contract', () => {
         validateV2Pairing(historical, { tag: historicalTag, sourceCommit: v2SourceCommit })
       ).toBe(historical);
     }
-    for (const currentTag of [v2Tag, 'v2.0.0-beta.8', 'v2.0.0-rc.1', 'v2.0.0']) {
-      const pairing = v2Pairing(currentTag);
-      pairing.cpa.version = '8.1.12';
+    // Non-canonical and mismatched CPA pairing versions fail closed, and
+    // requireCurrentCPA: true rejects even historical beta.3..beta.7 pairings.
+    for (const badVersion of ['v8.1.29', 'vv8.1.29', 'v8.1.12', 'vv8.1.12', '8.0.55']) {
+      const badPairing = v2Pairing('v2.0.0-beta.3');
+      badPairing.cpa.version = badVersion;
       expect(() =>
-        validateV2Pairing(pairing, { tag: currentTag, sourceCommit: v2SourceCommit })
+        validateV2Pairing(badPairing, { tag: 'v2.0.0-beta.3', sourceCommit: v2SourceCommit })
       ).toThrow(/CPA v8\.1\.29/);
     }
-
+    for (const historicalTag of v2LegacyDualArchCPATags) {
+      const retired = retiredCpaPairing(historicalTag);
+      expect(() =>
+        validateV2Pairing(retired, {
+          tag: historicalTag,
+          sourceCommit: v2SourceCommit,
+          requireCurrentCPA: true,
+        })
+      ).toThrow(/CPA v8\.1\.29/);
+      const retiredPairing = retiredCpaPairing(historicalTag);
+      expect(() =>
+        generateReleaseInfo(historicalTag, v2SourceCommit, v2Notes(), {
+          dryRun: true,
+          allowV2Beta: true,
+          pairing: retiredPairing,
+          slot: makeSlotForTag(historicalTag),
+        })
+      ).toThrow(/CPA v8\.1\.29/);
+      const retiredNotes = v2Notes({
+        compatibility: { minimum_cpa_version: 'v8.1.12' },
+      });
+      expect(() =>
+        generateReleaseInfo(historicalTag, v2SourceCommit, retiredNotes, {
+          dryRun: true,
+          allowV2Beta: true,
+          pairing: v2Pairing(historicalTag),
+          slot: makeSlotForTag(historicalTag),
+        })
+      ).toThrow(/minimum_cpa_version v8\.1\.29/);
+    }
     // Schema v1 and single-arch hybrid fields fail closed in validateV2Pairing.
     expect(() =>
       validateV2Pairing({ ...v2Pairing(), schema_version: 1 }, { tag: v2Tag, sourceCommit: v2SourceCommit })
@@ -1060,18 +1134,90 @@ describe('v2 beta release contract', () => {
       validateInfo(mismatchedSlotBeta2, 'v2.0.0-beta.2', { allowV2Beta: true })
     ).toThrow(/platforms mismatch/);
 
+    // Historical single-arch v8.0.55 exception applies ONLY to beta.1 and beta.2
+    // (never beta.8, rc.1, or stable), historical dual-arch v8.1.12 applies ONLY
+    // to dual-arch beta.3..beta.7, and non-canonical CPA strings always throw.
+    const makeSingleArchCandidate = (targetTag, minimumCpaVersion) => {
+      const candidate = structuredClone(fixtureInfo);
+      candidate.release.version = targetTag;
+      candidate.release.stage =
+        targetTag === 'v2.0.0' ? 'stable' : targetTag.includes('-rc.') ? 'rc' : 'beta';
+      candidate.release.release_info_path = `releases/download/${targetTag}/release-info.json`;
+      candidate.content.notes = Object.fromEntries(
+        Object.entries(candidate.content.notes).map(([lang, url]) => [
+          lang,
+          url.replaceAll('v2.0.0-beta.1', targetTag),
+        ])
+      );
+      candidate.distribution.docker.version_tag = targetTag.replace(/^v/, '');
+      candidate.distribution.docker.images = candidate.distribution.docker.images.map((image) => ({
+        ...image,
+        tag: v2DockerRoleTag(targetTag, image.role),
+        image_ref: `${image.name}:${v2DockerRoleTag(targetTag, image.role)}@${image.digest}`,
+      }));
+      candidate.distribution.native.assets = [v2NativeArchiveName(targetTag, 'amd64')];
+      candidate.compatibility = { minimum_cpa_version: minimumCpaVersion };
+      return candidate;
+    };
+    for (const nonLegacyTag of ['v2.0.0-beta.8', 'v2.0.0-rc.1', 'v2.0.0']) {
+      const channelDryRun = nonLegacyTag.startsWith('v2.0.0-rc') || nonLegacyTag === 'v2.0.0';
+      expect(() =>
+        validateInfo(makeSingleArchCandidate(nonLegacyTag, 'v8.0.55'), nonLegacyTag, {
+          allowV2Beta: true,
+          allowV2ChannelDryRun: channelDryRun,
+          dryRun: channelDryRun,
+        })
+      ).toThrow(/CPA v8\.1\.29/);
+    }
+    expect(() =>
+      validateInfo(makeSingleArchCandidate('v2.0.0-beta.3', 'v8.1.12'), 'v2.0.0-beta.3', {
+        allowV2Beta: true,
+      })
+    ).toThrow(/CPA v8\.1\.29/);
+    for (const badVersion of ['vv8.0.55', 'vv8.1.12', 'vv8.1.29', '8.0.55', '8.1.12', '8.1.29']) {
+      expect(() =>
+        validateInfo(makeSingleArchCandidate('v2.0.0-beta.1', badVersion), 'v2.0.0-beta.1', {
+          allowV2Beta: true,
+        })
+      ).toThrow(/CPA v8\.1\.29/);
+      const badDual = generateReleaseInfo('v2.0.0-beta.3', v2SourceCommit, v2Notes(), {
+        dryRun: true,
+        allowV2Beta: true,
+        pairing: v2Pairing('v2.0.0-beta.3'),
+        slot: makeSlotForTag('v2.0.0-beta.3'),
+      });
+      badDual.compatibility = { minimum_cpa_version: badVersion };
+      expect(() =>
+        validateInfo(badDual, 'v2.0.0-beta.3', { allowV2Beta: true })
+      ).toThrow(/CPA v8\.1\.29/);
+      const badBeta8 = generateReleaseInfo('v2.0.0-beta.8', v2SourceCommit, v2Notes(), {
+        dryRun: true,
+        allowV2Beta: true,
+        pairing: v2Pairing('v2.0.0-beta.8'),
+        slot: makeSlotForTag('v2.0.0-beta.8'),
+      });
+      badBeta8.compatibility = { minimum_cpa_version: badVersion };
+      expect(() =>
+        validateInfo(badBeta8, 'v2.0.0-beta.8', { allowV2Beta: true })
+      ).toThrow(/CPA v8\.1\.29/);
+    }
     const legacyPairingPath = fileURLToPath(new URL('v2-beta-pairing.json', fixtureRoot));
-    const notes = readFileSync(new URL(`../docs/release-notes/${v2Tag}-zh.md`, import.meta.url), 'utf8');
+    const historicalNotes = readFileSync(
+      new URL(`../docs/release-notes/${v2Tag}-zh.md`, import.meta.url),
+      'utf8'
+    );
+    const notes = historicalNotes.replace(
+      '"minimum_cpa_version": "v8.0.55"',
+      '"minimum_cpa_version": "v8.1.29"'
+    );
     const producer = fileURLToPath(
       new URL('../bin/release/generate-release-info.mjs', import.meta.url)
     );
     const workdir = mkdtempSync(path.join(tmpdir(), 'cpamp-v2-fixture-'));
     try {
       mkdirSync(path.join(workdir, 'docs', 'release-notes'), { recursive: true });
-      writeFileSync(
-        path.join(workdir, 'docs', 'release-notes', `${fixtureInfo.release.version}-zh.md`),
-        notes
-      );
+      const notesPath = path.join(workdir, 'docs', 'release-notes', `${fixtureInfo.release.version}-zh.md`);
+      writeFileSync(notesPath, historicalNotes);
       const generate = (output, pairingFile) => {
         execFileSync(
           process.execPath,
@@ -1089,16 +1235,21 @@ describe('v2 beta release contract', () => {
         return readFileSync(output);
       };
 
-      // Legacy schema_version 1 pairing is rejected by Schema v2 producer.
-      expect(() =>
-        generate(path.join(workdir, 'legacy-rejected.json'), legacyPairingPath)
-      ).toThrow(/Invalid v2 pairing record/);
-
-      // Schema v2 pairing drives deterministic dual-arch release-info.json generation.
+      // Generating a new Schema v2 release-info rejects historical v8.0.55 notes.
       const schemaV2Pairing = v2Pairing(v2Tag);
       schemaV2Pairing.source_commit = fixtureInfo.release.source_commit;
       const v2PairingPath = path.join(workdir, 'pairing-v2.json');
       writeFileSync(v2PairingPath, JSON.stringify(schemaV2Pairing, null, 2));
+      expect(() =>
+        generate(path.join(workdir, 'legacy-notes-rejected.json'), v2PairingPath)
+      ).toThrow(/minimum_cpa_version v8\.1\.29/);
+      writeFileSync(notesPath, notes);
+
+      // Legacy schema_version 1 pairing is rejected by Schema v2 producer.
+      expect(() =>
+        generate(path.join(workdir, 'legacy-rejected.json'), legacyPairingPath)
+      ).toThrow(/Invalid v2 pairing record/);
+      // Schema v2 pairing drives deterministic dual-arch release-info.json generation.
       const generatedBytes = generate(path.join(workdir, 'release-info.json'), v2PairingPath);
       const generatedInfo = JSON.parse(generatedBytes);
       expect(generatedInfo.supported_platforms).toEqual({

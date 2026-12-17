@@ -4339,4 +4339,45 @@ exit 0
       expect(workflow.on.pull_request.branches, name).toEqual(['main', 'dev', 'v2']);
     }
   });
+
+  it('keeps pr-check Fresh adoption pinned to the exact linux/amd64 CPA v8 entry in cpa-v8-pins.json', () => {
+    const pins = JSON.parse(
+      readFileSync(path.join(repoRoot, 'bin', 'release', 'cpa-v8-pins.json'), 'utf8')
+    );
+    const linuxAmd64 = pins.platforms['linux/amd64'];
+    expect(linuxAmd64).toBeDefined();
+
+    const managerJob = jobBlock(readWorkflow('pr-check.yml'), 'manager-server');
+    expect(managerJob).toContain(
+      "if: needs.changes.outputs.manager_server == 'true' || needs.changes.outputs.manager_runtime == 'true'"
+    );
+
+    const freshStep = stepBlock(
+      managerJob,
+      'Verify Fresh adoption with exact CPA v8 and Supervisor'
+    );
+    expect(freshStep).toContain("if: needs.changes.outputs.manager_runtime == 'true'");
+    const expectedUrl = `https://github.com/${pins.repository}/releases/download/v${pins.version}/${linuxAmd64.assetName}`;
+    expect(freshStep).toContain(expectedUrl);
+    expect(freshStep).toContain(
+      `${linuxAmd64.archiveSha256} "\${inputs}/v8/cpa.tar.gz"`
+    );
+    expect(freshStep).toContain(
+      `${linuxAmd64.executableSha256} "\${inputs}/v8/cli-proxy-api"`
+    );
+    expect(freshStep).toContain(
+      `CPAMP_TEST_CPA_LEGACY_ARCHIVE_SHA256="${linuxAmd64.archiveSha256}"`
+    );
+    expect(freshStep).toContain(
+      `CPAMP_TEST_CPA_LEGACY_ARCHIVE_SHA256=${linuxAmd64.archiveSha256}`
+    );
+    expect(freshStep).toContain(`target_archive = '${linuxAmd64.archiveSha256}'`);
+    expect(freshStep).toContain(`target_binary = '${linuxAmd64.executableSha256}'`);
+    expect(freshStep).toContain(`'version':'v${pins.version}'`);
+    expect(freshStep).toContain(`legacyVersion='v${pins.version}'`);
+
+    for (const stale of ['8.1.12', '0632a5dd', '7ab39886', '8.0.55', 'e48c85c7']) {
+      expect(freshStep).not.toContain(stale);
+    }
+  });
 });

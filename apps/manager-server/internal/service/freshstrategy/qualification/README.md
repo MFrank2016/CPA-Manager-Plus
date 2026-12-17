@@ -22,11 +22,16 @@ both platform sets completely on every call before selecting
 `"linux/" + runtime.GOARCH`, so drift or corruption on either architecture fails
 closed everywhere.
 
-Both real-process Go producers and all six AQ profile runs (`CPA8-MGMT-MIN-r1`,
-`CPA8-EXTERNAL-SAFETY-r1`, `CPA8-STAGE-r1` across both architectures) passed
-from immutable implementation `727e04f922a0aed0693f57ae37e621cf0dada646` (tree
+Both real-process Go producers passed, and all six AQ profile runs
+(`CPA8-MGMT-MIN-r1`, `CPA8-EXTERNAL-SAFETY-r1`, `CPA8-STAGE-r1` across
+`linux/amd64` and `linux/arm64`) completed from immutable implementation
+`727e04f922a0aed0693f57ae37e621cf0dada646` (tree
 `be8c46b0fb243515b91e9af54e76784307ee1139`, `git archive` size `79482880` bytes,
 SHA-256 `846c9665e346941186edf19f82656d0c0eee164affa72ffa077f9d1eb300ae4b`):
+all four `external-safety-r3` (`50/50`) and `usage-stage-r4` (`40/40`) runs
+passed every assertion, and both `management-r2` runs passed `91/92`
+assertions including every consumer-selected case (`AQ02-M22-invalid` failed
+identically on both architectures and is outside the accepted consumer subset);
 all six AQ runs executed inside hardened `--network none` `--read-only`
 `--cap-drop ALL` `--user 10001` Linux `overlay`/`ext4` containers with real
 kernel `chmod 0400`/`0500` enforcement (`AQ04-S08-readonly` verified `EACCES`),

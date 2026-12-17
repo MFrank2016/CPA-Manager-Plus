@@ -803,26 +803,48 @@ describe('v2 beta release content continuity', () => {
         Object.keys(files).find(
           (rel) => files[rel] !== undefined && (filePath === rel || filePath.endsWith(`/${rel}`))
         );
+      const channelDryRun = tagOverride.startsWith('v2.0.0-rc') || tagOverride === 'v2.0.0';
       return validateReleaseContent({
         tag: tagOverride,
         dryRun: true,
         allowV2Beta: true,
+        allowV2ChannelDryRun: channelDryRun,
         fileExists: (filePath) => Boolean(resolveKey(filePath)),
         readFile: (filePath) => files[resolveKey(filePath)],
       });
     };
-    // Published beta.3..beta.7 notes recorded the retired v8.1.12 baseline.
+    // Published beta.1..beta.2 notes recorded v8.0.55 and beta.3..beta.7 recorded v8.1.12.
+    expect(runBeta3Content('v8.0.55', 'v2.0.0-beta.1').paths.chinese).toBe(
+      'docs/release-notes/v2.0.0-beta.1-zh.md'
+    );
     expect(() => runBeta3Content('v8.0.55')).toThrow(/minimum_cpa_version v8\.1\.29/);
     expect(runBeta3Content('v8.1.12').paths.chinese).toBe(`docs/release-notes/${beta3Tag}-zh.md`);
     expect(runBeta3Content('v8.1.29').paths.chinese).toBe(`docs/release-notes/${beta3Tag}-zh.md`);
-    // New release notes must declare the active v8.1.29 baseline.
-    expect(() => runBeta3Content('v8.1.12', 'v2.0.0-beta.8')).toThrow(
-      /minimum_cpa_version v8\.1\.29/
-    );
-    expect(runBeta3Content('v8.1.29', 'v2.0.0-beta.8').paths.chinese).toBe(
-      'docs/release-notes/v2.0.0-beta.8-zh.md'
-    );
-
+    // New release notes must declare exact canonical v8.1.29 (no legacy/vv/bare variants).
+    for (const newTag of ['v2.0.0-beta.8', 'v2.0.0-rc.1', 'v2.0.0']) {
+      for (const badCpa of ['v8.0.55', 'v8.1.12', 'vv8.1.29', '8.1.29']) {
+        expect(() => runBeta3Content(badCpa, newTag)).toThrow(/minimum_cpa_version v8\.1\.29/);
+      }
+      expect(runBeta3Content('v8.1.29', newTag).paths.chinese).toBe(
+        `docs/release-notes/${newTag}-zh.md`
+      );
+    }
+    for (const badVersion of ['vv8.0.55', 'vv8.1.12', 'vv8.1.29', '8.0.55', '8.1.12', '8.1.29']) {
+      expect(() => runBeta3Content(badVersion, 'v2.0.0-beta.1')).toThrow(
+        /minimum_cpa_version v8\.1\.29/
+      );
+      expect(() => runBeta3Content(badVersion, beta3Tag)).toThrow(
+        /minimum_cpa_version v8\.1\.29/
+      );
+    }
+    // Generating release-info rejects retired v8.1.12 notes even when historical notes reading allows them.
+    const beta3NotesZh = makeBeta3Notes('v8.1.12')[`docs/release-notes/${beta3Tag}-zh.md`];
+    expect(() =>
+      generateReleaseInfo(beta3Tag, 'a'.repeat(40), beta3NotesZh, {
+        dryRun: true,
+        allowV2Beta: true,
+      })
+    ).toThrow(/minimum_cpa_version v8\.1\.29/);
     // Missing -ja.md fails v2 validation.
     expect(() => runV2Content({ [`docs/release-notes/${tag}-ja.md`]: undefined })).toThrow(
       `Missing required release files: docs/release-notes/${tag}-ja.md`

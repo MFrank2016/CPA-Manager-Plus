@@ -184,6 +184,42 @@ export function boundedRequest({
   });
 }
 
+const WATCHER_READY_MARKER = 'file watcher started';
+const WATCHER_TAIL_LEN = WATCHER_READY_MARKER.length - 1;
+
+export function waitForWatcherReady(child, timeoutMs, signal) {
+  if (signal?.aborted) return Promise.reject(new Fault('CANCELLED'));
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer;
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const settle = (error, value) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (error) reject(error);
+      else resolve(value);
+    };
+    const onAbort = () => settle(new Fault('CANCELLED'));
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    timer = setTimeout(() => settle(new Fault('TIMEOUT')), timeoutMs);
+    Promise.resolve(child.watcherReady).then(
+      (outcome) => {
+        if (outcome === 'ready') settle(null, 'ready');
+        else settle(new Fault('SETUP_FAILED'));
+      },
+      () => settle(new Fault('SETUP_FAILED'))
+    );
+  });
+}
+
 export function spawnOwned(
   executable,
   args,
@@ -202,14 +238,15 @@ export function spawnOwned(
     forced = false,
     stopped = false,
     forceTimer,
-    watcherTail = '',
     watcherResolved = false,
     resolveWatcher;
+  const watcherTails = new Map();
   const watcherReady = new Promise((resolve) => {
-    resolveWatcher = () => {
+    resolveWatcher = (outcome) => {
       if (watcherResolved) return;
       watcherResolved = true;
-      resolve();
+      watcherTails.clear();
+      resolve(outcome);
     };
   });
   const chunks = [];
@@ -239,12 +276,13 @@ export function spawnOwned(
   const closed = new Promise((resolve) => {
     child.once('error', () => {
       fault = 'SETUP_FAILED';
+      resolveWatcher('exited');
     });
     child.once('close', (code) => {
       exited = true;
       clearTimeout(forceTimer);
       signal?.removeEventListener('abort', abort);
-      resolveWatcher();
+      resolveWatcher('exited');
       resolve(code);
     });
   });
@@ -256,8 +294,15 @@ export function spawnOwned(
         kill('SIGKILL');
       } else {
         if (!watcherResolved) {
-          watcherTail = (watcherTail + bytes.toString('utf8')).slice(-256);
-          if (watcherTail.includes('file watcher started')) resolveWatcher();
+          const combined = (watcherTails.get(stream) ?? '') + bytes.toString('utf8');
+          if (combined.includes(WATCHER_READY_MARKER)) {
+            resolveWatcher('ready');
+          } else {
+            watcherTails.set(
+              stream,
+              WATCHER_TAIL_LEN > 0 ? combined.slice(-WATCHER_TAIL_LEN) : ''
+            );
+          }
         }
         if (capture && stream === child.stdout) chunks.push(bytes);
       }
@@ -666,7 +711,7 @@ export async function openFixture(work, spec, binary, binaryHash, signal) {
               r.json?.oauth?.['auth-dir'] === authDir &&
               same(r.json?.access?.['api-keys'], config.access['api-keys'])
           );
-        await Promise.race([child.watcherReady, delay(1500, startupSignal)]);
+        await waitForWatcherReady(child, 1500, startupSignal);
       } catch (error) {
         if (startup.signal.aborted && !signal?.aborted) throw new Fault('TIMEOUT');
         throw error;

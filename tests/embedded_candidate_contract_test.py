@@ -1535,7 +1535,7 @@ if role == "slim":
             env["PATH"] = str(fakebin) + os.pathsep + env.get("PATH", "")
             env["NODE_PATH"] = os.pathsep.join(
                 item
-                for item in (os.environ.get("NODE_PATH"), str(VERIFIER.parents[2] / "node_modules"))
+                for item in (str(VERIFIER.parents[2] / "node_modules"), os.environ.get("NODE_PATH"))
                 if item
             )
             env["FAKE_SOURCE_DIR"] = str(source)
@@ -1648,7 +1648,7 @@ with open(os.environ["FAKE_LOAD_RECORD"], "a", encoding="utf-8") as log:
             env["PATH"] = str(fakebin) + os.pathsep + env.get("PATH", "")
             env["NODE_PATH"] = os.pathsep.join(
                 item
-                for item in (os.environ.get("NODE_PATH"), str(VERIFIER.parents[2] / "node_modules"))
+                for item in (str(VERIFIER.parents[2] / "node_modules"), os.environ.get("NODE_PATH"))
                 if item
             )
             env["CPAMP_CANDIDATE_LOAD"] = "1"
@@ -1737,7 +1737,7 @@ with open(os.environ["FAKE_BUILD_RECORD"], "a", encoding="utf-8") as log:
         env["PATH"] = str(fakebin) + os.pathsep + env.get("PATH", "")
         env["NODE_PATH"] = os.pathsep.join(
             item
-            for item in (os.environ.get("NODE_PATH"), str(VERIFIER.parents[2] / "node_modules"))
+            for item in (str(VERIFIER.parents[2] / "node_modules"), os.environ.get("NODE_PATH"))
             if item
         )
         env["FAKE_BUILD_RECORD"] = str(base / "builds.jsonl")

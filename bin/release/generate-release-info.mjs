@@ -17,6 +17,7 @@ import {
   v2EmbeddedComposeFilename,
   v2PairingFilename,
   v2MinimumCPAVersion,
+  v2LegacySingleArchTags,
   v2LegacyMinimumCPAVersions,
   v2LegacyDualArchCPATags,
   v2LegacyDualArchCPAVersions,
@@ -643,8 +644,6 @@ const contentFor = (tag, metadata, repositoryUrl = repository, languages = ['zh'
   ),
 });
 
-const v2LegacySingleArchTags = new Set(['v2.0.0-beta.1', 'v2.0.0-beta.2']);
-
 const validateV2NotesMetadata = (metadata, tag) => {
   for (const language of v2ReleaseLanguages) {
     const summary = metadata.summary?.[language];
@@ -668,15 +667,14 @@ const validateV2NotesMetadata = (metadata, tag) => {
     parseVersion(metadata.update.minimum_direct_upgrade_version);
   }
   const actualMinimumCPAVersion = metadata.compatibility?.minimum_cpa_version;
-  const legacyCPAVersion = actualMinimumCPAVersion?.replace(/^v/, '');
   const allowLegacyMinimumCPA =
-    v2LegacySingleArchTags.has(tag) &&
-    v2LegacyMinimumCPAVersions.includes(legacyCPAVersion);
+    v2LegacySingleArchTags.includes(tag) &&
+    v2LegacyMinimumCPAVersions.includes(actualMinimumCPAVersion);
   const allowLegacyDualArchMinimumCPA =
     v2LegacyDualArchCPATags.includes(tag) &&
-    v2LegacyDualArchCPAVersions.includes(legacyCPAVersion);
+    v2LegacyDualArchCPAVersions.includes(actualMinimumCPAVersion);
   if (
-    legacyCPAVersion !== v2MinimumCPAVersion.replace(/^v/, '') &&
+    actualMinimumCPAVersion !== v2MinimumCPAVersion &&
     !allowLegacyMinimumCPA &&
     !allowLegacyDualArchMinimumCPA
   )
@@ -824,7 +822,15 @@ const buildV2ReleaseInfo = (
   nativePlatforms = v2Platforms,
   options = {}
 ) => {
-  const pairing = validateV2Pairing(pairingInput, { tag, sourceCommit: sha });
+  if (metadata.compatibility?.minimum_cpa_version !== v2MinimumCPAVersion)
+    throw new Error(
+      `v2 release generation requires notes minimum_cpa_version ${v2MinimumCPAVersion}`
+    );
+  const pairing = validateV2Pairing(pairingInput, {
+    tag,
+    sourceCommit: sha,
+    requireCurrentCPA: true,
+  });
   const version = parseVersion(tag);
   const versionTag = v2DockerVersionTag(tag);
   const images = v2ImageRegistries.flatMap((registry) =>
