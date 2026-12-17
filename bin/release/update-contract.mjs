@@ -55,8 +55,20 @@ export const nativeAssets = (tag) =>
 export const v2EmbeddedComposeFilename = 'docker-compose.v2-embedded.yml';
 export const v2PairingFilename = 'embedded-release-pairing.json';
 export const v2MinimumDirectUpgradeVersion = 'v1.14.10';
-export const v2MinimumCPAVersion = 'v8.1.12';
-export const v2LegacyMinimumCPAVersions = Object.freeze(['v8.0.55']);
+// The active embedded CPA baseline for every new v2 release.
+export const v2MinimumCPAVersion = 'v8.1.29';
+// Published single-arch v2.0.0-beta.1/beta.2 releases shipped CPA v8.0.55.
+export const v2LegacyMinimumCPAVersions = Object.freeze(['v8.0.55', '8.0.55']);
+// Published dual-arch v2.0.0-beta.3..beta.7 releases shipped CPA v8.1.12 before
+// the baseline moved to v8.1.29; only these exact historical tags may keep it.
+export const v2LegacyDualArchCPATags = Object.freeze([
+  'v2.0.0-beta.3',
+  'v2.0.0-beta.4',
+  'v2.0.0-beta.5',
+  'v2.0.0-beta.6',
+  'v2.0.0-beta.7',
+]);
+export const v2LegacyDualArchCPAVersions = Object.freeze(['8.1.12', 'v8.1.12']);
 export const v2LegacyPlatforms = ['linux/amd64'];
 export const v2Platforms = ['linux/amd64', 'linux/arm64'];
 export const v2DockerPlatforms = v2Platforms;
@@ -435,7 +447,13 @@ export function validateV2Pairing(pairing, { tag, sourceCommit }) {
   )
     throw new Error('v2 pairing platforms must equal linux/amd64 and linux/arm64');
   if (!isPlainObject(pairing.cpa)) throw new Error('v2 pairing is missing CPA metadata');
-  if (pairing.cpa.version !== v2MinimumCPAVersion.replace(/^v/, ''))
+  const validLegacyDualArchCPA =
+    v2LegacyDualArchCPATags.includes(tag) &&
+    v2LegacyDualArchCPAVersions.includes(pairing.cpa.version);
+  if (
+    pairing.cpa.version !== v2MinimumCPAVersion.replace(/^v/, '') &&
+    !validLegacyDualArchCPA
+  )
     throw new Error(`v2 pairing must record CPA ${v2MinimumCPAVersion}`);
   if (pairing.cpa.artifact_id !== undefined)
     throw new Error('v2 pairing Schema v2 must declare CPA artifacts per platform');
@@ -715,9 +733,23 @@ export function validateV2Info(info, tag, options = {}) {
   const isLegacySingleArch =
     !requireDualArch && JSON.stringify(declaredPlatforms) === JSON.stringify(v2LegacyPlatforms);
   const actualMinimumCPAVersion = info.compatibility?.minimum_cpa_version;
+  const legacyCPAVersion = actualMinimumCPAVersion?.replace(/^v/, '');
+  const activeCPAVersion = v2MinimumCPAVersion.replace(/^v/, '');
   const validLegacyCPAVersion =
-    isLegacySingleArch && v2LegacyMinimumCPAVersions.includes(actualMinimumCPAVersion);
-  if (actualMinimumCPAVersion !== v2MinimumCPAVersion && !validLegacyCPAVersion)
+    isLegacySingleArch &&
+    v2LegacyMinimumCPAVersions.includes(legacyCPAVersion);
+  // Published dual-arch beta.3..beta.7 releases recorded the retired v8.1.12
+  // baseline; every other tag (including beta.8+, RC and stable) must use the
+  // active v2MinimumCPAVersion.
+  const validLegacyDualArchCPAVersion =
+    !requireDualArch &&
+    v2LegacyDualArchCPATags.includes(tag) &&
+    v2LegacyDualArchCPAVersions.includes(legacyCPAVersion);
+  if (
+    legacyCPAVersion !== activeCPAVersion &&
+    !validLegacyCPAVersion &&
+    !validLegacyDualArchCPAVersion
+  )
     throw new Error(`v2 release must require CPA ${v2MinimumCPAVersion}`);
   if (info.distribution?.compose?.filename !== v2EmbeddedComposeFilename)
     throw new Error('Invalid v2 compose distribution');

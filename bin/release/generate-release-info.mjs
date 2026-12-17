@@ -18,6 +18,8 @@ import {
   v2PairingFilename,
   v2MinimumCPAVersion,
   v2LegacyMinimumCPAVersions,
+  v2LegacyDualArchCPATags,
+  v2LegacyDualArchCPAVersions,
   v2SupportedModes,
   v2Platforms,
   v2NativePlatforms,
@@ -666,10 +668,18 @@ const validateV2NotesMetadata = (metadata, tag) => {
     parseVersion(metadata.update.minimum_direct_upgrade_version);
   }
   const actualMinimumCPAVersion = metadata.compatibility?.minimum_cpa_version;
+  const legacyCPAVersion = actualMinimumCPAVersion?.replace(/^v/, '');
   const allowLegacyMinimumCPA =
     v2LegacySingleArchTags.has(tag) &&
-    v2LegacyMinimumCPAVersions.includes(actualMinimumCPAVersion);
-  if (actualMinimumCPAVersion !== v2MinimumCPAVersion && !allowLegacyMinimumCPA)
+    v2LegacyMinimumCPAVersions.includes(legacyCPAVersion);
+  const allowLegacyDualArchMinimumCPA =
+    v2LegacyDualArchCPATags.includes(tag) &&
+    v2LegacyDualArchCPAVersions.includes(legacyCPAVersion);
+  if (
+    legacyCPAVersion !== v2MinimumCPAVersion.replace(/^v/, '') &&
+    !allowLegacyMinimumCPA &&
+    !allowLegacyDualArchMinimumCPA
+  )
     throw new Error(
       `v2 beta release notes must declare minimum_cpa_version ${v2MinimumCPAVersion}`
     );

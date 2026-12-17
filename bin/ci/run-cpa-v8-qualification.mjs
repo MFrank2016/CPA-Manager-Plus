@@ -201,7 +201,17 @@ export function spawnOwned(
     size = 0,
     forced = false,
     stopped = false,
-    forceTimer;
+    forceTimer,
+    watcherTail = '',
+    watcherResolved = false,
+    resolveWatcher;
+  const watcherReady = new Promise((resolve) => {
+    resolveWatcher = () => {
+      if (watcherResolved) return;
+      watcherResolved = true;
+      resolve();
+    };
+  });
   const chunks = [];
   const groupAlive = () => {
     if (!child.pid) return false;
@@ -234,6 +244,7 @@ export function spawnOwned(
       exited = true;
       clearTimeout(forceTimer);
       signal?.removeEventListener('abort', abort);
+      resolveWatcher();
       resolve(code);
     });
   });
@@ -243,13 +254,20 @@ export function spawnOwned(
       if (size > outputLimit) {
         fault = 'INPUT_LIMIT';
         kill('SIGKILL');
-      } else if (capture && stream === child.stdout) chunks.push(bytes);
+      } else {
+        if (!watcherResolved) {
+          watcherTail = (watcherTail + bytes.toString('utf8')).slice(-256);
+          if (watcherTail.includes('file watcher started')) resolveWatcher();
+        }
+        if (capture && stream === child.stdout) chunks.push(bytes);
+      }
     });
   signal?.addEventListener('abort', abort, { once: true });
   if (signal?.aborted) abort();
   return {
     child,
     closed,
+    watcherReady,
     get stopped() {
       return stopped;
     },
@@ -648,6 +666,7 @@ export async function openFixture(work, spec, binary, binaryHash, signal) {
               r.json?.oauth?.['auth-dir'] === authDir &&
               same(r.json?.access?.['api-keys'], config.access['api-keys'])
           );
+        await Promise.race([child.watcherReady, delay(1500, startupSignal)]);
       } catch (error) {
         if (startup.signal.aborted && !signal?.aborted) throw new Fault('TIMEOUT');
         throw error;
@@ -1573,7 +1592,7 @@ async function execute(options, manifest, manifestBytes) {
     process.platform === 'linux' &&
       Boolean(runtimeArch) &&
       manifest.candidate.arch === runtimeArch &&
-      manifest.candidate.version === 'v8.1.12' &&
+      manifest.candidate.version === 'v8.1.29' &&
       options.outputParent === '/work' &&
       options.archive === '/input/' + manifest.candidate.assetName &&
       options.manifest === '/run/aq02-manifest.json'

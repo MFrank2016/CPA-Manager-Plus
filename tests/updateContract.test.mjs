@@ -24,7 +24,9 @@ import {
   v2DockerVersionTag,
   v2ImageRepositoryName,
   v2ImageRoles,
+  v2LegacyDualArchCPATags,
   v2LegacyPlatforms,
+  v2MinimumCPAVersion,
   v2NativeArchiveNames,
   v2NativePlatforms,
   v2Platforms,
@@ -207,13 +209,13 @@ const v2Pairing = (tag = v2Tag) => ({
   source_commit: v2SourceCommit,
   platforms: ['linux/amd64', 'linux/arm64'],
   cpa: {
-    version: '8.1.12',
+    version: '8.1.29',
     artifacts: {
       'linux/amd64': {
-        artifact_id: 'sha256:7ab39886b124b7841534de2473cb56d2e06f3a645d9833b4e6587beb62f89c74',
+        artifact_id: 'sha256:1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c',
       },
       'linux/arm64': {
-        artifact_id: 'sha256:6dbfa3b75bdbf6cb7ac082e28e6c81f6824b0a6efb708ef320fe380fe866d385',
+        artifact_id: 'sha256:27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f',
       },
     },
   },
@@ -271,7 +273,7 @@ const v2Notes = (overrides = {}) =>
       minimum_direct_upgrade_version: 'v2.0.0-beta.1',
       upgrade_guide_url: 'https://cpamp-docs.seakee.dev/next/operations/update.html',
     },
-    compatibility: { minimum_cpa_version: 'v8.1.12' },
+    compatibility: { minimum_cpa_version: 'v8.1.29' },
     ...overrides,
   }) +
   '\n-->';
@@ -406,7 +408,7 @@ describe('v2 beta release contract', () => {
         minimum_direct_upgrade_version: 'v2.0.0-beta.1',
         upgrade_guide_url: 'https://cpamp-docs.seakee.dev/next/operations/update.html',
       },
-      compatibility: { minimum_cpa_version: 'v8.1.12' },
+      compatibility: { minimum_cpa_version: 'v8.1.29' },
       supported_modes: ['docker', 'native', 'panel-only'],
       supported_platforms: { docker: ['linux/amd64', 'linux/arm64'], native: ['linux/amd64', 'linux/arm64'] },
     });
@@ -526,7 +528,159 @@ describe('v2 beta release contract', () => {
       validateInfo({ ...info, compatibility: { minimum_cpa_version: 'v8.0.55' } }, v2Tag, {
         allowV2Beta: true,
       })
-    ).toThrow(/CPA v8\.1\.12/);
+    ).toThrow(/CPA v8\.1\.29/);
+    // The retired v8.1.12 baseline is refused for every new dual-arch release
+    // identity (any tag outside the published beta.3..beta.7 lineage).
+    for (const currentTag of ['v2.0.0-beta.1', v2Tag, 'v2.0.0-beta.8', 'v2.0.0-rc.1', 'v2.0.0']) {
+      const currentInfo = structuredClone(info);
+      currentInfo.release.version = currentTag;
+      currentInfo.release.stage = currentTag === 'v2.0.0' ? 'stable' : currentTag.includes('-rc.') ? 'rc' : 'beta';
+      currentInfo.content.notes = Object.fromEntries(
+        Object.entries(currentInfo.content.notes).map(([lang, url]) => [
+          lang,
+          url.replaceAll(v2Tag, currentTag),
+        ])
+      );
+      currentInfo.distribution.docker.version_tag = currentTag.replace(/^v/, '');
+      currentInfo.distribution.docker.images = currentInfo.distribution.docker.images.map(
+        (image) => {
+          const roleTag = v2DockerRoleTag(currentTag, image.role);
+          image.tag = roleTag;
+          image.image_ref = `${image.name}:${roleTag}@${image.digest}`;
+          return image;
+        }
+      );
+      currentInfo.distribution.native.assets = v2NativeArchiveNames(currentTag, v2Platforms);
+      if (currentInfo.distribution.slot) {
+        currentInfo.distribution.slot.assets = currentInfo.distribution.slot.assets.map(
+          (asset) => ({
+            ...asset,
+            name: v2SlotArchiveName(currentTag, asset.platform.split('/')[1]),
+          })
+        );
+      }
+      const channelDryRun = currentTag.startsWith('v2.0.0-rc') || currentTag === 'v2.0.0';
+      expect(() =>
+        validateInfo(
+          { ...currentInfo, compatibility: { minimum_cpa_version: 'v8.1.12' } },
+          currentTag,
+          {
+            allowV2Beta: true,
+            allowV2ChannelDryRun: channelDryRun,
+            dryRun: channelDryRun,
+          }
+        )
+      ).toThrow(/CPA v8\.1\.29/);
+    }
+    // Even the published beta.3..beta.7 tags require the active baseline when
+    // validated with the strict dual-arch contract.
+    for (const historicalTag of v2LegacyDualArchCPATags) {
+      const historicalInfo = structuredClone(info);
+      historicalInfo.release.version = historicalTag;
+      historicalInfo.content.notes = Object.fromEntries(
+        Object.entries(historicalInfo.content.notes).map(([lang, url]) => [
+          lang,
+          url.replaceAll(v2Tag, historicalTag),
+        ])
+      );
+      historicalInfo.distribution.docker.version_tag = historicalTag.replace(/^v/, '');
+      historicalInfo.distribution.docker.images = historicalInfo.distribution.docker.images.map(
+        (image) => {
+          const roleTag = v2DockerRoleTag(historicalTag, image.role);
+          image.tag = roleTag;
+          image.image_ref = `${image.name}:${roleTag}@${image.digest}`;
+          return image;
+        }
+      );
+      historicalInfo.distribution.native.assets = v2NativeArchiveNames(
+        historicalTag,
+        v2Platforms
+      );
+      historicalInfo.compatibility = { minimum_cpa_version: 'v8.1.12' };
+      historicalInfo.distribution.slot = {
+        assets: ['amd64', 'arm64'].map((arch) => ({
+          name: v2SlotArchiveName(historicalTag, arch),
+          platform: `linux/${arch}`,
+          sha256: sha256Of(`${historicalTag}-slot-${arch}`),
+          size: 4096,
+          min_base_epoch: 1,
+          schema_generation: 1,
+        })),
+      };
+      expect(() =>
+        validateInfo(historicalInfo, historicalTag, {
+          allowV2Beta: true,
+          requireDualArch: true,
+        })
+      ).toThrow(/CPA v8\.1\.29/);
+      // The same historical release stays valid when validated as published
+      // (without requireDualArch).
+      const publishedInfo = structuredClone(historicalInfo);
+      expect(
+        validateInfo(publishedInfo, historicalTag, { allowV2Beta: true })
+      ).toEqual(publishedInfo);
+    }
+    // Historical dual-arch beta.3..beta.7 releases recorded v8.1.12 and stay
+    // valid when explicitly validated without requireDualArch.
+    expect(v2LegacyDualArchCPATags).toEqual([
+      'v2.0.0-beta.3',
+      'v2.0.0-beta.4',
+      'v2.0.0-beta.5',
+      'v2.0.0-beta.6',
+      'v2.0.0-beta.7',
+    ]);
+    for (const historicalTag of v2LegacyDualArchCPATags) {
+      const historicalInfo = structuredClone(info);
+      historicalInfo.release.version = historicalTag;
+      historicalInfo.content.notes = Object.fromEntries(
+        Object.entries(historicalInfo.content.notes).map(([lang, url]) => [
+          lang,
+          url.replaceAll(v2Tag, historicalTag),
+        ])
+      );
+      historicalInfo.distribution.docker.version_tag = historicalTag.replace(/^v/, '');
+      historicalInfo.distribution.docker.images = historicalInfo.distribution.docker.images.map(
+        (image) => {
+          const roleTag = v2DockerRoleTag(historicalTag, image.role);
+          image.tag = roleTag;
+          image.image_ref = `${image.name}:${roleTag}@${image.digest}`;
+          return image;
+        }
+      );
+      historicalInfo.distribution.native.assets = v2NativeArchiveNames(
+        historicalTag,
+        v2Platforms
+      );
+      historicalInfo.compatibility = { minimum_cpa_version: 'v8.1.12' };
+      historicalInfo.distribution.slot = {
+        assets: [
+          {
+            name: v2SlotArchiveName(historicalTag, 'amd64'),
+            platform: 'linux/amd64',
+            sha256: sha256Of(`${historicalTag}-slot-amd64`),
+            size: 4096,
+            min_base_epoch: 1,
+            schema_generation: 1,
+          },
+          {
+            name: v2SlotArchiveName(historicalTag, 'arm64'),
+            platform: 'linux/arm64',
+            sha256: sha256Of(`${historicalTag}-slot-arm64`),
+            size: 4096,
+            min_base_epoch: 1,
+            schema_generation: 1,
+          },
+        ],
+      };
+      expect(
+        validateInfo(historicalInfo, historicalTag, {
+          allowV2Beta: true,
+          allowV2ChannelDryRun: true,
+          dryRun: true,
+        })
+      ).toEqual(historicalInfo);
+    }
+    expect(v2MinimumCPAVersion).toBe('v8.1.29');
     expect(() =>
       validateInfo(
         {
@@ -667,6 +821,54 @@ describe('v2 beta release contract', () => {
     expect(validateV2Pairing(unprefixed, { tag: v2Tag, sourceCommit: v2SourceCommit })).toBe(
       unprefixed
     );
+    // Historical beta.3..beta.7 pairings recorded CPA 8.1.12 and stay valid.
+    for (const historicalTag of v2LegacyDualArchCPATags) {
+      const legacyCpaPairing = v2Pairing(historicalTag);
+      legacyCpaPairing.cpa.version = '8.1.12';
+      expect(
+        validateV2Pairing(legacyCpaPairing, {
+          tag: historicalTag,
+          sourceCommit: v2SourceCommit,
+        })
+      ).toBe(legacyCpaPairing);
+    }
+    // Any other release identity must record the active CPA baseline.
+    for (const currentTag of [v2Tag, 'v2.0.0-beta.8', 'v2.0.0-rc.1', 'v2.0.0']) {
+      const currentPairing = v2Pairing(currentTag);
+      currentPairing.cpa.version = '8.1.12';
+      expect(() =>
+        validateV2Pairing(currentPairing, {
+          tag: currentTag,
+          sourceCommit: v2SourceCommit,
+        })
+      ).toThrow(/CPA v8\.1\.29/);
+    }
+    const activePairing = v2Pairing();
+    activePairing.cpa.version = '8.1.29';
+    expect(
+      validateV2Pairing(activePairing, { tag: v2Tag, sourceCommit: v2SourceCommit })
+    ).toBe(activePairing);
+
+    // The retired v8.1.12 CPA pairing is accepted only for the published
+    // beta.3..beta.7 tags and refused for every other release identity.
+    const retiredCpaPairing = (tag) => {
+      const pairing = v2Pairing(tag);
+      pairing.cpa.version = '8.1.12';
+      return pairing;
+    };
+    for (const historicalTag of v2LegacyDualArchCPATags) {
+      const historical = retiredCpaPairing(historicalTag);
+      expect(
+        validateV2Pairing(historical, { tag: historicalTag, sourceCommit: v2SourceCommit })
+      ).toBe(historical);
+    }
+    for (const currentTag of [v2Tag, 'v2.0.0-beta.8', 'v2.0.0-rc.1', 'v2.0.0']) {
+      const pairing = v2Pairing(currentTag);
+      pairing.cpa.version = '8.1.12';
+      expect(() =>
+        validateV2Pairing(pairing, { tag: currentTag, sourceCommit: v2SourceCommit })
+      ).toThrow(/CPA v8\.1\.29/);
+    }
 
     // Schema v1 and single-arch hybrid fields fail closed in validateV2Pairing.
     expect(() =>
@@ -795,7 +997,7 @@ describe('v2 beta release contract', () => {
       validateInfo({ ...fixtureInfo, compatibility: { minimum_cpa_version: 'v8.0.54' } }, v2Tag, {
         allowV2Beta: true,
       })
-    ).toThrow(/CPA v8\.1\.12/);
+    ).toThrow(/CPA v8\.1\.29/);
 
     // Half-baked mix (e.g. dual-arch docker + single-arch native) is always rejected.
     const halfBaked = structuredClone(fixtureInfo);

@@ -2473,7 +2473,7 @@ describe('GitHub Actions workflow integrity', () => {
           size: Buffer.byteLength(composeText),
         },
         cpa: {
-          version: '8.1.12',
+          version: '8.1.29',
           artifacts: {
             'linux/amd64': { artifact_id: 'sha256:' + '3'.repeat(64) },
             'linux/arm64': { artifact_id: 'sha256:' + '4'.repeat(64) },
