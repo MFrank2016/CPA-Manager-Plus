@@ -834,6 +834,7 @@
     "copied": "Copied",
     "copied_to_clipboard": "Copied {{label}}",
     "hide": "Hide",
+    "show": "Show",
     "reveal": "Reveal",
     "select_all": "Select all"
   },
@@ -2609,7 +2610,12 @@
     "value_output_tokens": "Output tokens",
     "value_recent": "Last seen",
     "value_source_monitoring": "Request monitoring",
-    "value_source_recent": "Recent requests"
+    "value_source_recent": "Recent requests",
+    "detail_quota_unavailable_windows": "Pending removal / inactive windows",
+    "detail_plugin_tab_load_failed": "Unable to load plugin tab",
+    "detail_plugin_tab_load_failed_desc": "The plugin extension page could not be loaded.",
+    "runtime_only_reauth_unavailable": "Reauthentication is unavailable for runtime-only credentials",
+    "reauth_select_oauth_entry": "Multiple OAuth login entries exist for this provider; please choose one on the OAuth page"
   },
   "auth_files": {
     "upload_button": "Upload File",
@@ -3303,6 +3309,9 @@
     "plugin_section_title": "Plugin OAuth Channels",
     "plugin_section_hint": "Only enabled plugins that support OAuth are listed",
     "plugins_load_failed": "Failed to load OAuth plugins. Please retry.",
+    "plugins_loading": "Loading plugins…",
+    "plugin_extension_badge": "Plugin",
+    "target_provider_unavailable": "Provider \"{{provider}}\" is not available. The plugin may be disabled or not installed.",
     "import_section_title": "Credential File Import",
     "import_section_hint": "Upload a service account key file directly without browser callbacks",
     "other_methods_section_title": "Other Sign-In & Binding Methods",
@@ -5592,6 +5601,8 @@
     "more_actions_for": "More actions for {{name}}",
     "edit_config": "Edit config",
     "oauth_login": "OAuth login",
+    "oauth_login_for": "OAuth login · {{name}}",
+    "oauth_entry_deeplink": "Open {{name}} OAuth login",
     "reinstall_plugin": "Reinstall",
     "reinstall_confirm_title": "Reinstall plugin",
     "reinstall_confirm_message": "This will delete {{name}} first, then reinstall it from the plugin store. If deletion succeeds but installation fails, the plugin will remain deleted. Continue?",
@@ -5630,7 +5641,9 @@
     "invalid_json": "Enter valid JSON content",
     "expected_array": "Enter a JSON list",
     "expected_object": "Enter a JSON object",
-    "invalid_enum": "Choose one of the available options"
+    "invalid_enum": "Choose one of the available options",
+    "state_refresh_timeout": "The update was sent, but the plugin status did not settle in time. Refreshing plugin list.",
+    "catalog_access_revoked": "Plugin catalog access revoked ({{status}})"
   },
   "plugin_store": {
     "title": "Plugin Store",
@@ -5748,7 +5761,8 @@
     "gate_step3_prompt": "Type \"{{token}}\" to confirm",
     "gate_step3_action": "Install this plugin",
     "gate_step3_action_update": "Update this plugin",
-    "gate_step3_hint": "Enter the exact identifier shown above."
+    "gate_step3_hint": "Enter the exact identifier shown above.",
+    "install_refresh_timeout": "The installation request was sent, but the store status did not settle in time. Refreshing plugin store."
   },
   "plugin_resource": {
     "title": "Plugin Page",
@@ -5761,7 +5775,10 @@
     "empty_src": "Plugin page URL is empty",
     "empty_src_desc": "This plugin menu does not provide a page URL that can be opened.",
     "unsupported_target": "This plugin page cannot be displayed",
-    "unsupported_target_desc": "Plugin pages must be served from this deployment's own /v0/resource/plugins/ namespace. External, data:, and blob: URLs are not supported."
+    "unsupported_target_desc": "Plugin pages must be served from this deployment's own /v0/resource/plugins/ namespace. External, data:, and blob: URLs are not supported.",
+    "manage_plugins": "Manage Plugins",
+    "plugins_disabled": "Plugins are disabled",
+    "plugins_disabled_desc": "Enable plugins in Plugin Management to access plugin pages."
   },
   "system_info": {
     "title": "System Info",
