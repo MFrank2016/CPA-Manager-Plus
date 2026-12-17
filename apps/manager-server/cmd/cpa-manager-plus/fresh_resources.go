@@ -188,6 +188,9 @@ func legacyBridgePresentsSavedKey(r *http.Request) bool {
 	if proxysvc.IsCPAV8PluginQuotaPath(path) {
 		return proxysvc.CPAV8PluginQuotaMethodAllowed(r.Method) && proxysvc.IsCanonicalV8PluginQuotaRequest(r)
 	}
+	if proxysvc.IsCPAV8PluginRoutePath(path) {
+		return proxysvc.CPAV8PluginRouteMethodAllowed(r.Method) && proxysvc.IsCanonicalV8PluginRouteRequest(r)
+	}
 	cleaned := strings.TrimRight(path, "/")
 	if cleaned == "/v0/resource/plugins" || strings.HasPrefix(cleaned, "/v0/resource/plugins/") {
 		return true
@@ -1862,9 +1865,18 @@ func legacyBridgeDynamicPathAllowed(resource, method string, allowed func(...str
 	if proxysvc.IsCPAV8PluginQuotaPath("/" + resource) {
 		return proxysvc.CPAV8PluginQuotaMethodAllowed(method)
 	}
+	if proxysvc.IsCPAV8PluginRoutePath("/" + resource) {
+		return proxysvc.CPAV8PluginRouteMethodAllowed(method)
+	}
 	const management = "v0/management/"
 	if !strings.HasPrefix(resource, management) {
 		return false
+	}
+	if proxysvc.IsCPAPluginManagementPath("/" + resource) {
+		if cpampLegacyClientKeyWriteReplaced("/"+resource, method) {
+			return false
+		}
+		return allowed(http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodHead)
 	}
 	path := strings.TrimPrefix(resource, management)
 	parts := strings.Split(path, "/")

@@ -346,7 +346,8 @@ func IsNonCanonicalProxyNamespaceRequest(r *http.Request) bool {
 		IsNonCanonicalV8ModelsRefreshRequest(r) ||
 		IsNonCanonicalV8CredentialsRequest(r) ||
 		IsNonCanonicalV8OAuthRequest(r) ||
-		IsNonCanonicalV8PluginQuotaRequest(r) {
+		IsNonCanonicalV8PluginQuotaRequest(r) ||
+		IsNonCanonicalV8PluginRouteRequest(r) {
 		return true
 	}
 	if IsCanonicalProxyRequest(r) {

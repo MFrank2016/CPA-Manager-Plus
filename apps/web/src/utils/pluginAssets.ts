@@ -8,8 +8,7 @@ export const getPluginTitle = (plugin: Pick<PluginListEntry, 'id' | 'metadata'>)
 
 // A plugin page may only be loaded from this deployment's own plugin resource
 // namespace. External http(s), data:, blob: and bare relative targets are
-// unsupported: the sandbox document is served with an opaque-origin CSP, so
-// only a same-origin prefix URL keeps the response under Manager control.
+// unsupported so only same-origin prefix URLs stay under Manager control.
 export const isSupportedPluginResourcePath = (value: string): boolean => {
   const trimmed = value.trim();
   if (!trimmed.startsWith(PLUGIN_RESOURCE_PATH_PREFIX)) return false;
@@ -38,8 +37,7 @@ const documentOrigin = (): string => {
 // Plugin resources are answered at the origin root by the Manager proxy. The
 // console's configured API base therefore contributes only its origin: the
 // `/api/v2/cpamp` namespace never serves plugin documents, and a cross-origin
-// base cannot satisfy the admin document's `frame-src 'self'` policy or the
-// Manager's opaque-origin sandbox response contract.
+// base cannot satisfy the admin document's `frame-src 'self'` policy.
 export const resolvePluginAssetURL = (value: string, apiBase: string): string => {
   const trimmed = value.trim();
   if (!isSupportedPluginResourcePath(trimmed)) return '';

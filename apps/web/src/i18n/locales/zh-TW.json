@@ -5680,7 +5680,7 @@
     "install_confirm_title": "安裝插件",
     "install_confirm_message": "將下載 {{target}} 並安裝到本機插件目錄，是否繼續？",
     "install_security_warning_title": "第三方插件可以存取服務內的資料",
-    "install_security_warning_message": "插件會在代理服務內部執行，可能讀取你的憑證、請求和回應。請只安裝你信任的插件，尤其要謹慎安裝非官方 router-for-me 組織發布的插件。",
+    "install_security_warning_message": "插件會在代理服務內部執行，其介面也在與主控台相同的來源中載入，可能讀取你的憑證、請求、回應以及主控台工作階段儲存空間。請只安裝你信任的插件，尤其要謹慎安裝非官方 router-for-me 組織發布的插件。",
     "update_confirm_title": "更新插件",
     "update_confirm_message": "將下載並安裝 {{target}} 的最新版本，是否繼續？",
     "install_version_label": "指定版本（可選）",
@@ -5732,7 +5732,7 @@
     "gate_title": "安裝 {{name}}",
     "gate_title_update": "更新 {{name}}",
     "gate_warning": "第三方插件可以存取服務內的資料。",
-    "gate_effect_runs_code": "該插件會在代理服務內部執行第三方程式碼，並可能存取憑證、請求和回應。",
+    "gate_effect_runs_code": "該插件會在代理服務與主控台同來源環境中執行第三方程式碼，並可能存取憑證、請求、回應及主控台工作階段儲存空間。",
     "gate_effect_no_review": "它並非由官方組織 router-for-me 發布或審核，後續版本的行為可能變化。",
     "gate_effect_restart": "安裝會修改本機插件目錄，並可能需要重新啟動服務。",
     "gate_untrusted_alert": "僅在你完全信任該插件的作者、儲存庫和來源時繼續。",
@@ -5756,7 +5756,7 @@
     "empty_src": "插件頁面地址為空",
     "empty_src_desc": "該插件選單沒有提供可開啟的頁面地址。",
     "unsupported_target": "無法顯示該插件頁面",
-    "unsupported_target_desc": "插件頁面必須由本網站自身的 /v0/resource/plugins/ 命名空間提供。由於插件頁面在沙箱來源中執行，依賴同源存取、外部位址、data: 與 blob: 的頁面不受支援。"
+    "unsupported_target_desc": "插件頁面必須由本網站自身的 /v0/resource/plugins/ 命名空間提供。外部位址、data: 與 blob: URL 不受支援。"
   },
   "system_info": {
     "title": "系統資訊",
