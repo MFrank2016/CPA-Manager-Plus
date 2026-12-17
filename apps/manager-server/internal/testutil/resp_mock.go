@@ -545,16 +545,17 @@ func (s *MockRESPServer) serveConn(conn net.Conn) {
 			var popped []string
 			var rejectMsg string
 			rejected := false
-			if s.opts.PopFunc != nil {
-				popped, rejectMsg, rejected = s.opts.PopFunc(cmd, q, count)
-				rejected = rejected || strings.HasPrefix(strings.TrimSpace(rejectMsg), "-") || (rejectMsg != "" && popped == nil)
-			} else if len(s.queue) > 0 {
+			if s.opts.PopFunc == nil && len(s.queue) > 0 {
 				// Match CPA's PopOldest(count) FIFO ordering for both LPOP and RPOP.
 				n := min(count, len(s.queue))
 				popped = append([]string(nil), s.queue[:n]...)
 				s.queue = append([]string(nil), s.queue[n:]...)
 			}
 			s.mu.Unlock()
+			if s.opts.PopFunc != nil {
+				popped, rejectMsg, rejected = s.opts.PopFunc(cmd, q, count)
+				rejected = rejected || strings.HasPrefix(strings.TrimSpace(rejectMsg), "-") || (rejectMsg != "" && popped == nil)
+			}
 			if rejected {
 				if !strings.HasPrefix(rejectMsg, "-") {
 					rejectMsg = "-" + rejectMsg
