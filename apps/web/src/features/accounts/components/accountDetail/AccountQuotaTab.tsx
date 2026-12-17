@@ -216,15 +216,29 @@ export function AccountQuotaTab({
   const { t, i18n } = useTranslation();
   const history = detailView.history;
   const allWindows = detailView.quota.windows;
-  const standardWindows = allWindows.filter(
+  const activeWindows = allWindows.filter(
+    (window) => window.availability !== 'pending_absent' && window.availability !== 'inactive'
+  );
+  const unavailableWindows = allWindows.filter(
+    (window) => window.availability === 'pending_absent' || window.availability === 'inactive'
+  );
+  const standardWindows = activeWindows.filter(
     (window) => getAccountQuotaSemanticGroup(window) === 'standard'
   );
-  const modelWindows = allWindows.filter(
+  const modelWindows = activeWindows.filter(
     (window) => getAccountQuotaSemanticGroup(window) === 'model'
   );
-  const otherQuotaItems = allWindows.filter(
+  const otherQuotaItems = activeWindows.filter(
     (window) => getAccountQuotaSemanticGroup(window) === 'other'
   );
+  const rowScopeKey =
+    (detailView.identity as { rowKey?: string } | undefined)?.rowKey ??
+    detailView.selectionKey ??
+    '';
+  const [expandedUnavailableForRowKey, setExpandedUnavailableForRowKey] = useState<string | null>(
+    null
+  );
+  const unavailableExpanded = expandedUnavailableForRowKey === rowScopeKey;
 
   const formatNumber = (value: number) => new Intl.NumberFormat(i18n.language).format(value);
   const formatTime = (value: number | null) =>
@@ -331,7 +345,7 @@ export function AccountQuotaTab({
         </DrawerNotice>
       ) : null}
 
-      {standardWindows.length > 0 || allWindows.length === 0 ? (
+      {standardWindows.length > 0 || activeWindows.length === 0 ? (
         <DrawerSectionCard
           icon={<IconDatabaseZap size={15} />}
           title={t('accounts.detail_quota_standard_title', { defaultValue: '标准额度' })}
@@ -590,6 +604,48 @@ export function AccountQuotaTab({
             ) : null}
           </div>
         </DrawerSectionCard>
+      ) : null}
+
+      {unavailableWindows.length > 0 ? (
+        <details
+          open={unavailableExpanded}
+          className={styles.configurationRawDataDetails}
+          data-quota-unavailable-disclosure="true"
+        >
+          <summary
+            onClick={(event) => {
+              event.preventDefault();
+              setExpandedUnavailableForRowKey((current) =>
+                current === rowScopeKey ? null : rowScopeKey
+              );
+            }}
+          >
+            <span className={styles.configurationRawDataSummaryLabel}>
+              <span>
+                {t('accounts.detail_quota_unavailable_windows', {
+                  defaultValue: 'Pending removal / inactive windows',
+                })}
+              </span>
+            </span>
+            <span className={styles.configurationRawDataBadge} data-quota-unavailable-count="true">
+              {unavailableWindows.length}
+            </span>
+          </summary>
+          {unavailableExpanded ? (
+            <div className={styles.configurationRawDataBody}>
+              <div className={styles.quotaCardList}>
+                {unavailableWindows.map((window) => (
+                  <QuotaWindowCard
+                    key={window.key}
+                    window={window}
+                    mode={getAccountQuotaSemanticGroup(window)}
+                    locale={i18n.language}
+                  />
+                ))}
+              </div>
+            </div>
+          ) : null}
+        </details>
       ) : null}
     </div>
   );
