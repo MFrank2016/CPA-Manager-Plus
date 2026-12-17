@@ -187,6 +187,9 @@ func (e *Executor) EnableDestinationWithLoopback(root, gatewayAuth, address stri
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.destination = &destination{root: abs, port: port, child: child, gatewayAuth: auth, listenLoopback: listenLoopback, listenHost: listenHost}
+	if err := e.restoreOriginStageRequestLocked(); err != nil {
+		return err
+	}
 	_, err = e.destination.load()
 	return err
 }
