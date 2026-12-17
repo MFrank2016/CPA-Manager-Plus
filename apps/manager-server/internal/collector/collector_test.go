@@ -3817,13 +3817,13 @@ func TestRetainedPollRecoveryClearsHadPollErrorResumesHeartbeatCadenceFullBatche
 	steps := []pollStep{
 		{nextNowMS: 10_500, dialErr: true},                                       // 1 @ 10_000: pre-pop transient error -> sets HadPollError
 		{nextNowMS: 11_500, body: `[]`},                                          // 2 @ 10_500: recovery -> persists obs #0 (HadPollError=true, ForceGapAdvance=false)
-		{nextNowMS: 12_500, body: `[]`},                                          // 3 @ 11_500: < 5s heartbeat -> must NOT persist
-		{nextNowMS: 20_000, body: `[]`},                                          // 4 @ 12_500: < 5s heartbeat -> must NOT persist
-		{nextNowMS: 35_000, body: `[` + eventJSON(1) + `,` + eventJSON(2) + `]`}, // 5 @ 20_000: full batch (>= batchSize=2) -> persists heartbeat #1
+		{nextNowMS: 12_500, body: `[]`},                                          // 3 @ 11_500: < 11.25s heartbeat -> must NOT persist
+		{nextNowMS: 22_000, body: `[]`},                                          // 4 @ 12_500: < 11.25s heartbeat -> must NOT persist
+		{nextNowMS: 35_000, body: `[` + eventJSON(1) + `,` + eventJSON(2) + `]`}, // 5 @ 22_000: full batch (>= batchSize=2, >= 11.25s) -> persists heartbeat #1
 		{nextNowMS: 50_000, body: `[` + eventJSON(3) + `,` + eventJSON(4) + `]`}, // 6 @ 35_000: full batch -> persists heartbeat #2
 		{nextNowMS: 65_000, body: `[` + eventJSON(5) + `,` + eventJSON(6) + `]`}, // 7 @ 50_000: full batch -> persists heartbeat #3
 		{nextNowMS: 67_000, body: `[` + eventJSON(7) + `,` + eventJSON(8) + `]`}, // 8 @ 65_000: full batch (>54.5s total > 45s budget, no false gap!) -> persists heartbeat #4
-		{nextNowMS: 68_000, body: `[]`},                                          // 9 @ 67_000: < 5s after 65_000 -> advances lastHealthyPollMS=67_000 without persisting
+		{nextNowMS: 68_000, body: `[]`},                                          // 9 @ 67_000: < 11.25s after 65_000 -> advances lastHealthyPollMS=67_000 without persisting
 	}
 
 	var stepIdx atomic.Int32
@@ -3903,10 +3903,10 @@ func TestRetainedPollRecoveryClearsHadPollErrorResumesHeartbeatCadenceFullBatche
 
 	// Expected persisted observations:
 	// 0: recovery at 10_500 (HadPollError=true, ForceGapAdvance=false)
-	// 1..4: full-batch heartbeats at 20_000, 35_000, 50_000, 65_000 (HadPollError=false, ForceGapAdvance=false)
+	// 1..4: full-batch heartbeats at 22_000, 35_000, 50_000, 65_000 (HadPollError=false, ForceGapAdvance=false)
 	// 5: flushRetainedStop at 67_000 (HadPollError=false, ForceGapAdvance=false)
 	// Crucially: steps 3 (11_500) and 4 (12_500) MUST NOT have persisted!
-	wantTimes := []int64{10_500, 20_000, 35_000, 50_000, 65_000, 67_000}
+	wantTimes := []int64{10_500, 22_000, 35_000, 50_000, 65_000, 67_000}
 	if len(got) != len(wantTimes) {
 		t.Fatalf("observed count = %d, want %d; events=%+v", len(got), len(wantTimes), got)
 	}
@@ -7789,5 +7789,106 @@ func TestConsumeSubscribeUncleanCancelAndTrialHoldDisconnectNotification(t *test
 		if got := discCount.Load(); got < 1 || !manager.Status().SourceContinuityRisk {
 			t.Fatalf("disconnect notification was suppressed across TrialHold: disconnects=%d status=%+v", got, manager.Status())
 		}
+	})
+}
+
+func TestHeartbeatPersistIntervalMS(t *testing.T) {
+	cases := []struct {
+		name     string
+		budgetMS int64
+		verified bool
+		want     int64
+	}{
+		{name: "verified_45s_budget", budgetMS: 45_000, verified: true, want: 11_250},
+		{name: "verified_120s_budget_capped_at_30s", budgetMS: 120_000, verified: true, want: 30_000},
+		{name: "verified_240s_budget_capped_at_30s", budgetMS: 240_000, verified: true, want: 30_000},
+		{name: "verified_7500ms_budget", budgetMS: 7_500, verified: true, want: 1_875},
+		{name: "verified_2000ms_budget", budgetMS: 2_000, verified: true, want: 500},
+		{name: "verified_400ms_budget_floored_at_200ms", budgetMS: 400, verified: true, want: 200},
+		{name: "verified_1ms_budget_floored_at_200ms", budgetMS: 1, verified: true, want: 200},
+		{name: "verified_zero_budget_uses_unverified_default", budgetMS: 0, verified: true, want: 11_250},
+		{name: "verified_negative_budget_uses_unverified_default", budgetMS: -1, verified: true, want: 11_250},
+		{name: "unverified_zero_budget", budgetMS: 0, verified: false, want: 11_250},
+		{name: "unverified_ignores_positive_budget", budgetMS: 2_000, verified: false, want: 11_250},
+		{name: "unverified_ignores_large_budget", budgetMS: 120_000, verified: false, want: 11_250},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := heartbeatPersistIntervalMS(tc.budgetMS, tc.verified); got != tc.want {
+				t.Fatalf("heartbeatPersistIntervalMS(%d, %v) = %d, want %d", tc.budgetMS, tc.verified, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRetainedPollHTTPHeartbeatPersistenceCadence(t *testing.T) {
+	runScenario := func(t *testing.T, budgetMS int64, verified bool, probeTimes []int64, wantObserved []int64) {
+		t.Helper()
+		db := newTestStore(t)
+		cfg := testConfig(t, "http")
+		manager := NewManager(cfg, db)
+
+		var obsMu sync.Mutex
+		var observed []int64
+		manager.SetObservationCallbacks(func(_ context.Context, ev ObservationEvent) error {
+			obsMu.Lock()
+			observed = append(observed, ev.ObservedAtMS)
+			obsMu.Unlock()
+			return nil
+		}, nil)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		manager.mu.Lock()
+		manager.cancel = cancel
+		manager.starts = 1
+		manager.status.Collector = "running"
+		manager.mu.Unlock()
+
+		runtimeCfg := RuntimeConfig{
+			CPAUpstreamURL:          "http://cpa.local",
+			ManagementKey:           "secret",
+			CollectorMode:           "http",
+			RetentionBudgetMS:       budgetMS,
+			RetentionBudgetVerified: verified,
+		}
+		sourceID := ComputeSourceID("http", runtimeCfg, cfg.Queue)
+		obs := &pollRunObservationState{}
+		for _, nowMS := range probeTimes {
+			manager.recordRetainedPollSuccess(ctx, 1, "http", runtimeCfg, sourceID, obs, nowMS, 0, false)
+		}
+
+		obsMu.Lock()
+		got := append([]int64(nil), observed...)
+		obsMu.Unlock()
+		if len(got) != len(wantObserved) {
+			t.Fatalf("observed times = %v, want %v", got, wantObserved)
+		}
+		for i := range wantObserved {
+			if got[i] != wantObserved[i] {
+				t.Fatalf("observed[%d] = %d, want %d (all=%v)", i, got[i], wantObserved[i], got)
+			}
+		}
+	}
+
+	t.Run("default_45s_budget_persists_every_11250ms", func(t *testing.T) {
+		runScenario(t, MaxRetainedQueueOutageMS, true,
+			[]int64{10_000, 15_000, 21_249, 21_250, 32_499, 32_500},
+			[]int64{10_000, 21_250, 32_500},
+		)
+	})
+
+	t.Run("large_verified_budget_caps_heartbeat_at_30s", func(t *testing.T) {
+		runScenario(t, 240_000, true,
+			[]int64{10_000, 25_000, 39_999, 40_000, 69_999, 70_000},
+			[]int64{10_000, 40_000, 70_000},
+		)
+	})
+
+	t.Run("short_verified_budget_scales_heartbeat_within_budget", func(t *testing.T) {
+		runScenario(t, 4_000, true,
+			[]int64{10_000, 10_999, 11_000, 11_999, 12_000},
+			[]int64{10_000, 11_000, 12_000},
+		)
 	})
 }

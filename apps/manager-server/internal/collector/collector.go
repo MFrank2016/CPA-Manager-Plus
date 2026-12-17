@@ -212,22 +212,30 @@ const trialHoldCollectorPollInterval = 100 * time.Millisecond
 // MaxRetainedQueueOutageMS bounds the FIFO queue outage duration across which
 // CPA's 60s retained queue can recover without an unreplayed gap.
 const (
-	MaxRetainedQueueOutageMS         int64 = 45_000
-	RetainedQueueHeartbeatIntervalMS int64 = 5_000
-	minSubscribePingIntervalMS       int64 = 250
-	minSubscribePersistIntervalMS    int64 = 200
+	MaxRetainedQueueOutageMS            int64 = 45_000
+	RetainedQueueHeartbeatIntervalMS    int64 = 5_000
+	MaxRetainedQueueHeartbeatIntervalMS int64 = 30_000
+	minRetainedQueueHeartbeatIntervalMS int64 = 200
+	minSubscribePingIntervalMS          int64 = 250
 )
 
 func heartbeatPersistIntervalMS(budgetMS int64, verified bool) int64 {
-	interval := RetainedQueueHeartbeatIntervalMS
 	if verified && budgetMS > 0 {
-		quarter := budgetMS / 4
-		if quarter < minSubscribePersistIntervalMS {
-			quarter = minSubscribePersistIntervalMS
+		interval := budgetMS / 4
+		if interval < minRetainedQueueHeartbeatIntervalMS {
+			return minRetainedQueueHeartbeatIntervalMS
 		}
-		if quarter < interval {
-			interval = quarter
+		if interval > MaxRetainedQueueHeartbeatIntervalMS {
+			return MaxRetainedQueueHeartbeatIntervalMS
 		}
+		return interval
+	}
+	interval := MaxRetainedQueueOutageMS / 4
+	if interval < RetainedQueueHeartbeatIntervalMS {
+		return RetainedQueueHeartbeatIntervalMS
+	}
+	if interval > MaxRetainedQueueHeartbeatIntervalMS {
+		return MaxRetainedQueueHeartbeatIntervalMS
 	}
 	return interval
 }

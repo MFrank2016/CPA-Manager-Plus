@@ -405,13 +405,17 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 		legacyContext.DatabaseMaintenance = freshDatabaseStatusProvider{dbPath: dbPath}
 	}
 	a.legacyStore = legacyStore
+	legacyStore.SetDerivedMaintenanceInitialDelay(18 * time.Second)
 	a.accountHistoryRollupWorker = worker.NewAccountHistoryRollupWorker(legacyStore)
+	a.accountHistoryRollupWorker.SetInitialDelay(0)
 	a.usageDerivedRollupWorker = worker.NewUsagePricingRollupWorker(legacyStore)
+	a.usageDerivedRollupWorker.SetInitialDelay(3 * time.Second)
 	if legacyContext.ModelPriceService != nil {
 		legacyContext.ModelPriceService.SetPricesChangedNotifier(a.usageDerivedRollupWorker.Wake)
 	}
 	if cfg.DashboardHourlyRollupEnabled {
 		a.usageHourlyAggregateWorker = worker.NewUsageHourlyAggregateWorker(legacyStore)
+		a.usageHourlyAggregateWorker.SetInitialDelay(6 * time.Second)
 	}
 	if cfg.DashboardHourlyRollupEnabled && legacyContext.UsageService != nil && legacyContext.ManagerConfigService != nil {
 		initialDays := 0
@@ -435,6 +439,7 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 	legacyCollector.SetRuntimeIncarnationFunc(a.embeddedRuntimeIncarnation)
 	// derived usage rollups so archive verification and retention have complete coverage.
 	initialProjection := identityprojection.NewWorker(legacyStore.IdentityProjections)
+	initialProjection.SetPeriodicPhaseOffset(9 * time.Second)
 	a.usageProjection = initialProjection
 	a.initialUsageProjection = initialProjection
 	if legacyContext.UsageService != nil {
@@ -454,18 +459,6 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 		})
 	}
 	a.usageCacheMigrationWorker = worker.NewUsageCacheAccountingMigrationWorker(legacyStore, func() {
-		if a.accountHistoryRollupWorker != nil {
-			a.accountHistoryRollupWorker.Wake()
-		}
-		if a.usageDerivedRollupWorker != nil {
-			a.usageDerivedRollupWorker.Wake()
-		}
-		if a.usageHourlyAggregateWorker != nil {
-			a.usageHourlyAggregateWorker.Wake()
-		}
-		if a.usageProjection != nil {
-			a.usageProjection.Wake()
-		}
 		a.launchBackground(func() {
 			workerCtx := a.lifecycleContext(a.runCtx)
 			if workerCtx == nil {
@@ -485,6 +478,20 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 				retention.Start(workerCtx)
 			}
 		})
+	})
+	a.usageCacheMigrationWorker.SetDerivedInvalidatedCallback(func() {
+		if a.accountHistoryRollupWorker != nil {
+			a.accountHistoryRollupWorker.Wake()
+		}
+		if a.usageDerivedRollupWorker != nil {
+			a.usageDerivedRollupWorker.Wake()
+		}
+		if a.usageHourlyAggregateWorker != nil {
+			a.usageHourlyAggregateWorker.Wake()
+		}
+		if a.usageProjection != nil {
+			a.usageProjection.Wake()
+		}
 	})
 	legacyCollector.SetUsageEventHandler(worker.NewUsageEventFanout(
 		a.accountHistoryRollupWorker,

@@ -1940,3 +1940,55 @@ func TestStopUpgradeWorkerFailsClosedWithinBoundedReapDeadlineWhenChildUnreaped(
 		}
 	})
 }
+
+// TestCentralReaperFallbackIntervalAndImmediateChildWakeUp guards the low-spec
+// reaping design: the fallback ticker must stay at 500ms (not 15ms), while a
+// supervised child that exits immediately must still be reaped promptly through
+// SIGCHLD wake-up rather than waiting for the fallback tick.
+func TestCentralReaperFallbackIntervalAndImmediateChildWakeUp(t *testing.T) {
+	if centralReaperFallbackInterval != 500*time.Millisecond {
+		t.Fatalf("centralReaperFallbackInterval = %s, want 500ms", centralReaperFallbackInterval)
+	}
+
+	reaper := newCentralReaper()
+	defer reaper.stop()
+
+	// /bin/sh exits immediately and is not instrumented, so the child exits in
+	// a few milliseconds even under -race. The 250ms budget is well below the
+	// 500ms fallback tick, so only a SIGCHLD wake-up can satisfy it.
+	spec := ChildSpec{
+		Name:       "reaper-fast-exit",
+		Prefix:     "[reaper-fast-exit] ",
+		Executable: "/bin/sh",
+		Args:       []string{"-c", "exit 0"},
+		Dir:        t.TempDir(),
+		Env:        []string{"PATH=/bin:/usr/bin"},
+	}
+	reapedCh := make(chan syscall.WaitStatus, 1)
+	started := time.Now()
+	child, err := reaper.startChild(spec, false, nil, nil, func(status syscall.WaitStatus) {
+		reapedCh <- status
+	})
+	if err != nil {
+		t.Fatalf("startChild: %v", err)
+	}
+
+	const promptReapBudget = 250 * time.Millisecond
+	select {
+	case status := <-reapedCh:
+		if elapsed := time.Since(started); elapsed >= promptReapBudget {
+			t.Fatalf("immediate child exit was reaped after %s, want well under %s (fallback tick is %s)", elapsed, promptReapBudget, centralReaperFallbackInterval)
+		}
+		if !status.Exited() && !status.Signaled() {
+			t.Fatalf("unexpected wait status for immediate child exit: %#v", status)
+		}
+	case <-time.After(promptReapBudget):
+		t.Fatalf("immediate child exit was not reaped via SIGCHLD within %s (fallback tick is %s)", promptReapBudget, centralReaperFallbackInterval)
+	}
+
+	select {
+	case <-child.exitCh:
+	default:
+		t.Fatal("expected child.exitCh to be closed after reaping")
+	}
+}
