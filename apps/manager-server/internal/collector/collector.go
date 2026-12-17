@@ -194,9 +194,32 @@ const trialHoldCollectorPollInterval = 100 * time.Millisecond
 // MaxRetainedQueueOutageMS bounds the FIFO queue outage duration across which
 // CPA's 60s retained queue can recover without an unreplayed gap.
 const (
-	MaxRetainedQueueOutageMS         int64 = 45_000
-	RetainedQueueHeartbeatIntervalMS int64 = 5_000
+	MaxRetainedQueueOutageMS            int64 = 45_000
+	RetainedQueueHeartbeatIntervalMS    int64 = 5_000
+	MaxRetainedQueueHeartbeatIntervalMS int64 = 30_000
+	minRetainedQueueHeartbeatIntervalMS int64 = 200
 )
+
+func heartbeatPersistIntervalMS(budgetMS int64, verified bool) int64 {
+	if verified && budgetMS > 0 {
+		interval := budgetMS / 4
+		if interval < minRetainedQueueHeartbeatIntervalMS {
+			return minRetainedQueueHeartbeatIntervalMS
+		}
+		if interval > MaxRetainedQueueHeartbeatIntervalMS {
+			return MaxRetainedQueueHeartbeatIntervalMS
+		}
+		return interval
+	}
+	interval := MaxRetainedQueueOutageMS / 4
+	if interval < RetainedQueueHeartbeatIntervalMS {
+		return RetainedQueueHeartbeatIntervalMS
+	}
+	if interval > MaxRetainedQueueHeartbeatIntervalMS {
+		return MaxRetainedQueueHeartbeatIntervalMS
+	}
+	return interval
+}
 
 var errPreObserveSeqUnavailable = errors.New("usage monitoring disable sequence unavailable")
 
@@ -974,7 +997,7 @@ func (m *Manager) recordRetainedPollSuccess(ctx context.Context, runID uint64, t
 		obs.unreplayedLoss ||
 		obs.hadPollError ||
 		obs.lastPersistedAtMS == 0 ||
-		nowMS-obs.lastPersistedAtMS >= RetainedQueueHeartbeatIntervalMS
+		nowMS-obs.lastPersistedAtMS >= heartbeatPersistIntervalMS(budgetMS, verified)
 	if needPersist {
 		ev := ObservationEvent{
 			RunID:                   runID,
