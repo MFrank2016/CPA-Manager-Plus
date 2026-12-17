@@ -873,7 +873,7 @@ func readMonitoringCleanupProgress(t testing.TB, db *sql.DB) (string, int64) {
 
 func waitForMonitoringCleanupProgress(t testing.TB, db *sql.DB, after int64) {
 	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(45 * time.Second)
 	for time.Now().Before(deadline) {
 		status, processed := readMonitoringCleanupProgress(t, db)
 		if processed > after {

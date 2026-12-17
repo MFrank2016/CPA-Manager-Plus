@@ -399,12 +399,19 @@ func (w *syncLineWriter) writePrefixedLine(prefix, line string) {
 // Reaping design justification:
 // A single central reaper goroutine owns all child and orphan reaping via
 // syscall.Wait4(-1, &wstatus, syscall.WNOHANG, nil), triggered by SIGCHLD and a
-// short periodic poll. We never call exec.Cmd.Wait(). Instead, child.Start()
+// low-frequency fallback poll (centralReaperFallbackInterval). We never call
+// exec.Cmd.Wait(). Instead, child.Start()
 // and registration of the child's PID in reaper.children[pid] happen while
 // holding reaper.mu, and the reaper loop also holds reaper.mu around Wait4(-1).
 // This guarantees Wait4(-1) can never reap a freshly spawned supervised child
 // before its PID is registered, while any reparented orphan zombie (such as a
 // residual grandchild) is automatically reaped without stealing supervised PIDs.
+// centralReaperFallbackInterval is the safety-net poll interval for reaping.
+// Child exits normally wake the loop immediately via SIGCHLD; this fallback
+// exists only for missed/deduped signals and orphaned zombies. Keeping it at
+// 500ms avoids burning a low-spec CPU with 15ms polling.
+const centralReaperFallbackInterval = 500 * time.Millisecond
+
 type centralReaper struct {
 	mu       sync.Mutex
 	children map[int]*runningChild
@@ -439,7 +446,7 @@ func (r *centralReaper) stop() {
 
 func (r *centralReaper) loop() {
 	defer close(r.doneCh)
-	ticker := time.NewTicker(15 * time.Millisecond)
+	ticker := time.NewTicker(centralReaperFallbackInterval)
 	defer ticker.Stop()
 	for {
 		r.reapAvailable()

@@ -2,6 +2,8 @@ package identityprojection
 
 import (
 	"context"
+	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -11,26 +13,43 @@ import (
 )
 
 type mockRepo struct {
-	catchUpCount  int32
-	pending       bool
-	catchUpErr    error
-	recordFailErr error
+	catchUpCount    int32
+	recordFailCount int32
+	pending         bool
+	catchUpErr      error
+	recordFailErr   error
+	mu              sync.Mutex
+	catchUpFn       func(ctx context.Context, limit int, nowMS int64) (ports.CatchUpResult, error)
+	onCatchUp       func(time.Time)
 }
 
 func (m *mockRepo) CatchUp(ctx context.Context, limit int, nowMS int64) (ports.CatchUpResult, error) {
 	atomic.AddInt32(&m.catchUpCount, 1)
-	if m.catchUpErr != nil {
-		return ports.CatchUpResult{}, m.catchUpErr
+	m.mu.Lock()
+	fn := m.catchUpFn
+	onCatchUp := m.onCatchUp
+	pending := m.pending
+	catchUpErr := m.catchUpErr
+	m.mu.Unlock()
+	if onCatchUp != nil {
+		onCatchUp(time.Now())
+	}
+	if fn != nil {
+		return fn(ctx, limit, nowMS)
+	}
+	if catchUpErr != nil {
+		return ports.CatchUpResult{}, catchUpErr
 	}
 	return ports.CatchUpResult{
 		Processed:            limit,
 		LastProcessedEventID: int64(limit),
 		TargetEventID:        int64(limit),
-		Pending:              m.pending,
+		Pending:              pending,
 	}, nil
 }
 
 func (m *mockRepo) RecordFailure(ctx context.Context, err error, nowMS int64) error {
+	atomic.AddInt32(&m.recordFailCount, 1)
 	return m.recordFailErr
 }
 
@@ -80,4 +99,243 @@ func TestWorkerLifecycle(t *testing.T) {
 	// Cancel context and verify shutdown
 	cancel()
 	time.Sleep(20 * time.Millisecond)
+}
+
+func TestWorkerBusyBackoffAndSkipsRecordFailure(t *testing.T) {
+	busyErr := errors.New("database is locked (SQLITE_BUSY)")
+	nonBusyErr := errors.New("unexpected schema error")
+
+	var mu sync.Mutex
+	nextErr := busyErr
+	nextResult := ports.CatchUpResult{}
+	repo := &mockRepo{
+		catchUpFn: func(context.Context, int, int64) (ports.CatchUpResult, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return nextResult, nextErr
+		},
+	}
+
+	w := NewWorker(repo)
+	ctx := context.Background()
+
+	for attempt := 1; attempt <= defaultMaxConsecutiveBusyContinues; attempt++ {
+		if !w.catchUp(ctx) {
+			t.Fatalf("busy attempt %d unexpectedly backed off early (streak=%d)", attempt, w.busyStreak)
+		}
+		if w.busyStreak != attempt {
+			t.Fatalf("busy attempt %d streak = %d, want %d", attempt, w.busyStreak, attempt)
+		}
+	}
+	if w.catchUp(ctx) {
+		t.Fatalf("busy attempt %d should back off until next check interval", defaultMaxConsecutiveBusyContinues+1)
+	}
+	if w.busyStreak != defaultMaxConsecutiveBusyContinues+1 {
+		t.Fatalf("backed-off busyStreak = %d, want %d", w.busyStreak, defaultMaxConsecutiveBusyContinues+1)
+	}
+	if got := atomic.LoadInt32(&repo.recordFailCount); got != 0 {
+		t.Fatalf("SQLITE_BUSY called RecordFailure %d times, want 0", got)
+	}
+
+	// Progress resets busyStreak.
+	mu.Lock()
+	nextErr = nil
+	nextResult = ports.CatchUpResult{Processed: 5, Pending: true}
+	mu.Unlock()
+	w.SetBatchLimits(10, 1)
+	if !w.catchUp(ctx) {
+		t.Fatal("pending progress catchUp returned false, want true")
+	}
+	if w.busyStreak != 0 {
+		t.Fatalf("busyStreak after progress = %d, want 0", w.busyStreak)
+	}
+
+	// Idle completion after busy streak also resets busyStreak.
+	w.busyStreak = 2
+	mu.Lock()
+	nextErr = nil
+	nextResult = ports.CatchUpResult{Processed: 0, Pending: false}
+	mu.Unlock()
+	if w.catchUp(ctx) {
+		t.Fatal("idle catchUp returned true, want false")
+	}
+	if w.busyStreak != 0 {
+		t.Fatalf("busyStreak after idle completion = %d, want 0", w.busyStreak)
+	}
+
+	// Non-BUSY error still invokes RecordFailure.
+	mu.Lock()
+	nextErr = nonBusyErr
+	nextResult = ports.CatchUpResult{}
+	mu.Unlock()
+	if w.catchUp(ctx) {
+		t.Fatal("non-BUSY error returned true, want false")
+	}
+	if got := atomic.LoadInt32(&repo.recordFailCount); got != 1 {
+		t.Fatalf("non-BUSY error called RecordFailure %d times, want 1", got)
+	}
+}
+
+func TestWorkerInitialDelay(t *testing.T) {
+	t.Run("SetInitialDelay clamps negative values", func(t *testing.T) {
+		w := NewWorker(&mockRepo{})
+		w.SetInitialDelay(-5 * time.Second)
+		if w.initialDelay != 0 {
+			t.Fatalf("initialDelay = %v, want 0", w.initialDelay)
+		}
+		var nilWorker *Worker
+		nilWorker.SetInitialDelay(time.Second)
+	})
+
+	t.Run("delays idle start until initialDelay elapses", func(t *testing.T) {
+		hitCh := make(chan time.Time, 2)
+		repo := &mockRepo{
+			onCatchUp: func(ts time.Time) {
+				select {
+				case hitCh <- ts:
+				default:
+				}
+			},
+		}
+		w := NewWorker(repo)
+		w.checkInterval = time.Hour
+		w.SetInitialDelay(120 * time.Millisecond)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		start := time.Now()
+		w.Start(ctx)
+
+		select {
+		case ts := <-hitCh:
+			t.Fatalf("catchUp ran too early after %v (want >= 120ms)", ts.Sub(start))
+		case <-time.After(20 * time.Millisecond):
+		}
+
+		select {
+		case ts := <-hitCh:
+			if elapsed := ts.Sub(start); elapsed < 80*time.Millisecond {
+				t.Fatalf("catchUp ran after %v, want staggered initialDelay", elapsed)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for delayed catchUp")
+		}
+
+		cancel()
+		w.Wait()
+	})
+
+	t.Run("cancels cleanly during initialDelay without catchUp", func(t *testing.T) {
+		repo := &mockRepo{}
+		w := NewWorker(repo)
+		w.checkInterval = time.Hour
+		w.SetInitialDelay(time.Hour)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		w.Start(ctx)
+		cancel()
+		w.Wait()
+
+		if got := atomic.LoadInt32(&repo.catchUpCount); got != 0 {
+			t.Fatalf("catchUpCount after early cancel = %d, want 0", got)
+		}
+	})
+
+	t.Run("wakes immediately when Wake is called during initialDelay", func(t *testing.T) {
+		hitCh := make(chan struct{}, 1)
+		repo := &mockRepo{
+			onCatchUp: func(time.Time) {
+				select {
+				case hitCh <- struct{}{}:
+				default:
+				}
+			},
+		}
+		w := NewWorker(repo)
+		w.checkInterval = time.Hour
+		w.SetInitialDelay(time.Hour)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		w.Start(ctx)
+		w.Wake()
+
+		select {
+		case <-hitCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("early Wake did not bypass initialDelay")
+		}
+
+		cancel()
+		w.Wait()
+	})
+
+	t.Run("early Wake during initialDelay runs immediately while periodic ticker stays anchored to initialDelay", func(t *testing.T) {
+		hitCh := make(chan time.Time, 8)
+		repo := &mockRepo{
+			onCatchUp: func(ts time.Time) {
+				hitCh <- ts
+			},
+		}
+		w := NewWorker(repo)
+		w.checkInterval = 120 * time.Millisecond
+		w.SetInitialDelay(350 * time.Millisecond)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		start := time.Now()
+		w.Start(ctx)
+		w.Wake()
+
+		var hit1, hit2, hit3 time.Time
+		select {
+		case hit1 = <-hitCh:
+			if elapsed := hit1.Sub(start); elapsed >= 200*time.Millisecond {
+				t.Fatalf("early Wake took %v, want immediate execution before initialDelay", elapsed)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for early Wake catchUp")
+		}
+
+		select {
+		case hit2 = <-hitCh:
+			if fromStart := hit2.Sub(start); fromStart < 290*time.Millisecond {
+				t.Fatalf("second catchUp ran after %v, want initialDelay ~350ms preserved", fromStart)
+			}
+			if delta := hit2.Sub(hit1); delta < 180*time.Millisecond {
+				t.Fatalf("second catchUp ran %v after early Wake, ticker phase shifted to early Wake", delta)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for initialDelay-anchored catchUp")
+		}
+
+		select {
+		case hit3 = <-hitCh:
+			if delta := hit3.Sub(hit2); delta < 80*time.Millisecond || delta > 500*time.Millisecond {
+				t.Fatalf("periodic tick occurred %v after initialDelay catchUp, want ~120ms checkInterval", delta)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for periodic tick anchored to initialDelay")
+		}
+
+		cancel()
+		w.Wait()
+	})
+
+	t.Run("SetInitialDelay synchronizes with Start under race detector", func(t *testing.T) {
+		w := NewWorker(&mockRepo{})
+		w.checkInterval = time.Hour
+		ctx, cancel := context.WithCancel(context.Background())
+		doneSet := make(chan struct{})
+		go func() {
+			defer close(doneSet)
+			for range 50 {
+				w.SetInitialDelay(time.Hour)
+			}
+		}()
+		w.Start(ctx)
+		<-doneSet
+		cancel()
+		w.Wait()
+	})
 }
