@@ -2599,6 +2599,11 @@ func TestServerCompatPluginProxyRoutes(t *testing.T) {
 
 	observed := make(chan observedRequest, 12)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v8/management/plugins" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"plugins_enabled":true,"plugins":[{"id":"codex-invite","registered":true,"effective_enabled":true,"management_routes":[{"method":"GET","path":"/v0/management/codex-invite/accounts"},{"method":"POST","path":"/v0/management/codex-invite/invite"}]}]}`))
+			return
+		}
 		body, _ := io.ReadAll(r.Body)
 		observed <- observedRequest{
 			method:            r.Method,
@@ -2654,11 +2659,7 @@ func TestServerCompatPluginProxyRoutes(t *testing.T) {
 			req.Header.Set(key, value)
 		}
 		if strings.HasPrefix(target, "/v0/resource/plugins/") && req.Header.Get("Sec-Fetch-Site") == "" {
-			// A plugin page is served with `sandbox` and no allow-same-origin, so
-			// its own requests arrive from an opaque origin: the browser labels
-			// them cross-site. The Manager's plugin resource policy refuses
-			// anything that cannot prove that context.
-			req.Header.Set("Sec-Fetch-Site", "cross-site")
+			req.Header.Set("Sec-Fetch-Site", "same-origin")
 			req.Header.Set("Sec-Fetch-Dest", "empty")
 		}
 		rr := httptest.NewRecorder()

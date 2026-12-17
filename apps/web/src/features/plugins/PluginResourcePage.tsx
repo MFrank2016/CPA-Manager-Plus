@@ -15,12 +15,6 @@ import {
 } from './pluginResources';
 import styles from './PluginResourcePage.module.scss';
 
-// The plugin document runs in an opaque origin. Scripts and forms stay
-// enabled because plugin pages are interactive; everything that would let the
-// page reach the admin session - same-origin access, popups, top navigation,
-// downloads - is deliberately absent.
-export const PLUGIN_FRAME_SANDBOX = 'allow-scripts allow-forms';
-
 const hasStatus = (error: unknown, status: number) => isRecord(error) && error.status === status;
 
 const safeDecodeURIComponent = (value = '') => {
@@ -201,8 +195,8 @@ function PluginResourcePageContent() {
           className={styles.frame}
           src={iframeSrc}
           title={resource.label}
-          sandbox={PLUGIN_FRAME_SANDBOX}
           referrerPolicy="no-referrer"
+          allow="clipboard-read; clipboard-write"
           onLoad={handleIframeLoad}
         />
       )}
