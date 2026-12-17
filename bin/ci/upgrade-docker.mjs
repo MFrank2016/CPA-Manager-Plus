@@ -2423,15 +2423,15 @@ const server = http.createServer((request, response) => {
       server: { port },
       oauth: { 'auth-dir': '/auth' },
       access: { 'api-keys': [clientKey] },
-    }));
+    }), { 'x-cpa-version': version });
     return;
   }
   if (url === '/v8/management/config/access/api-keys') {
-    send(response, 200, JSON.stringify([clientKey]));
+    send(response, 200, JSON.stringify([clientKey]), { 'x-cpa-version': version });
     return;
   }
   if (url === '/v8/management/config.yaml') {
-    send(response, 200, configYAML, { 'content-type': 'application/yaml' });
+    send(response, 200, configYAML, { 'content-type': 'application/yaml', 'x-cpa-version': version });
     return;
   }
   send(response, 404, JSON.stringify({ error: 'not found' }));

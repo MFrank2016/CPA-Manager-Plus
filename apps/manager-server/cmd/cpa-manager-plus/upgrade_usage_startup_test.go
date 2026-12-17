@@ -150,8 +150,22 @@ func newMockUpgradeUsageCPA(t *testing.T, managementKey string, initialKeys ...s
 			}
 			_ = json.NewEncoder(w).Encode(raw)
 		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config":
+			m.mu.Lock()
+			failCfg := m.failConfig
+			m.mu.Unlock()
+			if failCfg {
+				http.Error(w, "config failed", http.StatusInternalServerError)
+				return
+			}
 			_, _ = w.Write(m.v8Document())
 		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config.yaml":
+			m.mu.Lock()
+			failCfg := m.failConfig
+			m.mu.Unlock()
+			if failCfg {
+				http.Error(w, "config failed", http.StatusInternalServerError)
+				return
+			}
 			var doc map[string]any
 			if err := json.Unmarshal(m.v8Document(), &doc); err != nil {
 				w.WriteHeader(http.StatusInternalServerError)
@@ -163,6 +177,21 @@ func newMockUpgradeUsageCPA(t *testing.T, managementKey string, initialKeys ...s
 				return
 			}
 			_, _ = w.Write(encoded)
+		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config/observability/usage/usage-statistics-enabled":
+			m.mu.Lock()
+			enabled := m.usageEnabled
+			m.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(enabled)
+		case r.Method == http.MethodPut && r.URL.Path == "/v8/management/config/observability/usage/usage-statistics-enabled":
+			var enabled bool
+			if json.NewDecoder(r.Body).Decode(&enabled) != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			m.mu.Lock()
+			m.usageEnabled = enabled
+			m.mu.Unlock()
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config/access/api-keys":
 			m.mu.Lock()
 			keys := slices.Clone(m.keys)
