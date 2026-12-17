@@ -70,7 +70,9 @@ describe('authFilesApi OAuth excluded model normalization', () => {
     mocks.get.mockResolvedValue(payload);
 
     await expect(authFilesApi.getOauthExcludedModels()).resolves.toEqual({});
-    expect(mocks.get).toHaveBeenCalledWith('/oauth-excluded-models');
+    expect(mocks.get).toHaveBeenCalledWith('/config/oauth/excluded-models', {
+      cpampV8Namespace: true,
+    });
   });
 
   it.each([
@@ -166,9 +168,9 @@ describe('authFilesApi OAuth model alias normalization', () => {
       },
     ]);
 
-    expect(mocks.patch).toHaveBeenCalledWith('/oauth-model-alias', {
-      channel: 'codex',
-      aliases: [
+    expect(mocks.put).toHaveBeenCalledWith(
+      '/config/oauth/model-alias/codex',
+      [
         {
           name: 'gpt-5-codex',
           alias: 'team-codex',
@@ -176,7 +178,8 @@ describe('authFilesApi OAuth model alias normalization', () => {
           'force-mapping': true,
         },
       ],
-    });
+      { cpampV8Namespace: true }
+    );
   });
 
   it('drops identity mappings and duplicate aliases before patch', async () => {
@@ -189,37 +192,115 @@ describe('authFilesApi OAuth model alias normalization', () => {
       { name: 'claude-opus-4-1-20250805', alias: 'opus' },
     ]);
 
-    expect(mocks.patch).toHaveBeenCalledWith('/oauth-model-alias', {
-      channel: 'claude',
-      aliases: [
+    expect(mocks.put).toHaveBeenCalledWith(
+      '/config/oauth/model-alias/claude',
+      [
         { name: 'claude-sonnet-4-5-20250929', alias: 'cs4.5', fork: true },
         { name: 'claude-opus-4-1-20250805', alias: 'opus' },
       ],
-    });
+      { cpampV8Namespace: true }
+    );
   });
 
-  it('pins PATCH and DELETE fallback requests to the captured CPA connection', async () => {
+  it('prefers v8 DELETE /config/oauth/model-alias/<channel> and falls back to v0 PATCH/DELETE on 404/405', async () => {
     const methodNotAllowed = Object.assign(new Error('method not allowed'), { status: 405 });
     const requestScope = {
       apiBase: 'http://old-cpa.local:8317',
       managementKey: 'old-cpa-key',
     };
-    const requestConfig = {
+    const v8ScopedConfig = {
+      baseURL: 'http://old-cpa.local:8317/v8/management',
+      headers: { Authorization: 'Bearer old-cpa-key' },
+      cpampScopedRequest: true,
+      cpampV8Namespace: true,
+    };
+    const v0ScopedConfig = {
       baseURL: 'http://old-cpa.local:8317/v0/management',
       headers: { Authorization: 'Bearer old-cpa-key' },
       cpampScopedRequest: true,
     };
+    mocks.delete.mockRejectedValueOnce(Object.assign(new Error('Not Found'), { status: 404 }));
     mocks.patch.mockRejectedValueOnce(methodNotAllowed);
-    mocks.delete.mockResolvedValue({ status: 'ok' });
+    mocks.delete.mockResolvedValueOnce({ status: 'ok' });
 
     await authFilesApi.deleteOauthModelAlias('codex', requestScope);
 
+    expect(mocks.delete).toHaveBeenNthCalledWith(1, '/config/oauth/model-alias/codex', v8ScopedConfig);
     expect(mocks.patch).toHaveBeenCalledWith(
       '/oauth-model-alias',
       { channel: 'codex', aliases: [] },
-      requestConfig
+      v0ScopedConfig
     );
-    expect(mocks.delete).toHaveBeenCalledWith('/oauth-model-alias?channel=codex', requestConfig);
+    expect(mocks.delete).toHaveBeenNthCalledWith(
+      2,
+      '/oauth-model-alias?channel=codex',
+      v0ScopedConfig
+    );
+  });
+
+  it('normalizes excluded models and delegates empty lists to v8 DELETE / v0 PATCH', async () => {
+    mocks.put.mockResolvedValue({ status: 'ok' });
+    await authFilesApi.saveOauthExcludedModels('  Codex ', [' model-a ', 'MODEL-A', '', 'model-b']);
+    expect(mocks.put).toHaveBeenCalledWith(
+      '/config/oauth/excluded-models/codex',
+      ['model-a', 'model-b'],
+      { cpampV8Namespace: true }
+    );
+
+    mocks.delete.mockResolvedValueOnce({ status: 'ok' });
+    await authFilesApi.saveOauthExcludedModels('codex', ['  ', '']);
+    expect(mocks.delete).toHaveBeenLastCalledWith('/config/oauth/excluded-models/codex', {
+      cpampV8Namespace: true,
+    });
+
+    mocks.delete.mockRejectedValueOnce(
+      Object.assign(new Error('not_found'), {
+        status: 404,
+        details: { error: 'not_found' },
+        headers: { 'x-cpa-version': '8.1.29' },
+      })
+    );
+    await expect(authFilesApi.saveOauthExcludedModels('codex', [])).resolves.toEqual({
+      status: 'ok',
+    });
+    expect(mocks.patch).not.toHaveBeenCalled();
+
+    mocks.delete.mockRejectedValueOnce(Object.assign(new Error('Not Found'), { status: 404 }));
+    mocks.patch.mockResolvedValueOnce({ status: 'ok' });
+    await authFilesApi.saveOauthExcludedModels('codex', []);
+    expect(mocks.patch).toHaveBeenCalledWith('/oauth-excluded-models', {
+      provider: 'codex',
+      models: [],
+    });
+  });
+
+  it('delegates empty or identity-only OAuth model aliases to v8 DELETE / v0 PATCH', async () => {
+    mocks.delete.mockResolvedValueOnce({ status: 'ok' });
+    await authFilesApi.saveOauthModelAlias('codex', []);
+    expect(mocks.delete).toHaveBeenLastCalledWith('/config/oauth/model-alias/codex', {
+      cpampV8Namespace: true,
+    });
+    expect(mocks.put).not.toHaveBeenCalled();
+
+    mocks.delete.mockRejectedValueOnce(
+      Object.assign(new Error('not_found'), {
+        status: 404,
+        details: { error: 'not_found' },
+        headers: { 'x-cpa-version': '8.1.29' },
+      })
+    );
+    await expect(
+      authFilesApi.saveOauthModelAlias('codex', [{ name: 'gpt-5', alias: 'gpt-5' }])
+    ).resolves.toBeUndefined();
+    expect(mocks.patch).not.toHaveBeenCalled();
+
+    mocks.delete.mockRejectedValueOnce(Object.assign(new Error('Not Found'), { status: 404 }));
+    mocks.patch.mockResolvedValueOnce({ status: 'ok' });
+    await authFilesApi.saveOauthModelAlias('codex', []);
+    expect(mocks.patch).toHaveBeenCalledWith('/oauth-model-alias', {
+      channel: 'codex',
+      aliases: [],
+    });
   });
 });
 
@@ -246,7 +327,9 @@ describe('authFilesApi model endpoints', () => {
     await expect(authFilesApi.getModelDefinitions('gemini-cli')).resolves.toEqual([
       { id: 'gemini-2.5-pro' },
     ]);
-    expect(mocks.get).toHaveBeenCalledWith('/model-definitions/gemini');
+    expect(mocks.get).toHaveBeenCalledWith('/routing/model-definitions/gemini', {
+      cpampV8Namespace: true,
+    });
   });
 
   it('pins model definition requests to the captured CPA connection', async () => {
@@ -259,10 +342,11 @@ describe('authFilesApi model endpoints', () => {
     await expect(authFilesApi.getModelDefinitions('codex', requestScope)).resolves.toEqual([
       { id: 'gpt-5-codex' },
     ]);
-    expect(mocks.get).toHaveBeenCalledWith('/model-definitions/codex', {
-      baseURL: 'http://old-cpa.local:8317/v0/management',
+    expect(mocks.get).toHaveBeenCalledWith('/routing/model-definitions/codex', {
+      baseURL: 'http://old-cpa.local:8317/v8/management',
       headers: { Authorization: 'Bearer old-cpa-key' },
       cpampScopedRequest: true,
+      cpampV8Namespace: true,
     });
   });
 
@@ -275,10 +359,11 @@ describe('authFilesApi model endpoints', () => {
 
     await authFilesApi.getModelsForAuthFile('runtime-1', requestScope);
 
-    expect(mocks.get).toHaveBeenCalledWith('/auth-files/models?name=runtime-1', {
-      baseURL: 'http://old-cpa.local:8317/v0/management',
+    expect(mocks.get).toHaveBeenCalledWith('/credentials/models?name=runtime-1', {
+      baseURL: 'http://old-cpa.local:8317/v8/management',
       headers: { Authorization: 'Bearer old-cpa-key' },
       cpampScopedRequest: true,
+      cpampV8Namespace: true,
     });
   });
 });
@@ -725,13 +810,14 @@ describe('authFilesApi delete contracts', () => {
       requestScope
     );
 
-    expect(mocks.delete).toHaveBeenCalledWith('/auth-files?name=runtime-auth-1', {
-      baseURL: 'http://old-cpa.local:8317/v0/management',
+    expect(mocks.delete).toHaveBeenCalledWith('/credentials?name=runtime-auth-1', {
+      baseURL: 'http://old-cpa.local:8317/v8/management',
       headers: {
         Authorization: 'Bearer old-cpa-key',
         'X-CPAMP-Auth-File-Physical-Name': 'shared.json',
       },
       cpampScopedRequest: true,
+      cpampV8Namespace: true,
     });
   });
 
@@ -745,7 +831,8 @@ describe('authFilesApi delete contracts', () => {
       failed: [],
     });
 
-    expect(mocks.delete).toHaveBeenCalledWith('/auth-files?name=runtime-auth-1', {
+    expect(mocks.delete).toHaveBeenCalledWith('/credentials?name=runtime-auth-1', {
+      cpampV8Namespace: true,
       headers: {
         'X-CPAMP-Auth-File-Physical-Name': 'shared.json',
       },
@@ -782,7 +869,8 @@ describe('authFilesApi delete contracts', () => {
 
     await authFilesApi.deleteFileByName('runtime-auth-1', 'shared.json', undefined, identities);
 
-    expect(mocks.delete).toHaveBeenCalledWith('/auth-files?name=runtime-auth-1', {
+    expect(mocks.delete).toHaveBeenCalledWith('/credentials?name=runtime-auth-1', {
+      cpampV8Namespace: true,
       headers: {
         'X-CPAMP-Auth-File-Physical-Name': 'shared.json',
         'X-CPAMP-Auth-File-Delete-Identities': encodeURIComponent(JSON.stringify(identities)),
@@ -815,13 +903,15 @@ describe('authFilesApi delete contracts', () => {
 
     expect(verifyFallback).toHaveBeenCalledTimes(1);
     expect(mocks.delete).toHaveBeenCalledTimes(2);
-    expect(mocks.delete).toHaveBeenNthCalledWith(1, '/auth-files?name=runtime-auth-1', {
+    expect(mocks.delete).toHaveBeenNthCalledWith(1, '/credentials?name=runtime-auth-1', {
+      cpampV8Namespace: true,
       headers: {
         'X-CPAMP-Auth-File-Physical-Name': 'shared.json',
         'X-CPAMP-Auth-File-Delete-Identities': encodeURIComponent(JSON.stringify(identities)),
       },
     });
-    expect(mocks.delete).toHaveBeenNthCalledWith(2, '/auth-files?name=shared.json', {
+    expect(mocks.delete).toHaveBeenNthCalledWith(2, '/credentials?name=shared.json', {
+      cpampV8Namespace: true,
       headers: {
         'X-CPAMP-Auth-File-Physical-Name': 'shared.json',
         'X-CPAMP-Auth-File-Delete-Identities': encodeURIComponent(JSON.stringify(identities)),
@@ -879,7 +969,9 @@ describe('authFilesApi save auth file upload contracts', () => {
     await expect(
       authFilesApi.saveText('direct-auth.json', '{"type":"codex","access_token":"token"}')
     ).resolves.toBeUndefined();
-    expect(mocks.postForm).toHaveBeenCalledWith('/auth-files', expect.any(FormData));
+    expect(mocks.postForm).toHaveBeenCalledWith('/credentials', expect.any(FormData), {
+      cpampV8Namespace: true,
+    });
     const file = getUploadedFile();
     expect(file.name).toBe('direct-auth.json');
     await expect(file.text()).resolves.toBe('{"type":"codex","access_token":"token"}');
@@ -901,7 +993,9 @@ describe('authFilesApi save auth file upload contracts', () => {
         access_token: 'token',
       })
     ).resolves.toBeUndefined();
-    expect(mocks.postForm).toHaveBeenCalledWith('/auth-files', expect.any(FormData));
+    expect(mocks.postForm).toHaveBeenCalledWith('/credentials', expect.any(FormData), {
+      cpampV8Namespace: true,
+    });
     const file = getUploadedFile();
     expect(file.name).toBe('converted-auth.json');
     await expect(file.text()).resolves.toBe('{"type":"codex","access_token":"token"}');
@@ -929,7 +1023,9 @@ describe('authFilesApi save auth file upload contracts', () => {
         },
       ])
     ).resolves.toBeUndefined();
-    expect(mocks.postForm).toHaveBeenCalledWith('/auth-files', expect.any(FormData));
+    expect(mocks.postForm).toHaveBeenCalledWith('/credentials', expect.any(FormData), {
+      cpampV8Namespace: true,
+    });
     const file = getUploadedFile();
     expect(file.name).toBe('converted-auth-array.json');
     await expect(file.text()).resolves.toBe(
@@ -1112,13 +1208,14 @@ describe('authFilesApi requestCredentialRefresh', () => {
     await authFilesApi.requestCredentialRefresh(target);
 
     expect(mocks.patch).toHaveBeenCalledWith(
-      '/auth-files/fields',
+      '/credentials/fields',
       {
         name: 'codex-runtime-auth-id',
         expired: '2000-01-01T00:00:00Z',
         last_refresh: '2000-01-01T00:00:00Z',
       },
       {
+        cpampV8Namespace: true,
         headers: {
           'X-CPAMP-Auth-File-Mutation-Identity': encodeURIComponent(JSON.stringify([target])),
         },
@@ -1139,9 +1236,10 @@ describe('authFilesApi requestCredentialRefresh', () => {
     await authFilesApi.patchFields(target, { priority: 10, weight: 0 });
 
     expect(mocks.patch).toHaveBeenCalledWith(
-      '/auth-files/fields',
+      '/credentials/fields',
       { name: 'codex-runtime-auth-id', priority: 10, weight: 0 },
       {
+        cpampV8Namespace: true,
         headers: {
           'X-CPAMP-Auth-File-Mutation-Identity': encodeURIComponent(JSON.stringify([target])),
         },
@@ -1158,9 +1256,10 @@ describe('authFilesApi requestCredentialRefresh', () => {
     );
 
     expect(mocks.patch).toHaveBeenCalledWith(
-      '/auth-files/fields',
+      '/credentials/fields',
       { name: 'codex-runtime-auth-id', weight: null },
       {
+        cpampV8Namespace: true,
         headers: {
           'X-CPAMP-Auth-File-Mutation-Identity': encodeURIComponent(
             JSON.stringify([{ name: 'codex-account.json', runtimeId: 'codex-runtime-auth-id' }])
@@ -1186,15 +1285,16 @@ describe('authFilesApi requestCredentialRefresh', () => {
     await authFilesApi.patchFields(target, { priority: 10 }, requestScope);
 
     expect(mocks.patch).toHaveBeenCalledWith(
-      '/auth-files/fields',
+      '/credentials/fields',
       { name: 'codex-runtime-auth-id', priority: 10 },
       {
-        baseURL: 'http://old-cpa.local:8317/v0/management',
+        baseURL: 'http://old-cpa.local:8317/v8/management',
         headers: {
           Authorization: 'Bearer old-cpa-key',
           'X-CPAMP-Auth-File-Mutation-Identity': encodeURIComponent(JSON.stringify([target])),
         },
         cpampScopedRequest: true,
+        cpampV8Namespace: true,
       }
     );
   });
@@ -1215,16 +1315,17 @@ describe('authFilesApi status targeting', () => {
     );
 
     expect(mocks.patch).toHaveBeenCalledWith(
-      '/auth-files/status',
+      '/credentials/status',
       {
         name: 'runtime-auth-0',
         auth_index: '0',
         disabled: true,
       },
       {
-        baseURL: 'http://old-cpa.local:8317/v0/management',
+        baseURL: 'http://old-cpa.local:8317/v8/management',
         headers: { Authorization: 'Bearer old-cpa-key' },
         cpampScopedRequest: true,
+        cpampV8Namespace: true,
       }
     );
   });
@@ -1237,11 +1338,15 @@ describe('authFilesApi status targeting', () => {
       true
     );
 
-    expect(mocks.patch).toHaveBeenCalledWith('/auth-files/status', {
-      name: 'runtime-auth-0',
-      auth_index: '0',
-      disabled: true,
-    });
+    expect(mocks.patch).toHaveBeenCalledWith(
+      '/credentials/status',
+      {
+        name: 'runtime-auth-0',
+        auth_index: '0',
+        disabled: true,
+      },
+      { cpampV8Namespace: true }
+    );
   });
 
   it('sends CPAMP identity preconditions for manager-side status revalidation', async () => {
@@ -1259,16 +1364,20 @@ describe('authFilesApi status targeting', () => {
       true
     );
 
-    expect(mocks.patch).toHaveBeenCalledWith('/auth-files/status', {
-      name: 'runtime-auth-1',
-      auth_index: 'auth-1',
-      disabled: true,
-      cpamp_physical_name: 'shared.json',
-      cpamp_runtime_id: 'runtime-auth-1',
-      cpamp_provider: 'codex',
-      cpamp_account_id: 'account-1',
-      cpamp_account_snapshot: 'user@example.com',
-    });
+    expect(mocks.patch).toHaveBeenCalledWith(
+      '/credentials/status',
+      {
+        name: 'runtime-auth-1',
+        auth_index: 'auth-1',
+        disabled: true,
+        cpamp_physical_name: 'shared.json',
+        cpamp_runtime_id: 'runtime-auth-1',
+        cpamp_provider: 'codex',
+        cpamp_account_id: 'account-1',
+        cpamp_account_snapshot: 'user@example.com',
+      },
+      { cpampV8Namespace: true }
+    );
   });
 
   it('does not fall back to a physical filename when the runtime target no longer exists', async () => {
@@ -1286,11 +1395,15 @@ describe('authFilesApi status targeting', () => {
     ).rejects.toBe(missing);
 
     expect(mocks.patch).toHaveBeenCalledTimes(1);
-    expect(mocks.patch).toHaveBeenCalledWith('/auth-files/status', {
-      name: 'runtime-auth-2',
-      auth_index: 'auth-2',
-      disabled: false,
-    });
+    expect(mocks.patch).toHaveBeenCalledWith(
+      '/credentials/status',
+      {
+        name: 'runtime-auth-2',
+        auth_index: 'auth-2',
+        disabled: false,
+      },
+      { cpampV8Namespace: true }
+    );
   });
 
   it('does not retry a rejected or failed canonical status mutation', async () => {
@@ -1304,11 +1417,15 @@ describe('authFilesApi status targeting', () => {
       )
     ).rejects.toBe(conflict);
     expect(mocks.patch).toHaveBeenCalledTimes(1);
-    expect(mocks.patch).toHaveBeenCalledWith('/auth-files/status', {
-      name: 'runtime-auth-2',
-      auth_index: 'auth-2',
-      disabled: true,
-    });
+    expect(mocks.patch).toHaveBeenCalledWith(
+      '/credentials/status',
+      {
+        name: 'runtime-auth-2',
+        auth_index: 'auth-2',
+        disabled: true,
+      },
+      { cpampV8Namespace: true }
+    );
   });
 
   it('exposes the verified plugin source fallback through the compatibility status helper', async () => {
@@ -1381,32 +1498,36 @@ describe('authFilesApi status targeting', () => {
       )
     ).resolves.toEqual({ status: 'ok', disabled: true, mutationScope: 'source-file' });
 
-    expect(mocks.patch).toHaveBeenCalledWith('/auth-files/status', {
-      name: 'shared.json',
-      auth_index: 'auth-source',
-      disabled: true,
-      cpamp_source_file: true,
-      cpamp_source_identities: [
-        {
-          name: 'shared.json',
-          runtime_id: 'shared.json',
-          auth_index: 'auth-source',
-          provider: 'gemini-cli',
-          account_id: 'account-source',
-        },
-        {
-          name: 'shared.json',
-          runtime_id: 'runtime-child',
-          auth_index: 'auth-child',
-          provider: 'gemini-cli',
-          account_id: 'account-child',
-        },
-      ],
-      cpamp_physical_name: 'shared.json',
-      cpamp_runtime_id: 'shared.json',
-      cpamp_provider: 'gemini-cli',
-      cpamp_account_id: 'account-source',
-    });
+    expect(mocks.patch).toHaveBeenCalledWith(
+      '/credentials/status',
+      {
+        name: 'shared.json',
+        auth_index: 'auth-source',
+        disabled: true,
+        cpamp_source_file: true,
+        cpamp_source_identities: [
+          {
+            name: 'shared.json',
+            runtime_id: 'shared.json',
+            auth_index: 'auth-source',
+            provider: 'gemini-cli',
+            account_id: 'account-source',
+          },
+          {
+            name: 'shared.json',
+            runtime_id: 'runtime-child',
+            auth_index: 'auth-child',
+            provider: 'gemini-cli',
+            account_id: 'account-child',
+          },
+        ],
+        cpamp_physical_name: 'shared.json',
+        cpamp_runtime_id: 'shared.json',
+        cpamp_provider: 'gemini-cli',
+        cpamp_account_id: 'account-source',
+      },
+      { cpampV8Namespace: true }
+    );
   });
 
   it('retries the physical source only for CPA plugin-virtual conflicts', async () => {
@@ -1446,33 +1567,43 @@ describe('authFilesApi status targeting', () => {
 
     expect(verifyFallback).toHaveBeenCalledTimes(1);
     expect(mocks.patch).toHaveBeenCalledTimes(2);
-    expect(mocks.patch).toHaveBeenNthCalledWith(1, '/auth-files/status', {
-      name: 'runtime-auth-2',
-      auth_index: 'auth-2',
-      disabled: true,
-    });
-    expect(mocks.patch).toHaveBeenNthCalledWith(2, '/auth-files/status', {
-      name: 'shared.json',
-      auth_index: 'auth-2',
-      disabled: true,
-      cpamp_source_file: true,
-      cpamp_source_identities: [
-        {
-          name: 'shared.json',
-          runtime_id: 'runtime-auth-1',
-          auth_index: 'auth-1',
-          provider: 'gemini-cli',
-          account_id: 'account-1',
-        },
-        {
-          name: 'shared.json',
-          runtime_id: 'runtime-auth-2',
-          auth_index: 'auth-2',
-          provider: 'gemini-cli',
-          account_id: 'account-2',
-        },
-      ],
-    });
+    expect(mocks.patch).toHaveBeenNthCalledWith(
+      1,
+      '/credentials/status',
+      {
+        name: 'runtime-auth-2',
+        auth_index: 'auth-2',
+        disabled: true,
+      },
+      { cpampV8Namespace: true }
+    );
+    expect(mocks.patch).toHaveBeenNthCalledWith(
+      2,
+      '/credentials/status',
+      {
+        name: 'shared.json',
+        auth_index: 'auth-2',
+        disabled: true,
+        cpamp_source_file: true,
+        cpamp_source_identities: [
+          {
+            name: 'shared.json',
+            runtime_id: 'runtime-auth-1',
+            auth_index: 'auth-1',
+            provider: 'gemini-cli',
+            account_id: 'account-1',
+          },
+          {
+            name: 'shared.json',
+            runtime_id: 'runtime-auth-2',
+            auth_index: 'auth-2',
+            provider: 'gemini-cli',
+            account_id: 'account-2',
+          },
+        ],
+      },
+      { cpampV8Namespace: true }
+    );
   });
 
   it('does not retry the physical source without a post-conflict verifier', async () => {
@@ -1592,10 +1723,12 @@ describe('authFilesApi patchFieldsForAuthIndexes', () => {
       websockets: false,
     });
 
-    expect(mocks.getRaw).toHaveBeenCalledWith('/auth-files/download?name=shared-codex.json', {
+    expect(mocks.getRaw).toHaveBeenCalledWith('/credentials/download?name=shared-codex.json', {
+      cpampV8Namespace: true,
       responseType: 'blob',
     });
-    expect(mocks.postForm).toHaveBeenCalledWith('/auth-files', expect.any(FormData), {
+    expect(mocks.postForm).toHaveBeenCalledWith('/credentials', expect.any(FormData), {
+      cpampV8Namespace: true,
       headers: {
         'X-CPAMP-Auth-File-Write-Identities': encodeURIComponent(
           JSON.stringify([
@@ -1803,10 +1936,12 @@ describe('authFilesApi patchFieldsForAuthIndexes', () => {
     );
 
     expect(mocks.patch).toHaveBeenCalledTimes(1);
-    expect(mocks.getRaw).toHaveBeenCalledWith('/auth-files/download?name=plugin-source.json', {
+    expect(mocks.getRaw).toHaveBeenCalledWith('/credentials/download?name=plugin-source.json', {
+      cpampV8Namespace: true,
       responseType: 'blob',
     });
-    expect(mocks.postForm).toHaveBeenCalledWith('/auth-files', expect.any(FormData), {
+    expect(mocks.postForm).toHaveBeenCalledWith('/credentials', expect.any(FormData), {
+      cpampV8Namespace: true,
       headers: {
         'X-CPAMP-Auth-File-Write-Identities': encodeURIComponent(JSON.stringify([target])),
         'X-CPAMP-Auth-File-Write-Content-SHA256': sha256RawTextHex(rawText),
@@ -2170,11 +2305,12 @@ describe('authFilesApi resetQuota', () => {
       models: ['gpt-6-astra'],
     });
     expect(mocks.post).toHaveBeenCalledWith(
-      '/reset-quota',
+      '/routing/cooldown/reset',
       { auth_index: 'idx-1' },
       expect.objectContaining({
-        baseURL: 'http://cpa.local:8317/v0/management',
+        baseURL: 'http://cpa.local:8317/v8/management',
         cpampScopedRequest: true,
+        cpampV8Namespace: true,
       })
     );
   });
@@ -2183,5 +2319,119 @@ describe('authFilesApi resetQuota', () => {
     const result = await authFilesApi.resetQuota('   ');
     expect(result).toEqual({ status: 'noop', auth_index: '', models: [] });
     expect(mocks.post).not.toHaveBeenCalled();
+  });
+
+  it('never falls back to v0 /reset-quota when v8 returns 404 {"error":"auth not found"}', async () => {
+    const authMissing = Object.assign(new Error('auth not found'), {
+      status: 404,
+      details: { error: 'auth not found' },
+    });
+    mocks.post.mockRejectedValueOnce(authMissing);
+
+    await expect(authFilesApi.resetQuota('missing-idx')).rejects.toBe(authMissing);
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+    expect(mocks.post).toHaveBeenCalledWith(
+      '/routing/cooldown/reset',
+      { auth_index: 'missing-idx' },
+      { cpampV8Namespace: true }
+    );
+  });
+});
+
+describe('authFilesApi v8-first fallback and resource-404 safety', () => {
+  it('falls back to v0 on route-missing 404/405 for download, models, excluded-models, and resetQuota', async () => {
+    mocks.getRaw
+      .mockRejectedValueOnce(Object.assign(new Error('Not Found'), { status: 404 }))
+      .mockResolvedValueOnce({ data: new Blob(['{"ok":true}']) });
+    await expect(authFilesApi.downloadText('a.json')).resolves.toBe('{"ok":true}');
+    expect(mocks.getRaw).toHaveBeenNthCalledWith(2, '/auth-files/download?name=a.json', {
+      responseType: 'blob',
+    });
+
+    mocks.get
+      .mockRejectedValueOnce(Object.assign(new Error('Method Not Allowed'), { status: 405 }))
+      .mockResolvedValueOnce({ models: [{ id: 'gpt-5' }] });
+    await expect(authFilesApi.getModelsForAuthFile('a.json')).resolves.toEqual([{ id: 'gpt-5' }]);
+    expect(mocks.get).toHaveBeenLastCalledWith('/auth-files/models?name=a.json');
+
+    mocks.post
+      .mockRejectedValueOnce(Object.assign(new Error('Not Found'), { status: 404 }))
+      .mockResolvedValueOnce({ status: 'ok', auth_index: 'idx-1', models: [] });
+    await authFilesApi.resetQuota('idx-1');
+    expect(mocks.post).toHaveBeenLastCalledWith('/reset-quota', { auth_index: 'idx-1' });
+
+    // Omitted v8 config leaf 404 {"error":"not_found"} returns {} without falling back
+    mocks.get.mockRejectedValueOnce(
+      Object.assign(new Error('not_found'), {
+        status: 404,
+        details: { error: 'not_found' },
+        headers: { 'x-cpa-version': 'v8.1.29' },
+      })
+    );
+    await expect(authFilesApi.getOauthExcludedModels()).resolves.toEqual({});
+  });
+
+  it('falls back to v0 on headerless 404 {"error":"not_found"} for OAuth config leaf getters', async () => {
+    mocks.get
+      .mockRejectedValueOnce(
+        Object.assign(new Error('not_found'), {
+          status: 404,
+          details: { error: 'not_found' },
+        })
+      )
+      .mockResolvedValueOnce({ 'oauth-excluded-models': { codex: ['gpt-4'] } });
+
+    await expect(authFilesApi.getOauthExcludedModels()).resolves.toEqual({ codex: ['gpt-4'] });
+    expect(mocks.get).toHaveBeenNthCalledWith(2, '/oauth-excluded-models');
+  });
+
+  it('never falls back to v0 on resource-not-found JSON 404s for credential download, models, fields, or delete', async () => {
+    const fileMissing = Object.assign(new Error('file not found'), {
+      status: 404,
+      details: { error: 'file not found' },
+    });
+    mocks.getRaw.mockRejectedValueOnce(fileMissing);
+    await expect(authFilesApi.downloadText('missing.json')).rejects.toBe(fileMissing);
+    expect(mocks.getRaw).toHaveBeenCalledTimes(1);
+
+    const credMissing = Object.assign(new Error('credential not found'), {
+      status: 404,
+      details: { error: 'credential not found' },
+    });
+    mocks.get.mockRejectedValueOnce(credMissing);
+    await expect(authFilesApi.getModelsForAuthFile('missing.json')).rejects.toBe(credMissing);
+    expect(mocks.get).toHaveBeenCalledTimes(1);
+
+    const authMissing = Object.assign(new Error('auth file not found'), {
+      status: 404,
+      details: { error: 'auth file not found' },
+    });
+    mocks.patch.mockRejectedValueOnce(authMissing);
+    await expect(
+      authFilesApi.patchFields({ name: 'missing.json', runtimeId: 'missing.json' }, { note: 'x' })
+    ).rejects.toBe(authMissing);
+    expect(mocks.patch).toHaveBeenCalledTimes(1);
+
+    mocks.delete.mockRejectedValueOnce(fileMissing);
+    await expect(authFilesApi.deleteFileByName('missing.json')).rejects.toBe(fileMissing);
+    expect(mocks.delete).toHaveBeenCalledTimes(1);
+  });
+
+  it('decodes Blob and raw JSON string 404 payloads on downloadText without falling back to v0', async () => {
+    const blobFileMissing = Object.assign(new Error('Request failed with status code 404'), {
+      status: 404,
+      details: new Blob(['{"error":"file not found"}'], { type: 'application/json' }),
+    });
+    mocks.getRaw.mockRejectedValueOnce(blobFileMissing);
+    await expect(authFilesApi.downloadText('missing-blob.json')).rejects.toBe(blobFileMissing);
+    expect(mocks.getRaw).toHaveBeenCalledTimes(1);
+
+    const stringFileMissing = Object.assign(new Error('Request failed with status code 404'), {
+      status: 404,
+      details: '{"error":"file not found"}',
+    });
+    mocks.getRaw.mockRejectedValueOnce(stringFileMissing);
+    await expect(authFilesApi.downloadText('missing-str.json')).rejects.toBe(stringFileMissing);
+    expect(mocks.getRaw).toHaveBeenCalledTimes(2);
   });
 });

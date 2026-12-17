@@ -60,7 +60,7 @@ func TestObserveManagementAPI(t *testing.T) {
 			if version != test.wantVersion {
 				t.Fatalf("ObserveManagementAPI() version = %q, want %q", version, test.wantVersion)
 			}
-			if gotPath != "/v0/management/config" {
+			if gotPath != "/v8/management/config" {
 				t.Fatalf("request path = %q", gotPath)
 			}
 			if gotAuthorization != "Bearer management-key" {
@@ -249,6 +249,8 @@ func TestFetchExternalUsageStatisticsRejectsNonBooleanOrConflictingPayloads(t *t
 		{name: "invalid string", body: `{"usage-statistics-enabled":"invalid"}`, wantErr: true},
 		{name: "numeric value", body: `{"usage-statistics-enabled":1}`, wantErr: true},
 		{name: "conflicting keys", body: `{"usage-statistics-enabled":true,"usageStatisticsEnabled":false}`, wantErr: true},
+		{name: "empty object missing authoritative field", body: `{}`, wantErr: true},
+		{name: "status object missing authoritative field", body: `{"status":"ok"}`, wantErr: true},
 		{name: "json null", body: `null`, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

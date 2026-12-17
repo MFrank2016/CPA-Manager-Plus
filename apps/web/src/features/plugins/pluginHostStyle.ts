@@ -9,15 +9,16 @@ export interface PluginHostStyleBridge {
   disconnect: () => void;
 }
 
-// A plugin page is served from the Control origin but executes in an opaque
-// sandbox origin, so the host can no longer read or write its document. Theme
-// synchronization therefore travels over postMessage and is strictly
-// opt-in: a plugin that never listens is unaffected.
+// Official CPAMC-compatible plugin pages run same-origin without an iframe
+// sandbox. Theme synchronization therefore injects host CSS custom properties
+// and theme attributes directly into the same-origin iframe document while
+// continuing to emit postMessage theme updates for listener-based plugins.
 export const PLUGIN_HOST_THEME_MESSAGE = 'cpamp:plugin-theme';
 export const PLUGIN_HOST_THEME_PROTOCOL_VERSION = 1;
 
+const PLUGIN_HOST_STYLE_ID = 'cpamp-plugin-host-style';
 const PLUGIN_HOST_ATTR = 'data-cpamp-plugin-host';
-
+const PLUGIN_HOST_ROOT_CLASS = 'cpamp-plugin-host';
 const HOST_STYLE_FALLBACKS: Record<string, string> = {
   '--app-bg': '#eff2f7',
   '--app-surface': '#ffffff',
@@ -90,15 +91,39 @@ export const buildPluginThemeMessage = (theme: PluginHostTheme): PluginHostTheme
   variables: collectHostVariables(),
 });
 
-// Kept for the documented plugin-side snippet: a plugin chooses to adopt the
-// host theme by applying this message to its own document.
 export const buildPluginHostStyle = (theme: PluginHostTheme) => {
-  const declarations = Object.entries(buildPluginThemeMessage(theme).variables)
+  const declarations = Object.entries(collectHostVariables())
     .sort(([left], [right]) => left.localeCompare(right))
     .map(([name, value]) => `  ${name}: ${value};`)
     .join('\n');
 
   return `:root {\n${declarations}\n  color-scheme: ${theme === 'dark' ? 'dark' : 'light'};\n}`;
+};
+
+const readFrameDocument = (iframe: HTMLIFrameElement): Document | null => {
+  try {
+    return iframe.contentDocument || iframe.contentWindow?.document || null;
+  } catch {
+    return null;
+  }
+};
+
+const getOrCreateHead = (doc: Document): HTMLHeadElement | null => {
+  if (doc.head) return doc.head;
+  const root = doc.documentElement;
+  if (!root) return null;
+  const head = doc.createElement('head');
+  root.insertBefore(head, root.firstChild);
+  return head;
+};
+
+export const placePluginHostStyle = (doc: Document, styleEl: HTMLStyleElement): boolean => {
+  const head = getOrCreateHead(doc);
+  if (!head) return false;
+  if (styleEl.parentNode !== head || head.firstElementChild !== styleEl) {
+    head.insertBefore(styleEl, head.firstChild);
+  }
+  return true;
 };
 
 export const createPluginHostStyleBridge = (
@@ -107,17 +132,10 @@ export const createPluginHostStyleBridge = (
 ): PluginHostStyleBridge | null => {
   let currentOptions = options;
   let observer: MutationObserver | null = null;
+  let observedDoc: Document | null = null;
   let refreshTimer = 0;
-
-  const post = () => {
-    const target = iframe.contentWindow;
-    if (!target) return false;
-    // The sandboxed document has an opaque origin, so its actual origin is
-    // "null" and cannot be named in targetOrigin. The message carries no
-    // credential, only theme variables already visible in the admin UI.
-    target.postMessage(buildPluginThemeMessage(currentOptions.theme), '*');
-    return true;
-  };
+  let syncing = false;
+  let disconnected = false;
 
   const clearRefreshTimer = () => {
     if (!refreshTimer) return;
@@ -125,44 +143,143 @@ export const createPluginHostStyleBridge = (
     refreshTimer = 0;
   };
 
+  const post = () => {
+    try {
+      const target = iframe.contentWindow;
+      if (!target) return false;
+      const targetOrigin =
+        typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null'
+          ? window.location.origin
+          : '*';
+      target.postMessage(buildPluginThemeMessage(currentOptions.theme), targetOrigin);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const disconnectObserver = () => {
+    try {
+      observer?.disconnect();
+    } catch {
+      // Ignore observer teardown errors on detached or navigated documents.
+    }
+    observer = null;
+    observedDoc = null;
+  };
+
+  const ensureStyle = (): boolean => {
+    try {
+      const doc = readFrameDocument(iframe);
+      if (!doc?.documentElement) {
+        disconnectObserver();
+        return false;
+      }
+      const head = getOrCreateHead(doc);
+      if (!head) {
+        disconnectObserver();
+        return false;
+      }
+
+      syncing = true;
+      try {
+        const root = doc.documentElement;
+        const themeAttribute = currentOptions.theme === 'dark' ? 'dark' : 'white';
+        if (root.getAttribute(PLUGIN_HOST_ATTR) !== currentOptions.theme) {
+          root.setAttribute(PLUGIN_HOST_ATTR, currentOptions.theme);
+        }
+        if (root.getAttribute('data-theme') !== themeAttribute) {
+          root.setAttribute('data-theme', themeAttribute);
+        }
+        if (!root.classList.contains(PLUGIN_HOST_ROOT_CLASS)) {
+          root.classList.add(PLUGIN_HOST_ROOT_CLASS);
+        }
+        const isDark = currentOptions.theme === 'dark';
+        if (root.classList.contains('theme-dark') !== isDark) {
+          root.classList.toggle('theme-dark', isDark);
+        }
+        if (root.classList.contains('theme-light') !== !isDark) {
+          root.classList.toggle('theme-light', !isDark);
+        }
+
+        let styleEl = doc.getElementById(PLUGIN_HOST_STYLE_ID) as HTMLStyleElement | null;
+        if (!styleEl) {
+          styleEl = doc.createElement('style');
+          styleEl.id = PLUGIN_HOST_STYLE_ID;
+        }
+
+        const nextText = buildPluginHostStyle(currentOptions.theme);
+        if (styleEl.textContent !== nextText) {
+          styleEl.textContent = nextText;
+        }
+        placePluginHostStyle(doc, styleEl);
+        observeDocument(doc, head);
+        return true;
+      } finally {
+        try {
+          observer?.takeRecords();
+        } catch {
+          // Ignore takeRecords errors on detached or navigated documents.
+        } finally {
+          syncing = false;
+        }
+      }
+    } catch {
+      disconnectObserver();
+      return false;
+    }
+  };
+
   const scheduleRefresh = () => {
-    if (refreshTimer) return;
+    if (disconnected || syncing || refreshTimer) return;
     refreshTimer = window.setTimeout(() => {
       refreshTimer = 0;
+      if (disconnected) return;
+      ensureStyle();
       post();
     }, 0);
   };
 
-  // The host cannot observe the plugin document, so it re-posts whenever the
-  // frame finishes a navigation. A plugin that reloads itself receives the
-  // theme again without any host-side document access.
-  const observeNavigation = () => {
+  const observeDocument = (doc: Document, head: HTMLHeadElement) => {
     if (typeof MutationObserver === 'undefined') return;
-    const observeTarget = iframe.parentElement;
-    if (!observeTarget) return;
+    if (observedDoc === doc && observer) return;
+
+    disconnectObserver();
+    observedDoc = doc;
     observer = new MutationObserver(() => {
-      if (iframe.contentWindow) scheduleRefresh();
+      if (syncing || disconnected) return;
+      scheduleRefresh();
     });
-    observer.observe(observeTarget, { childList: true, subtree: true });
-    window.addEventListener('pageshow', scheduleRefresh);
+    if (doc.documentElement) {
+      observer.observe(doc.documentElement, {
+        attributes: true,
+        attributeFilter: ['class', 'data-theme', PLUGIN_HOST_ATTR],
+      });
+    }
+    observer.observe(head, { childList: true });
+  };
+
+  const syncNow = () => {
+    const styled = ensureStyle();
+    const posted = post();
+    return styled || posted;
   };
 
   const disconnect = () => {
+    disconnected = true;
     clearRefreshTimer();
-    observer?.disconnect();
-    observer = null;
-    window.removeEventListener('pageshow', scheduleRefresh);
+    disconnectObserver();
   };
 
-  if (!post()) {
+  if (!syncNow()) {
     return null;
   }
-  observeNavigation();
 
   return {
     refresh: (nextOptions) => {
+      if (disconnected) return false;
       currentOptions = { ...currentOptions, ...nextOptions };
-      return post();
+      return syncNow();
     },
     disconnect,
   };

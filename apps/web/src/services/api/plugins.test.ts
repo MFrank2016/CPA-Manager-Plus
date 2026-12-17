@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const { mocks } = vi.hoisted(() => ({
   mocks: {
     get: vi.fn(),
+    getRaw: vi.fn(),
     post: vi.fn(),
     put: vi.fn(),
     patch: vi.fn(),
@@ -13,6 +14,7 @@ const { mocks } = vi.hoisted(() => ({
 vi.mock('./client', () => ({
   apiClient: {
     get: mocks.get,
+    getRaw: mocks.getRaw,
     post: mocks.post,
     put: mocks.put,
     patch: mocks.patch,
@@ -43,12 +45,12 @@ import {
 
 beforeEach(() => {
   mocks.get.mockReset();
+  mocks.getRaw.mockReset();
   mocks.post.mockReset();
   mocks.put.mockReset();
   mocks.patch.mockReset();
   mocks.delete.mockReset();
 });
-
 describe('plugin API normalizers', () => {
   it('normalizes plugin list responses and filters invalid entries', () => {
     const result = normalizePluginList({
@@ -255,32 +257,52 @@ describe('plugin API normalizers', () => {
     });
   });
 
-  it('passes the selected source when installing from the plugin store', async () => {
-    mocks.post.mockResolvedValue({
+  it('prefers v8 /plugins/store/<id>/install with selected source and falls back to v0 on 404', async () => {
+    mocks.post.mockResolvedValueOnce({
       status: 'installed',
       source_id: 'official',
-      id: 'demo/plugin',
+      id: 'demo.plugin-1',
     });
 
-    const result = await pluginStoreApi.install('demo/plugin', {
+    const result = await pluginStoreApi.install('demo.plugin-1', {
       sourceId: ' official ',
       version: ' v1.2.3 ',
     });
 
     expect(mocks.post).toHaveBeenCalledWith(
-      '/plugin-store/demo%2Fplugin/install',
+      '/plugins/store/demo.plugin-1/install',
       { version: 'v1.2.3' },
       {
+        cpampV8Namespace: true,
         params: { source: 'official', version: 'v1.2.3' },
       }
     );
     expect(result).toMatchObject({
       status: 'installed',
       sourceId: 'official',
-      id: 'demo/plugin',
+      id: 'demo.plugin-1',
     });
-  });
 
+    mocks.post
+      .mockRejectedValueOnce(Object.assign(new Error('Not Found'), { status: 404 }))
+      .mockResolvedValueOnce({
+        status: 'installed',
+        source_id: 'official',
+        id: 'demo.plugin-1',
+      });
+    await pluginStoreApi.install('demo.plugin-1', {
+      sourceId: 'official',
+      version: 'v1.2.3',
+    });
+    expect(mocks.post).toHaveBeenNthCalledWith(
+      3,
+      '/plugin-store/demo.plugin-1/install',
+      { version: 'v1.2.3' },
+      {
+        params: { source: 'official', version: 'v1.2.3' },
+      }
+    );
+  });
   it('preserves plugin field defaults without coercing their types', () => {
     const result = normalizePluginList({
       plugins: [
@@ -545,5 +567,107 @@ describe('pluginsApi.fetchQuota', () => {
       status: 502,
     });
     expect(mocks.post).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('pluginsApi and pluginStoreApi v8-first routes & null-patch handling', () => {
+  it('routes list, deletePlugin, store list, updateEnabled, and getConfig via v8 first with safe fallback', async () => {
+    mocks.get.mockResolvedValueOnce({ plugins: [{ id: 'workbuddy', name: 'WorkBuddy', enabled: true }] });
+    await pluginsApi.list({ apiBase: 'http://cpa.local:8317', managementKey: 'k' });
+    expect(mocks.get).toHaveBeenCalledWith('/plugins', {
+      cpampV8Namespace: true,
+      cpampRequestScope: { apiBase: 'http://cpa.local:8317', managementKey: 'k' },
+    });
+
+    mocks.delete.mockResolvedValueOnce({ status: 'ok', id: 'workbuddy' });
+    await pluginsApi.deletePlugin('workbuddy');
+    expect(mocks.delete).toHaveBeenCalledWith('/plugins/workbuddy', { cpampV8Namespace: true });
+
+    mocks.get.mockResolvedValueOnce({ items: [] });
+    await pluginStoreApi.list();
+    expect(mocks.get).toHaveBeenCalledWith('/plugins/store', { cpampV8Namespace: true });
+
+    mocks.patch.mockResolvedValueOnce({ status: 'ok' });
+    await pluginsApi.updateEnabled('workbuddy', false);
+    expect(mocks.patch).toHaveBeenCalledWith(
+      '/config/plugins/configs/workbuddy',
+      { enabled: false },
+      { cpampV8Namespace: true }
+    );
+
+    // Omitted v8 config leaf 404 {"error":"not_found"} returns {} without v0 fallback
+    mocks.get.mockRejectedValueOnce(
+      Object.assign(new Error('not_found'), {
+        status: 404,
+        details: { error: 'not_found' },
+        headers: { 'x-cpa-version': 'v8.1.29' },
+      })
+    );
+    await expect(pluginsApi.getConfig('workbuddy')).resolves.toEqual({});
+    expect(mocks.get).toHaveBeenCalledTimes(3);
+  });
+
+  it('falls back to v0 GET /plugins/<id>/config when 404 {"error":"not_found"} lacks CPA v8 headers', async () => {
+    mocks.get
+      .mockRejectedValueOnce(
+        Object.assign(new Error('not_found'), {
+          status: 404,
+          details: { error: 'not_found' },
+        })
+      )
+      .mockResolvedValueOnce({ mode: 'v0-fallback' });
+
+    await expect(pluginsApi.getConfig('workbuddy')).resolves.toEqual({ mode: 'v0-fallback' });
+    expect(mocks.get).toHaveBeenNthCalledWith(2, '/plugins/workbuddy/config');
+  });
+
+  it('uses PATCH when patchConfig has no null deletions, and GET+strip-null+PUT when clearing fields on v8', async () => {
+    mocks.patch.mockResolvedValueOnce({ status: 'ok' });
+    await pluginsApi.patchConfig('workbuddy', { timeout: 30 });
+    expect(mocks.patch).toHaveBeenCalledWith(
+      '/config/plugins/configs/workbuddy',
+      { timeout: 30 },
+      { cpampV8Namespace: true }
+    );
+
+    mocks.getRaw.mockResolvedValueOnce({
+      data: { timeout: 30, secret: 'old-val', enabled: true },
+      headers: { etag: '"plugin-cfg-etag"' },
+    });
+    mocks.put.mockResolvedValueOnce({ status: 'ok' });
+    await pluginsApi.patchConfig('workbuddy', { secret: null, mode: 'strict' });
+    expect(mocks.getRaw).toHaveBeenCalledWith('/config/plugins/configs/workbuddy', {
+      cpampV8Namespace: true,
+    });
+    expect(mocks.put).toHaveBeenCalledWith(
+      '/config/plugins/configs/workbuddy',
+      { timeout: 30, enabled: true, mode: 'strict' },
+      { cpampV8Namespace: true, headers: { 'If-Match': '"plugin-cfg-etag"' } }
+    );
+  });
+
+  it('falls back to v0 PATCH /plugins/<id>/config on route-missing 404 during null-clearing patch and never falls back on plugin_not_found', async () => {
+    mocks.getRaw.mockRejectedValueOnce(Object.assign(new Error('Not Found'), { status: 404 }));
+    mocks.patch.mockResolvedValueOnce({ status: 'ok' });
+    await pluginsApi.patchConfig('workbuddy', { secret: null });
+    expect(mocks.patch).toHaveBeenCalledWith('/plugins/workbuddy/config', { secret: null });
+
+    const pluginNotFound = Object.assign(new Error('plugin not found'), {
+      status: 404,
+      details: { error: 'plugin_not_found' },
+    });
+    mocks.delete.mockRejectedValueOnce(pluginNotFound);
+    await expect(pluginsApi.deletePlugin('missing')).rejects.toBe(pluginNotFound);
+    expect(mocks.delete).toHaveBeenCalledTimes(1);
+
+    const storeMissing = Object.assign(new Error('source not found'), {
+      status: 404,
+      details: { error: 'plugin_store_source_not_found' },
+    });
+    mocks.post.mockRejectedValueOnce(storeMissing);
+    await expect(pluginStoreApi.install('workbuddy', { sourceId: 'bad' })).rejects.toBe(
+      storeMissing
+    );
+    expect(mocks.post).toHaveBeenCalledTimes(1);
   });
 });

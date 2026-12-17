@@ -9,6 +9,17 @@ import {
   type ApiClientRequestScope,
   type ScopedApiRequestConfig,
 } from './client';
+import {
+  runV8WithFallback,
+  v8FirstDelete,
+  v8FirstGet,
+  v8FirstGetRaw,
+  v8FirstPatch,
+  v8FirstPost,
+  v8FirstPostForm,
+  v8FirstPut,
+  withV8RequestConfig,
+} from './v8Fallback';
 import type { AuthFilesResponse } from '@/types/authFile';
 import type { AuthFileItem, OAuthModelAliasEntry } from '@/types';
 import {
@@ -286,9 +297,12 @@ const uploadSingleAuthFile = async (
     : Object.keys(headers).length > 0
       ? { headers }
       : undefined;
-  const payload = requestConfig
-    ? await apiClient.postForm<AuthFileBatchUploadResponse>('/auth-files', formData, requestConfig)
-    : await apiClient.postForm<AuthFileBatchUploadResponse>('/auth-files', formData);
+  const payload = await v8FirstPostForm<AuthFileBatchUploadResponse>(
+    '/credentials',
+    '/auth-files',
+    formData,
+    requestConfig
+  );
   return normalizeBatchUploadResponse(payload, [file.name]);
 };
 
@@ -425,17 +439,20 @@ const deleteAuthFileBySelector = async (
   if (encodedDeleteIdentities) {
     headers[AUTH_FILE_DELETE_IDENTITIES_HEADER] = encodedDeleteIdentities;
   }
-  const payload = await apiClient.delete<AuthFileBatchDeleteResponse>(
-    `/auth-files?name=${encodeURIComponent(selector)}`,
-    requestScope
-      ? (() => {
-          const scopedRequestConfig = createScopedApiRequestConfig(requestScope);
-          return {
-            ...scopedRequestConfig,
-            headers: { ...scopedRequestConfig.headers, ...headers },
-          };
-        })()
-      : { headers }
+  const encodedSelector = encodeURIComponent(selector);
+  const requestConfig = requestScope
+    ? (() => {
+        const scopedRequestConfig = createScopedApiRequestConfig(requestScope);
+        return {
+          ...scopedRequestConfig,
+          headers: { ...scopedRequestConfig.headers, ...headers },
+        };
+      })()
+    : { headers };
+  const payload = await v8FirstDelete<AuthFileBatchDeleteResponse>(
+    `/credentials?name=${encodedSelector}`,
+    `/auth-files?name=${encodedSelector}`,
+    requestConfig
   );
   return normalizeSingleDeleteResponse(payload, selector, physicalName);
 };
@@ -1012,6 +1029,27 @@ const saveAuthFileText = async (
 export const isAuthFileInvalidJsonObjectError = (err: unknown): boolean =>
   err instanceof Error && err.message === AUTH_FILE_INVALID_JSON_OBJECT_ERROR;
 
+const normalizeOauthExcludedModelList = (models: unknown): string[] => {
+  const rawList = Array.isArray(models)
+    ? models
+    : typeof models === 'string'
+      ? models.split(/[\n,]+/)
+      : [];
+
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  rawList.forEach((item) => {
+    const trimmed = String(item ?? '').trim();
+    if (!trimmed) return;
+    const modelKey = trimmed.toLowerCase();
+    if (seen.has(modelKey)) return;
+    seen.add(modelKey);
+    normalized.push(trimmed);
+  });
+
+  return normalized;
+};
+
 const normalizeOauthExcludedModels = (payload: unknown): Record<string, string[]> => {
   if (!payload || typeof payload !== 'object') return {};
 
@@ -1032,24 +1070,7 @@ const normalizeOauthExcludedModels = (payload: unknown): Record<string, string[]
       .toLowerCase();
     if (!key) return;
 
-    const rawList = Array.isArray(models)
-      ? models
-      : typeof models === 'string'
-        ? models.split(/[\n,]+/)
-        : [];
-
-    const seen = new Set<string>();
-    const normalized: string[] = [];
-    rawList.forEach((item) => {
-      const trimmed = String(item ?? '').trim();
-      if (!trimmed) return;
-      const modelKey = trimmed.toLowerCase();
-      if (seen.has(modelKey)) return;
-      seen.add(modelKey);
-      normalized.push(trimmed);
-    });
-
-    result[key] = normalized;
+    result[key] = normalizeOauthExcludedModelList(models);
   });
 
   return result;
@@ -1261,13 +1282,14 @@ export const authFilesApi = {
     requestScope?: AuthFilesApiRequestScope
   ) => {
     const payload = buildAuthFileStatusPayload(target, disabled);
-    return requestScope
-      ? apiClient.patch<AuthFileStatusResponse>(
-          '/auth-files/status',
-          payload,
-          createScopedApiRequestConfig(requestScope)
-        )
-      : apiClient.patch<AuthFileStatusResponse>('/auth-files/status', payload);
+    const requestConfig = requestScope ? createScopedApiRequestConfig(requestScope) : undefined;
+    return v8FirstPatch<AuthFileStatusResponse>(
+      '/credentials/status',
+      '/auth-files/status',
+      payload,
+      payload,
+      requestConfig
+    );
   },
 
   setVerifiedSourceFileStatus: async (
@@ -1277,13 +1299,14 @@ export const authFilesApi = {
     requestScope?: AuthFilesApiRequestScope
   ): Promise<AuthFileStatusMutationResult> => {
     const payload = buildAuthFileStatusPayload(target, disabled, true, sourceIdentities);
-    const response = requestScope
-      ? await apiClient.patch<AuthFileStatusResponse>(
-          '/auth-files/status',
-          payload,
-          createScopedApiRequestConfig(requestScope)
-        )
-      : await apiClient.patch<AuthFileStatusResponse>('/auth-files/status', payload);
+    const requestConfig = requestScope ? createScopedApiRequestConfig(requestScope) : undefined;
+    const response = await v8FirstPatch<AuthFileStatusResponse>(
+      '/credentials/status',
+      '/auth-files/status',
+      payload,
+      payload,
+      requestConfig
+    );
     return { ...response, mutationScope: 'source-file' };
   },
 
@@ -1342,16 +1365,14 @@ export const authFilesApi = {
       target,
     ]);
     const scopedRequestConfig = requestScope ? createScopedApiRequestConfig(requestScope) : null;
-    return apiClient.patch(
-      '/auth-files/fields',
-      { name: selector, ...fields },
-      scopedRequestConfig
-        ? {
-            ...scopedRequestConfig,
-            headers: { ...scopedRequestConfig.headers, ...identityHeaders },
-          }
-        : { headers: identityHeaders }
-    );
+    const requestConfig = scopedRequestConfig
+      ? {
+          ...scopedRequestConfig,
+          headers: { ...scopedRequestConfig.headers, ...identityHeaders },
+        }
+      : { headers: identityHeaders };
+    const payload = { name: selector, ...fields };
+    return v8FirstPatch('/credentials/fields', '/auth-files/fields', payload, payload, requestConfig);
   },
 
   patchFieldsWithPluginSourceFallback: async (
@@ -1465,19 +1486,29 @@ export const authFilesApi = {
   upload: (file: File, requestScope?: AuthFilesApiRequestScope) =>
     authFilesApi.uploadFiles([file], requestScope),
 
-  deleteFiles: async (names: string[]): Promise<AuthFileBatchDeleteResult> => {
+  deleteFiles: async (
+    names: string[],
+    requestScope?: AuthFilesApiRequestScope
+  ): Promise<AuthFileBatchDeleteResult> => {
     const requestedNames = normalizeRequestedAuthFileNames(names);
     if (requestedNames.length === 0) {
       return { status: 'ok', deleted: 0, files: [], failed: [] };
     }
 
-    const payload = await apiClient.delete<AuthFileBatchDeleteResponse>('/auth-files', {
+    const requestConfig = {
+      ...(requestScope ? createScopedApiRequestConfig(requestScope) : {}),
       data: { names: requestedNames },
-    });
+    };
+    const payload = await v8FirstDelete<AuthFileBatchDeleteResponse>(
+      '/credentials',
+      '/auth-files',
+      requestConfig
+    );
     return normalizeBatchDeleteResponse(payload, requestedNames);
   },
 
-  deleteFile: (name: string) => authFilesApi.deleteFiles([name]),
+  deleteFile: (name: string, requestScope?: AuthFilesApiRequestScope) =>
+    authFilesApi.deleteFiles([name], requestScope),
 
   deleteFileByName: async (
     selector: string,
@@ -1522,9 +1553,11 @@ export const authFilesApi = {
   },
 
   downloadText: async (name: string, requestScope?: AuthFilesApiRequestScope): Promise<string> => {
+    const encodedName = encodeURIComponent(name);
     const scopedRequestConfig = requestScope ? createScopedApiRequestConfig(requestScope) : {};
-    const response = await apiClient.getRaw(
-      `/auth-files/download?name=${encodeURIComponent(name)}`,
+    const response = await v8FirstGetRaw(
+      `/credentials/download?name=${encodedName}`,
+      `/auth-files/download?name=${encodedName}`,
       {
         ...scopedRequestConfig,
         responseType: 'blob',
@@ -1555,9 +1588,12 @@ export const authFilesApi = {
   async getOauthExcludedModels(
     requestScope?: AuthFilesApiRequestScope
   ): Promise<Record<string, string[]>> {
-    const data = requestScope
-      ? await apiClient.get('/oauth-excluded-models', createScopedApiRequestConfig(requestScope))
-      : await apiClient.get('/oauth-excluded-models');
+    const data = await v8FirstGet(
+      '/config/oauth/excluded-models',
+      '/oauth-excluded-models',
+      requestScope ? createScopedApiRequestConfig(requestScope) : undefined,
+      { isConfigLeaf: true, omittedConfigLeafValue: {} }
+    );
     return normalizeOauthExcludedModels(data);
   },
 
@@ -1565,42 +1601,98 @@ export const authFilesApi = {
     provider: string,
     models: string[],
     requestScope?: AuthFilesApiRequestScope
-  ) =>
-    requestScope
-      ? apiClient.patch(
-          '/oauth-excluded-models',
-          { provider, models },
-          createScopedApiRequestConfig(requestScope)
-        )
-      : apiClient.patch('/oauth-excluded-models', { provider, models }),
+  ) => {
+    const normalizedProvider = String(provider ?? '')
+      .trim()
+      .toLowerCase();
+    if (!normalizedProvider) {
+      throw new Error('Provider is required');
+    }
+    const normalizedModels = normalizeOauthExcludedModelList(models);
+    const requestConfig = requestScope ? createScopedApiRequestConfig(requestScope) : undefined;
+    if (normalizedModels.length === 0) {
+      return runV8WithFallback({
+        v8: () =>
+          apiClient.delete(
+            `/config/oauth/excluded-models/${encodeURIComponent(normalizedProvider)}`,
+            withV8RequestConfig(requestConfig)
+          ),
+        v0: () =>
+          requestConfig
+            ? apiClient.patch(
+                '/oauth-excluded-models',
+                { provider: normalizedProvider, models: [] },
+                requestConfig
+              )
+            : apiClient.patch('/oauth-excluded-models', {
+                provider: normalizedProvider,
+                models: [],
+              }),
+        isConfigLeaf: true,
+        onOmittedConfigLeaf: () => ({ status: 'ok' }),
+      });
+    }
+    return runV8WithFallback({
+      v8: () =>
+        apiClient.put(
+          `/config/oauth/excluded-models/${encodeURIComponent(normalizedProvider)}`,
+          normalizedModels,
+          withV8RequestConfig(requestConfig)
+        ),
+      v0: () =>
+        requestConfig
+          ? apiClient.patch(
+              '/oauth-excluded-models',
+              { provider: normalizedProvider, models: normalizedModels },
+              requestConfig
+            )
+          : apiClient.patch('/oauth-excluded-models', {
+              provider: normalizedProvider,
+              models: normalizedModels,
+            }),
+    });
+  },
 
-  deleteOauthExcludedEntry: (provider: string, requestScope?: AuthFilesApiRequestScope) =>
-    requestScope
-      ? apiClient.delete(
-          `/oauth-excluded-models?provider=${encodeURIComponent(provider)}`,
-          createScopedApiRequestConfig(requestScope)
-        )
-      : apiClient.delete(`/oauth-excluded-models?provider=${encodeURIComponent(provider)}`),
+  deleteOauthExcludedEntry: (provider: string, requestScope?: AuthFilesApiRequestScope) => {
+    const normalizedProvider = String(provider ?? '')
+      .trim()
+      .toLowerCase();
+    if (!normalizedProvider) {
+      throw new Error('Provider is required');
+    }
+    return v8FirstDelete(
+      `/config/oauth/excluded-models/${encodeURIComponent(normalizedProvider)}`,
+      `/oauth-excluded-models?provider=${encodeURIComponent(provider)}`,
+      requestScope ? createScopedApiRequestConfig(requestScope) : undefined,
+      { isConfigLeaf: true, omittedConfigLeafValue: { status: 'ok' } }
+    );
+  },
 
   replaceOauthExcludedModels: (
     map: Record<string, string[]>,
     requestScope?: AuthFilesApiRequestScope
-  ) =>
-    requestScope
-      ? apiClient.put(
-          '/oauth-excluded-models',
-          normalizeOauthExcludedModels(map),
-          createScopedApiRequestConfig(requestScope)
-        )
-      : apiClient.put('/oauth-excluded-models', normalizeOauthExcludedModels(map)),
+  ) => {
+    const normalized = normalizeOauthExcludedModels(map);
+    return v8FirstPut(
+      '/config/oauth/excluded-models',
+      '/oauth-excluded-models',
+      normalized,
+      normalized,
+      requestScope ? createScopedApiRequestConfig(requestScope) : undefined,
+      { isConfigLeaf: true }
+    );
+  },
 
   // OAuth 模型别名
   async getOauthModelAlias(
     requestScope?: AuthFilesApiRequestScope
   ): Promise<Record<string, OAuthModelAliasEntry[]>> {
-    const data = requestScope
-      ? await apiClient.get(OAUTH_MODEL_ALIAS_ENDPOINT, createScopedApiRequestConfig(requestScope))
-      : await apiClient.get(OAUTH_MODEL_ALIAS_ENDPOINT);
+    const data = await v8FirstGet(
+      '/config/oauth/model-alias',
+      OAUTH_MODEL_ALIAS_ENDPOINT,
+      requestScope ? createScopedApiRequestConfig(requestScope) : undefined,
+      { isConfigLeaf: true, omittedConfigLeafValue: {} }
+    );
     return normalizeOauthModelAlias(data);
   },
 
@@ -1612,53 +1704,79 @@ export const authFilesApi = {
     const normalizedChannel = String(channel ?? '')
       .trim()
       .toLowerCase();
+    if (!normalizedChannel) {
+      throw new Error('Channel is required');
+    }
     const normalizedAliases =
       normalizeOauthModelAlias({ [normalizedChannel]: aliases })[normalizedChannel] ?? [];
-    const payload = {
-      channel: normalizedChannel,
-      aliases: normalizedAliases.map(({ displayName, forceMapping, ...entry }) => ({
-        ...entry,
-        ...(displayName ? { 'display-name': displayName } : {}),
-        ...(forceMapping ? { 'force-mapping': true } : {}),
-      })),
-    };
-    if (requestScope) {
-      await apiClient.patch(
-        OAUTH_MODEL_ALIAS_ENDPOINT,
-        payload,
-        createScopedApiRequestConfig(requestScope)
-      );
+    if (normalizedAliases.length === 0) {
+      await authFilesApi.deleteOauthModelAlias(normalizedChannel, requestScope);
       return;
     }
-    await apiClient.patch(OAUTH_MODEL_ALIAS_ENDPOINT, payload);
+    const serializedAliases = normalizedAliases.map(({ displayName, forceMapping, ...entry }) => ({
+      ...entry,
+      ...(displayName ? { 'display-name': displayName } : {}),
+      ...(forceMapping ? { 'force-mapping': true } : {}),
+    }));
+    const v0Payload = {
+      channel: normalizedChannel,
+      aliases: serializedAliases,
+    };
+    const requestConfig = requestScope ? createScopedApiRequestConfig(requestScope) : undefined;
+    await runV8WithFallback({
+      v8: () =>
+        apiClient.put(
+          `/config/oauth/model-alias/${encodeURIComponent(normalizedChannel)}`,
+          serializedAliases,
+          withV8RequestConfig(requestConfig)
+        ),
+      v0: () =>
+        requestConfig
+          ? apiClient.patch(OAUTH_MODEL_ALIAS_ENDPOINT, v0Payload, requestConfig)
+          : apiClient.patch(OAUTH_MODEL_ALIAS_ENDPOINT, v0Payload),
+    });
   },
 
   deleteOauthModelAlias: async (channel: string, requestScope?: AuthFilesApiRequestScope) => {
     const normalizedChannel = String(channel ?? '')
       .trim()
       .toLowerCase();
+    if (!normalizedChannel) {
+      throw new Error('Channel is required');
+    }
     const requestConfig = requestScope ? createScopedApiRequestConfig(requestScope) : undefined;
-    const payload = {
+    const v0Payload = {
       channel: normalizedChannel,
       aliases: [],
     };
 
-    try {
-      if (requestConfig) {
-        await apiClient.patch(OAUTH_MODEL_ALIAS_ENDPOINT, payload, requestConfig);
-      } else {
-        await apiClient.patch(OAUTH_MODEL_ALIAS_ENDPOINT, payload);
-      }
-    } catch (err: unknown) {
-      const status = getStatusCode(err);
-      if (status !== 405) throw err;
-      const endpoint = `${OAUTH_MODEL_ALIAS_ENDPOINT}?channel=${encodeURIComponent(normalizedChannel)}`;
-      if (requestConfig) {
-        await apiClient.delete(endpoint, requestConfig);
-      } else {
-        await apiClient.delete(endpoint);
-      }
-    }
+    await runV8WithFallback({
+      v8: () =>
+        apiClient.delete(
+          `/config/oauth/model-alias/${encodeURIComponent(normalizedChannel)}`,
+          withV8RequestConfig(requestConfig)
+        ),
+      v0: async () => {
+        try {
+          if (requestConfig) {
+            await apiClient.patch(OAUTH_MODEL_ALIAS_ENDPOINT, v0Payload, requestConfig);
+          } else {
+            await apiClient.patch(OAUTH_MODEL_ALIAS_ENDPOINT, v0Payload);
+          }
+        } catch (err: unknown) {
+          const status = getStatusCode(err);
+          if (status !== 405) throw err;
+          const endpoint = `${OAUTH_MODEL_ALIAS_ENDPOINT}?channel=${encodeURIComponent(normalizedChannel)}`;
+          if (requestConfig) {
+            await apiClient.delete(endpoint, requestConfig);
+          } else {
+            await apiClient.delete(endpoint);
+          }
+        }
+      },
+      isConfigLeaf: true,
+      onOmittedConfigLeaf: () => ({ status: 'ok' }),
+    });
   },
 
   // 获取认证凭证支持的模型
@@ -1666,13 +1784,12 @@ export const authFilesApi = {
     name: string,
     requestScope?: AuthFilesApiRequestScope
   ): Promise<AuthFileModelApiItem[]> {
-    const endpoint = `/auth-files/models?name=${encodeURIComponent(name)}`;
-    const data = requestScope
-      ? await apiClient.get<Record<string, unknown>>(
-          endpoint,
-          createScopedApiRequestConfig(requestScope)
-        )
-      : await apiClient.get<Record<string, unknown>>(endpoint);
+    const encodedName = encodeURIComponent(name);
+    const data = await v8FirstGet<Record<string, unknown>>(
+      `/credentials/models?name=${encodedName}`,
+      `/auth-files/models?name=${encodedName}`,
+      requestScope ? createScopedApiRequestConfig(requestScope) : undefined
+    );
     const models = data.models ?? data['models'];
     return normalizeAuthFileModelItems(models);
   },
@@ -1687,13 +1804,12 @@ export const authFilesApi = {
       .toLowerCase();
     if (!normalizedChannel) return [];
     const endpointChannel = normalizedChannel === 'gemini-cli' ? 'gemini' : normalizedChannel;
-    const endpoint = `/model-definitions/${encodeURIComponent(endpointChannel)}`;
-    const data = requestScope
-      ? await apiClient.get<Record<string, unknown>>(
-          endpoint,
-          createScopedApiRequestConfig(requestScope)
-        )
-      : await apiClient.get<Record<string, unknown>>(endpoint);
+    const encodedChannel = encodeURIComponent(endpointChannel);
+    const data = await v8FirstGet<Record<string, unknown>>(
+      `/routing/model-definitions/${encodedChannel}`,
+      `/model-definitions/${encodedChannel}`,
+      requestScope ? createScopedApiRequestConfig(requestScope) : undefined
+    );
     const models = data.models ?? data['models'];
     return normalizeAuthFileModelItems(models);
   },
@@ -1708,8 +1824,11 @@ export const authFilesApi = {
       return { status: 'noop', auth_index: '', models: [] };
     }
     const payload = { auth_index: normalizedAuthIndex };
-    return requestScope
-      ? apiClient.post('/reset-quota', payload, createScopedApiRequestConfig(requestScope))
-      : apiClient.post('/reset-quota', payload);
+    return v8FirstPost(
+      '/routing/cooldown/reset',
+      '/reset-quota',
+      payload,
+      requestScope ? createScopedApiRequestConfig(requestScope) : undefined
+    );
   },
 };

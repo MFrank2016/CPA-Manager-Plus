@@ -5,6 +5,19 @@ import {
   type ApiClientRequestScope,
   type ScopedApiRequestConfig,
 } from './client';
+import {
+  isOmittedV8ConfigLeafError,
+  isSafeV8FallbackError,
+  normalizeV8FallbackErrorPayload,
+  readErrorEtag,
+  readResponseEtag,
+  v8FirstDelete,
+  v8FirstGet,
+  v8FirstPatch,
+  v8FirstPost,
+  v8FirstPut,
+  withV8RequestConfig,
+} from './v8Fallback';
 import type {
   PluginConfigField,
   PluginConfigObject,
@@ -374,33 +387,123 @@ export interface PluginStoreInstallOptions {
   version?: string;
 }
 
+const readPluginConfigForNullPatchV8 = async (
+  v8ConfigPath: string
+): Promise<{ supported: true; current: PluginConfigObject; etag?: string } | { supported: false }> => {
+  try {
+    if (typeof apiClient.getRaw === 'function') {
+      const response = await apiClient.getRaw<unknown>(v8ConfigPath, withV8RequestConfig());
+      return {
+        supported: true,
+        current: normalizePluginConfig(response.data),
+        etag: readResponseEtag(response.headers),
+      };
+    }
+    const data = await apiClient.get<unknown>(v8ConfigPath, withV8RequestConfig());
+    return {
+      supported: true,
+      current: normalizePluginConfig(data),
+    };
+  } catch (error) {
+    await normalizeV8FallbackErrorPayload(error);
+    if (isOmittedV8ConfigLeafError(error)) {
+      return {
+        supported: true,
+        current: {},
+        etag: readErrorEtag(error),
+      };
+    }
+    if (isSafeV8FallbackError(error, { isConfigLeaf: true })) {
+      return { supported: false };
+    }
+    throw error;
+  }
+};
+
 export const pluginsApi = {
   async list(requestScope?: ApiClientRequestScope): Promise<PluginListResponse> {
-    const data = await apiClient.get(
+    const data = await v8FirstGet(
+      '/plugins',
       '/plugins',
       requestScope ? createScopedApiRequestConfig(requestScope) : undefined
     );
     return normalizePluginList(data);
   },
 
-  updateEnabled: (id: string, enabled: boolean) =>
-    apiClient.patch(`/plugins/${encodeURIComponent(id)}/enabled`, { enabled }),
+  updateEnabled: (id: string, enabled: boolean) => {
+    const encodedId = encodeURIComponent(id);
+    return v8FirstPatch(
+      `/config/plugins/configs/${encodedId}`,
+      `/plugins/${encodedId}/enabled`,
+      { enabled },
+      { enabled },
+      undefined,
+      { isConfigLeaf: true }
+    );
+  },
 
   async deletePlugin(id: string): Promise<PluginDeleteResult> {
-    const data = await apiClient.delete(`/plugins/${encodeURIComponent(id)}`);
+    const encodedId = encodeURIComponent(id);
+    const data = await v8FirstDelete(`/plugins/${encodedId}`, `/plugins/${encodedId}`);
     return normalizePluginDeleteResult(data);
   },
 
   async getConfig(id: string): Promise<PluginConfigObject> {
-    const data = await apiClient.get(`/plugins/${encodeURIComponent(id)}/config`);
+    const encodedId = encodeURIComponent(id);
+    const data = await v8FirstGet(
+      `/config/plugins/configs/${encodedId}`,
+      `/plugins/${encodedId}/config`,
+      undefined,
+      { isConfigLeaf: true, omittedConfigLeafValue: {} }
+    );
     return normalizePluginConfig(data);
   },
 
-  putConfig: (id: string, config: PluginConfigObject) =>
-    apiClient.put(`/plugins/${encodeURIComponent(id)}/config`, config),
+  putConfig: (id: string, config: PluginConfigObject) => {
+    const encodedId = encodeURIComponent(id);
+    return v8FirstPut(
+      `/config/plugins/configs/${encodedId}`,
+      `/plugins/${encodedId}/config`,
+      config,
+      config,
+      undefined,
+      { isConfigLeaf: true }
+    );
+  },
 
-  patchConfig: (id: string, patch: PluginConfigObject) =>
-    apiClient.patch(`/plugins/${encodeURIComponent(id)}/config`, patch),
+  async patchConfig(id: string, patch: PluginConfigObject) {
+    const encodedId = encodeURIComponent(id);
+    const v8ConfigPath = `/config/plugins/configs/${encodedId}`;
+    const v0ConfigPath = `/plugins/${encodedId}/config`;
+    const hasNullRemoval = Object.values(patch).some((value) => value === null);
+
+    if (!hasNullRemoval) {
+      return v8FirstPatch(v8ConfigPath, v0ConfigPath, patch, patch, undefined, {
+        isConfigLeaf: true,
+      });
+    }
+
+    // CPA ConfigV8 PATCH retains null literals, whereas v0 PATCH removes null keys.
+    const state = await readPluginConfigForNullPatchV8(v8ConfigPath);
+    if (!state.supported) {
+      return apiClient.patch(v0ConfigPath, patch);
+    }
+
+    const nextConfig: PluginConfigObject = { ...state.current };
+    for (const [key, value] of Object.entries(patch)) {
+      if (value === null || value === undefined) {
+        delete nextConfig[key];
+      } else {
+        nextConfig[key] = value;
+      }
+    }
+
+    return apiClient.put(
+      v8ConfigPath,
+      nextConfig,
+      withV8RequestConfig(state.etag ? { headers: { 'If-Match': state.etag } } : undefined)
+    );
+  },
 
   async fetchQuota(
     pluginId: string,
@@ -422,7 +525,7 @@ export const pluginsApi = {
 
 export const pluginStoreApi = {
   async list(): Promise<PluginStoreResponse> {
-    const data = await apiClient.get('/plugin-store');
+    const data = await v8FirstGet('/plugins/store', '/plugin-store');
     return normalizePluginStoreList(data);
   },
 
@@ -435,8 +538,10 @@ export const pluginStoreApi = {
     const params: Record<string, string> = {};
     if (sourceId) params.source = sourceId;
     if (version) params.version = version;
-    const data = await apiClient.post(
-      `/plugin-store/${encodeURIComponent(id)}/install`,
+    const encodedId = encodeURIComponent(id);
+    const data = await v8FirstPost(
+      `/plugins/store/${encodedId}/install`,
+      `/plugin-store/${encodedId}/install`,
       version ? { version } : undefined,
       {
         params: Object.keys(params).length > 0 ? params : undefined,
