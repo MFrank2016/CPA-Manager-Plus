@@ -1405,23 +1405,40 @@ func TestExternalUsageStateSerializesAndBindsSingleSnapshotUnderGate(t *testing.
 // remains held until noteExternalRejection commits so concurrent model/usage
 // reads never re-submit the rejected credential.
 func TestExternalCollectorStartHoldsGateAcrossUsageStatisticsReads(t *testing.T) {
-	var badKeyHits atomic.Int32
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/v0/management/config":
-			w.Header().Set("X-CPA-Version", "v8.0.13")
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{}`))
-		case "/v0/management/usage-statistics-enabled", "/v8/management/config":
-			badKeyHits.Add(1)
-			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer upstream.Close()
-
+	for _, tc := range []struct {
+		name              string
+		v8LeafFallback404 bool
+	}{
+		{name: "v8 direct usage statistics 401", v8LeafFallback404: false},
+		{name: "v8 404 fallback to v0 usage statistics 401", v8LeafFallback404: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var badKeyHits atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v8/management/config":
+					w.Header().Set("X-CPA-Version", "v8.0.13")
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"config-version":8,"server":{"port":8317},"access":{"api-keys":[]},"observability":{"usage":{"usage-statistics-enabled":false,"redis-usage-queue-retention-seconds":60}}}`))
+				case "/v8/management/config/observability/usage/usage-statistics-enabled":
+					if tc.v8LeafFallback404 {
+						http.NotFound(w, r)
+						return
+					}
+					badKeyHits.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusUnauthorized)
+					_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+				case "/v0/management/usage-statistics-enabled", "/v8/management/config/access/api-keys", "/v0/management/api-keys":
+					badKeyHits.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusUnauthorized)
+					_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer upstream.Close()
 	hostCtx, stopHost := context.WithCancel(t.Context())
 	defer stopHost()
 	app := newExternalApp(t, upstream.URL, externalAuthorityManagement)
@@ -1493,8 +1510,10 @@ func TestExternalCollectorStartHoldsGateAcrossUsageStatisticsReads(t *testing.T)
 	if modelResp.Code != http.StatusConflict || errorCode(t, modelResp) != freshconfig.ReasonManagementRejected {
 		t.Fatalf("concurrent cpamp/v1/models = %d %s, want 409", modelResp.Code, modelResp.Body.String())
 	}
-	if got := badKeyHits.Load(); got != 1 {
-		t.Fatalf("External CPA received %d post-rotation rejected requests across start + concurrent models, want 1", got)
+			if got := badKeyHits.Load(); got != 1 {
+				t.Fatalf("External CPA received %d post-rotation rejected requests across start + concurrent models, want 1", got)
+			}
+		})
 	}
 }
 

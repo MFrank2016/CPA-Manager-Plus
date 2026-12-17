@@ -30,22 +30,61 @@ func (b *unreadPhysicalBody) Close() error { b.closed = true; return nil }
 func TestPhysicalFileExistsUsesDiskEndpointWithoutReadingCredential(t *testing.T) {
 	for _, tc := range []struct {
 		status      int
+		header      http.Header
 		wantPresent bool
 		wantError   bool
 	}{
-		{http.StatusOK, true, false}, {http.StatusNotFound, false, false}, {http.StatusInternalServerError, false, true},
+		{http.StatusOK, nil, true, false},
+		{http.StatusNotFound, http.Header{"X-Cpa-Version": []string{"v8.1.29"}, "Content-Type": []string{"application/json"}}, false, false},
+		{http.StatusInternalServerError, nil, false, true},
 	} {
 		body := &unreadPhysicalBody{t: t}
 		client := New(&http.Client{Transport: physicalProbeTransport(func(r *http.Request) (*http.Response, error) {
-			if r.URL.Path != "/v0/management/auth-files/download" || r.URL.Query().Get("name") != "shared.json" || r.Header.Get("Authorization") != "Bearer key" {
+			if r.URL.Path != "/v8/management/credentials/download" || r.URL.Query().Get("name") != "shared.json" || r.Header.Get("Authorization") != "Bearer key" {
 				t.Fatalf("wrong physical probe request: %s", r.URL.Path)
 			}
-			return &http.Response{StatusCode: tc.status, Body: body, Header: make(http.Header)}, nil
+			hdr := make(http.Header)
+			for k, vals := range tc.header {
+				hdr[k] = append([]string(nil), vals...)
+			}
+			return &http.Response{StatusCode: tc.status, Body: body, Header: hdr}, nil
 		})})
 		present, err := client.PhysicalFileExists(context.Background(), "http://cpa.test", "key", "shared.json")
 		if present != tc.wantPresent || (err != nil) != tc.wantError || !body.closed {
 			t.Fatalf("status=%d present=%t err=%v closed=%t", tc.status, present, err, body.closed)
 		}
+	}
+}
+
+func TestPhysicalFileExistsFallsBackToLegacyDownloadOnlyOn404Or405(t *testing.T) {
+	for _, status := range []int{http.StatusNotFound, http.StatusMethodNotAllowed} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var paths []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				paths = append(paths, r.Method+" "+r.URL.Path)
+				switch r.URL.Path {
+				case "/v8/management/credentials/download":
+					w.WriteHeader(status)
+				case "/v0/management/auth-files/download":
+					w.WriteHeader(http.StatusOK)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+
+			present, err := New(server.Client()).PhysicalFileExists(context.Background(), server.URL, "key", "shared.json")
+			if err != nil || !present {
+				t.Fatalf("PhysicalFileExists() = (%t, %v), want (true, nil)", present, err)
+			}
+			want := []string{
+				"GET /v8/management/credentials/download",
+				"GET /v0/management/auth-files/download",
+			}
+			if strings.Join(paths, ",") != strings.Join(want, ",") {
+				t.Fatalf("paths = %v, want %v", paths, want)
+			}
+		})
 	}
 }
 
@@ -704,7 +743,7 @@ func TestClientPatchDisabledTargetKeepsVerifiedRuntimeIdentity(t *testing.T) {
 
 func TestClientResolveVerifiedStatusMutationTargetRejectsWorkspaceMemberWithoutCredentialLocator(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path != "/v0/management/auth-files" {
+		if r.Method != http.MethodGet || r.URL.Path != "/v8/management/credentials" {
 			http.NotFound(w, r)
 			return
 		}
@@ -745,7 +784,7 @@ func TestClientResolveVerifiedStatusMutationTargetRejectsWorkspaceMemberWithoutC
 
 func TestClientResolveVerifiedStatusMutationTargetAllowsUniqueCredentialWithoutMember(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path != "/v0/management/auth-files" {
+		if r.Method != http.MethodGet || r.URL.Path != "/v8/management/credentials" {
 			http.NotFound(w, r)
 			return
 		}
@@ -1020,7 +1059,7 @@ func TestClientDeleteVerifiedPhysicalFileRejectsPhysicalNameRuntimeCollision(t *
 
 func TestClientDeleteVerifiedSinglePhysicalFileRejectsPhysicalNameRuntimeCollision(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path != "/v0/management/auth-files" {
+		if r.Method != http.MethodGet || r.URL.Path != "/v8/management/credentials" {
 			http.NotFound(w, r)
 			return
 		}
@@ -1050,7 +1089,7 @@ func TestClientDeleteVerifiedSinglePhysicalFileRejectsPhysicalNameRuntimeCollisi
 
 func TestClientResolveStatusMutationTargetDoesNotFallBackFromRuntimeIDOnAuthIndexMismatch(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path != "/v0/management/auth-files" {
+		if r.Method != http.MethodGet || r.URL.Path != "/v8/management/credentials" {
 			http.NotFound(w, r)
 			return
 		}
@@ -1078,7 +1117,7 @@ func TestClientResolveStatusMutationTargetDoesNotFallBackFromRuntimeIDOnAuthInde
 
 func TestClientResolveSourceFileStatusMutationTargetRejectsPhysicalNameRuntimeCollision(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path != "/v0/management/auth-files" {
+		if r.Method != http.MethodGet || r.URL.Path != "/v8/management/credentials" {
 			http.NotFound(w, r)
 			return
 		}
@@ -1106,7 +1145,7 @@ func TestClientResolveSourceFileStatusMutationTargetRejectsPhysicalNameRuntimeCo
 
 func TestClientResolveVerifiedSourceFileStatusMutationTargetRejectsAddedMember(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path != "/v0/management/auth-files" {
+		if r.Method != http.MethodGet || r.URL.Path != "/v8/management/credentials" {
 			http.NotFound(w, r)
 			return
 		}
@@ -1452,7 +1491,7 @@ func TestValidateActionResponseRejectsOversizedBody(t *testing.T) {
 func TestClientActionsRejectBusinessFailureResponses(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		if r.Method == http.MethodGet && r.URL.Path == "/v0/management/auth-files" {
+		if r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials" {
 			_, _ = io.WriteString(w, `[{"id":"runtime-codex","name":"codex-auth.json","auth_index":"auth-1"}]`)
 			return
 		}
@@ -1487,7 +1526,7 @@ func TestClientFetchRejectsOversizedAuthFilesResponse(t *testing.T) {
 
 func TestClientFindStreamsLargeAuthFilesResponse(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path != "/v0/management/auth-files" {
+		if r.Method != http.MethodGet || r.URL.Path != "/v8/management/credentials" {
 			http.NotFound(w, r)
 			return
 		}
@@ -1530,7 +1569,7 @@ func TestClientFindStreamsLargeAuthFilesResponse(t *testing.T) {
 
 func TestClientFetchAndFindAcceptSingleAuthFileObject(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path != "/v0/management/auth-files" {
+		if r.Method != http.MethodGet || r.URL.Path != "/v8/management/credentials" {
 			http.NotFound(w, r)
 			return
 		}
