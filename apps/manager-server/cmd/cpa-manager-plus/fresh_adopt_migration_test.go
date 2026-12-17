@@ -135,10 +135,10 @@ func (f *migrationFakeCPA) serve(w http.ResponseWriter, r *http.Request) {
 		body, _ := json.Marshal(f.config)
 		f.mu.Unlock()
 		_, _ = w.Write(body)
-	case f.serveUsageAPI && path == "/v0/management/config" && r.Method == http.MethodGet:
+	case path == "/v0/management/config" && r.Method == http.MethodGet && f.isUsageAPIEnabled():
 		w.Header().Set("X-CPA-Version", "v8.0.13")
 		_, _ = w.Write([]byte(`{}`))
-	case f.serveUsageAPI && path == "/v0/management/usage-queue" && r.Method == http.MethodGet:
+	case path == "/v0/management/usage-queue" && r.Method == http.MethodGet && f.isUsageAPIEnabled():
 		f.usageQueueMu.Lock()
 		f.usageQueuePolls++
 		poll := f.usageQueuePolls
@@ -168,6 +168,12 @@ func (f *migrationFakeCPA) serve(w http.ResponseWriter, r *http.Request) {
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}
+}
+
+func (f *migrationFakeCPA) isUsageAPIEnabled() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.serveUsageAPI
 }
 
 // clientKeys reports the destination's installed client key list.

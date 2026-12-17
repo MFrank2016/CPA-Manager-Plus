@@ -2165,7 +2165,9 @@ func TestAdoptExistingCompletionAlignsCollectionStartAndReportsCompleteCoverage(
 		if _, err := fixture.app.runtimeSettings.PatchManagerCollectorEnabled(hostCtx, false); err != nil {
 			t.Fatal(err)
 		}
+		fixture.destination.mu.Lock()
 		fixture.destination.serveUsageAPI = true
+		fixture.destination.mu.Unlock()
 		op, err := fixture.app.current(hostCtx)
 		if err != nil {
 			t.Fatal(err)
