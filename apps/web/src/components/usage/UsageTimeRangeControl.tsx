@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useState } from 'react';
 import type { TFunction } from 'i18next';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
@@ -76,14 +76,6 @@ export function UsageTimeRangeControl({
     setActiveQuickPreset(null);
     setModalOpen(true);
   }, [customRange]);
-
-  useEffect(() => {
-    if (value === 'custom' && !modalOpen && customRange) {
-      const draft = getInitialDraft(customRange);
-      setDraftStartInput(draft.startInput);
-      setDraftEndInput(draft.endInput);
-    }
-  }, [customRange, modalOpen, value]);
 
   const handleRangeChange = useCallback(
     (range: UsageVisibleTimeRange) => {
