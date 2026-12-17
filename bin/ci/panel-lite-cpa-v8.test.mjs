@@ -90,13 +90,13 @@ const tempDir = (t) => {
 
 test('the pin is read from the cpa-v8-download stage of Dockerfile for amd64 and arm64', () => {
   const amd64Pin = loadCpaV8Pin(ROOT, 'amd64');
-  assert.equal(amd64Pin.version, '8.1.12');
-  assert.equal(amd64Pin.executableSha256, '7ab39886b124b7841534de2473cb56d2e06f3a645d9833b4e6587beb62f89c74');
+  assert.equal(amd64Pin.version, '8.1.29');
+  assert.equal(amd64Pin.executableSha256, '1f1c625f3628f093e4a2a8a9dcb3aca784646eefbd79cfa0299114a09ce0011c');
   assert.deepEqual(loadCpaV8Pin(), amd64Pin);
 
   const arm64Pin = loadCpaV8Pin(ROOT, 'arm64');
-  assert.equal(arm64Pin.version, '8.1.12');
-  assert.equal(arm64Pin.executableSha256, '6dbfa3b75bdbf6cb7ac082e28e6c81f6824b0a6efb708ef320fe380fe866d385');
+  assert.equal(arm64Pin.version, '8.1.29');
+  assert.equal(arm64Pin.executableSha256, '27d3fc8772440fa0661dafcc445025ecd2c7fb8aebec75db4f94f1fcb849cd0f');
 
   const dockerfile = [
     'FROM alpine AS cpa-download',
@@ -109,12 +109,12 @@ test('the pin is read from the cpa-v8-download stage of Dockerfile for amd64 and
     '      arm64) asset_arch="aarch64"; \\',
     '        executable_sha256="' + 'c'.repeat(64) + '" ;; \\',
     '    esac; \\',
-    '    asset_name="CLIProxyAPI_8.1.12_linux_${asset_arch}.tar.gz"; \\',
+    '    asset_name="CLIProxyAPI_8.1.29_linux_${asset_arch}.tar.gz"; \\',
     'FROM alpine AS next',
     '  amd64) executable_sha256="' + 'd'.repeat(64) + '" ;;',
   ].join('\n');
-  assert.deepEqual(readCpaV8Pin(dockerfile), { version: '8.1.12', executableSha256: 'b'.repeat(64) });
-  assert.deepEqual(readCpaV8Pin(dockerfile, 'arm64'), { version: '8.1.12', executableSha256: 'c'.repeat(64) });
+  assert.deepEqual(readCpaV8Pin(dockerfile), { version: '8.1.29', executableSha256: 'b'.repeat(64) });
+  assert.deepEqual(readCpaV8Pin(dockerfile, 'arm64'), { version: '8.1.29', executableSha256: 'c'.repeat(64) });
   assert.equal(defaultImageTag(amd64Pin), `cpampd-lite-cpa-v8:${amd64Pin.version}-${amd64Pin.executableSha256.slice(0, 12)}`);
 });
 
@@ -131,7 +131,7 @@ test('a Dockerfile without a usable v8 pin is refused', () => {
   assert.throws(
     () =>
       readCpaV8Pin(
-        'FROM alpine AS cpa-v8-download\nRUN echo CLIProxyAPI_8.1.12_linux_amd64 && amd64) executable_sha256="' +
+        'FROM alpine AS cpa-v8-download\nRUN echo CLIProxyAPI_8.1.29_linux_amd64 && amd64) executable_sha256="' +
           'b'.repeat(64) +
           '" ;;\n',
         'arm64'

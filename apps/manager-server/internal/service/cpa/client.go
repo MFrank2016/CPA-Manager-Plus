@@ -63,15 +63,22 @@ func ValidateManagementAPI(ctx context.Context, baseURL string, key string) erro
 // ObserveManagementAPI verifies authenticated access to CPA and returns the
 // running version advertised by the Management API, when available.
 func ObserveManagementAPI(ctx context.Context, baseURL string, key string) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, NormalizeBaseURL(baseURL)+"/v0/management/config", nil)
+	client := managementHTTPClient(ctx, 30*time.Second, false)
+	res, err := doManagementConfigGet(ctx, client, baseURL, key)
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("Authorization", "Bearer "+key)
-	client := managementHTTPClient(ctx, 30*time.Second, false)
-	res, err := client.Do(req)
-	if err != nil {
-		return "", err
+	if isLegacyManagementFallbackStatus(res.StatusCode) {
+		// A CPA that predates the v8 configuration route answers 404/405 to it;
+		// only that answer is retried on the legacy path. Authentication refusals
+		// and server errors stay on the v8 answer.
+		ObserveExternalResponseStatus(WithoutExternalHeaderRelease(ctx), res.StatusCode)
+		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, maxResponseBytes))
+		_ = res.Body.Close()
+		res, err = doManagementConfigGetLegacy(ctx, client, baseURL, key)
+		if err != nil {
+			return "", err
+		}
 	}
 	ObserveExternalResponseStatus(ctx, res.StatusCode)
 	defer func() {
@@ -81,11 +88,41 @@ func ObserveManagementAPI(ctx context.Context, baseURL string, key string) (stri
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		return "", &managementStatusError{what: "management API validation failed", code: res.StatusCode, status: res.Status}
 	}
+	return managementVersionHeader(res), nil
+}
+
+func managementVersionHeader(res *http.Response) string {
 	version := strings.TrimSpace(res.Header.Get("X-CPA-Version"))
 	if version == "" {
 		version = strings.TrimSpace(res.Header.Get("X-Server-Version"))
 	}
-	return version, nil
+	return version
+}
+
+const (
+	managementConfigV8Path     = "/v8/management/config"
+	managementConfigLegacyPath = "/v0/management/config"
+)
+
+func isLegacyManagementFallbackStatus(status int) bool {
+	return status == http.StatusNotFound || status == http.StatusMethodNotAllowed
+}
+
+func doManagementConfigGet(ctx context.Context, client *http.Client, baseURL, key string) (*http.Response, error) {
+	return doManagementGet(ctx, client, NormalizeBaseURL(baseURL)+managementConfigV8Path, key)
+}
+
+func doManagementConfigGetLegacy(ctx context.Context, client *http.Client, baseURL, key string) (*http.Response, error) {
+	return doManagementGet(ctx, client, NormalizeBaseURL(baseURL)+managementConfigLegacyPath, key)
+}
+
+func doManagementGet(ctx context.Context, client *http.Client, endpoint, key string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	return client.Do(req)
 }
 
 func FetchUsageConfig(ctx context.Context, baseURL string, key string) (UsageConfig, error) {
@@ -110,15 +147,21 @@ func FetchManagementConfig(ctx context.Context, baseURL string, key string) (Man
 }
 
 func fetchManagementConfigDirect(ctx context.Context, baseURL string, key string) (ManagementConfig, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, NormalizeBaseURL(baseURL)+"/v0/management/config", nil)
+	client := managementHTTPClient(ctx, 30*time.Second, false)
+	res, err := doManagementConfigGet(ctx, client, baseURL, key)
 	if err != nil {
 		return ManagementConfig{}, err
 	}
-	req.Header.Set("Authorization", "Bearer "+key)
-	client := managementHTTPClient(ctx, 30*time.Second, false)
-	res, err := client.Do(req)
-	if err != nil {
-		return ManagementConfig{}, err
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		if isLegacyManagementFallbackStatus(res.StatusCode) {
+			ObserveExternalResponseStatus(WithoutExternalHeaderRelease(ctx), res.StatusCode)
+			_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, maxResponseBytes))
+			_ = res.Body.Close()
+			res, err = doManagementConfigGetLegacy(ctx, client, baseURL, key)
+			if err != nil {
+				return ManagementConfig{}, err
+			}
+		}
 	}
 	defer res.Body.Close()
 	ObserveExternalResponseStatus(ctx, res.StatusCode)
@@ -132,21 +175,26 @@ func fetchManagementConfigDirect(ctx context.Context, baseURL string, key string
 	return parseManagementConfigPayload(limited)
 }
 
-// ObserveUsageAuthorityConfig authenticates against /v0/management/config in a
-// single HTTP round-trip and verifies CPA retention metadata when JSON is valid.
+// ObserveUsageAuthorityConfig authenticates against /v8/management/config in a
+// single HTTP round-trip (falling back to /v0/management/config only when the
+// v8 route answers 404/405) and verifies CPA retention metadata when JSON is valid.
 // A 2xx response with non-JSON or <= 0 retention succeeds authentication with
 // RetentionVerified=false so callers fail closed on cross-run queue continuity.
 func ObserveUsageAuthorityConfig(ctx context.Context, baseURL string, key string) (UsageConfig, error) {
 	doObserve := func(reqCtx context.Context, targetBaseURL, targetKey string) (UsageConfig, error) {
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, NormalizeBaseURL(targetBaseURL)+"/v0/management/config", nil)
+		client := managementHTTPClient(reqCtx, 30*time.Second, false)
+		res, err := doManagementConfigGet(reqCtx, client, targetBaseURL, targetKey)
 		if err != nil {
 			return UsageConfig{}, err
 		}
-		req.Header.Set("Authorization", "Bearer "+targetKey)
-		client := managementHTTPClient(reqCtx, 30*time.Second, false)
-		res, err := client.Do(req)
-		if err != nil {
-			return UsageConfig{}, err
+		if isLegacyManagementFallbackStatus(res.StatusCode) {
+			ObserveExternalResponseStatus(WithoutExternalHeaderRelease(reqCtx), res.StatusCode)
+			_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, maxResponseBytes))
+			_ = res.Body.Close()
+			res, err = doManagementConfigGetLegacy(reqCtx, client, targetBaseURL, targetKey)
+			if err != nil {
+				return UsageConfig{}, err
+			}
 		}
 		ObserveExternalResponseStatus(reqCtx, res.StatusCode)
 		defer res.Body.Close()
@@ -209,6 +257,17 @@ func parseManagementConfigPayload(limited []byte) (ManagementConfig, error) {
 	} else if retention <= 0 {
 		retentionConfigValid = false
 	}
+	proxyURL := ""
+	if reqRaw, ok := raw["requests"]; ok && reqRaw != nil {
+		reqMap, isMap := reqRaw.(map[string]any)
+		if !isMap {
+			return ManagementConfig{}, errors.New("invalid requests config object")
+		}
+		proxyURL = readStringField(reqMap, "proxy-url", "proxyUrl", "proxy_url")
+	}
+	if proxyURL == "" {
+		proxyURL = readStringField(raw, "proxy-url", "proxyUrl", "proxy_url")
+	}
 	verified := retentionConfigValid && (!hasUsageEnabled || usageEnabled)
 	return ManagementConfig{
 		UsageConfig: UsageConfig{
@@ -219,40 +278,64 @@ func parseManagementConfigPayload(limited []byte) (ManagementConfig, error) {
 			RetentionConfigValid:            retentionConfigValid,
 			RetentionVerified:               verified,
 		},
-		ProxyURL: readStringField(raw, "proxy-url", "proxyUrl", "proxy_url"),
+		ProxyURL: proxyURL,
 	}, nil
 }
 
+const (
+	managementUsageStatisticsV8Path     = "/v8/management/config/observability/usage/usage-statistics-enabled"
+	managementUsageStatisticsLegacyPath = "/v0/management/usage-statistics-enabled"
+)
+
 func SetUsageStatisticsEnabled(ctx context.Context, baseURL string, key string, enabled bool) error {
-	payload := map[string]bool{"value": enabled}
-	data, err := json.Marshal(payload)
+	client := managementHTTPClient(ctx, 30*time.Second, false)
+	status, statusText, err := putManagementUsageStatistics(ctx, client, NormalizeBaseURL(baseURL)+managementUsageStatisticsV8Path, key, enabled)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(
-		ctx,
-		http.MethodPut,
-		NormalizeBaseURL(baseURL)+"/v0/management/usage-statistics-enabled",
-		strings.NewReader(string(data)),
-	)
+	if isLegacyManagementFallbackStatus(status) {
+		// Only a CPA that predates the v8 configuration path answers 404/405; the
+		// legacy endpoint carries the same switch in the legacy {"value": bool}
+		// envelope. Authentication refusals and server errors stay terminal.
+		legacyPayload, err := json.Marshal(map[string]bool{"value": enabled})
+		if err != nil {
+			return err
+		}
+		status, statusText, err = putManagementUsageStatisticsBody(ctx, client, NormalizeBaseURL(baseURL)+managementUsageStatisticsLegacyPath, key, legacyPayload)
+		if err != nil {
+			return err
+		}
+	}
+	if status >= 200 && status < 300 {
+		return nil
+	}
+	return errors.New("enable CPA usage statistics failed: " + statusText)
+}
+
+func putManagementUsageStatistics(ctx context.Context, client *http.Client, endpoint, key string, enabled bool) (int, string, error) {
+	body, err := json.Marshal(enabled)
 	if err != nil {
-		return err
+		return 0, "", err
+	}
+	return putManagementUsageStatisticsBody(ctx, client, endpoint, key, body)
+}
+
+func putManagementUsageStatisticsBody(ctx context.Context, client *http.Client, endpoint, key string, body []byte) (int, string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return 0, "", err
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
 	req.Header.Set("Content-Type", "application/json")
-	client := managementHTTPClient(ctx, 30*time.Second, false)
 	res, err := client.Do(req)
 	if err != nil {
-		return err
+		return 0, "", err
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, maxResponseBytes))
 		_ = res.Body.Close()
 	}()
-	if res.StatusCode >= 200 && res.StatusCode < 300 {
-		return nil
-	}
-	return errors.New("enable CPA usage statistics failed: " + res.Status)
+	return res.StatusCode, res.Status, nil
 }
 
 func ValidateCollectorConfig(ctx context.Context, baseURL string, key string, pollIntervalMS int) error {
@@ -383,6 +466,23 @@ func parseStrictBool(value any) (bool, bool) {
 	}
 }
 
+// hasV8ConfigVersion reports whether a decoded management config carries the
+// exact integer "config-version": 8 marker that pins the CPA v8 layout. A
+// missing, null, string, fractional, boolean, or foreign-version value fails
+// closed.
+func hasV8ConfigVersion(raw map[string]any) bool {
+	value, ok := raw["config-version"]
+	if !ok {
+		return false
+	}
+	num, ok := value.(json.Number)
+	if !ok {
+		return false
+	}
+	version, err := num.Int64()
+	return err == nil && version == 8
+}
+
 func parseStrictInt(value any) (int, bool) {
 	switch typed := value.(type) {
 	case int:
@@ -491,13 +591,44 @@ func fetchAPIKeysDirect(ctx context.Context, baseURL string, managementKey strin
 	if err != nil {
 		return nil, err
 	}
-	if v8Res.StatusCode == http.StatusNotFound {
-		// Keep the External credential gate held across the v8 404 probe into
-		// the legacy v0 fallback so another caller cannot race the fallback.
-		ObserveExternalResponseStatus(WithoutExternalHeaderRelease(ctx), v8Res.StatusCode)
+	if isLegacyManagementFallbackStatus(v8Res.StatusCode) {
+		v8Body, _ := io.ReadAll(io.LimitReader(v8Res.Body, 4096))
 		_, _ = io.Copy(io.Discard, io.LimitReader(v8Res.Body, maxResponseBytes))
 		_ = v8Res.Body.Close()
+		// Keep the External credential gate held across the v8 404/405 probe into
+		// corroboration or the legacy v0 fallback so another caller cannot race it.
+		ObserveExternalResponseStatus(WithoutExternalHeaderRelease(ctx), v8Res.StatusCode)
 
+		if v8Res.StatusCode == http.StatusNotFound && isV8ConfigLeafNotFound(v8Body) {
+			cfgReq, err := http.NewRequestWithContext(ctx, http.MethodGet, normalizedURL+managementConfigV8Path, nil)
+			if err != nil {
+				return nil, err
+			}
+			cfgReq.Header.Set("Authorization", "Bearer "+trimmedKey)
+			cfgRes, err := client.Do(cfgReq)
+			if err != nil {
+				return nil, err
+			}
+			if !isLegacyManagementFallbackStatus(cfgRes.StatusCode) {
+				defer cfgRes.Body.Close()
+				ObserveExternalResponseStatus(ctx, cfgRes.StatusCode)
+				if cfgRes.StatusCode < 200 || cfgRes.StatusCode >= 300 {
+					_, _ = io.Copy(io.Discard, io.LimitReader(cfgRes.Body, maxResponseBytes))
+					return nil, &managementStatusError{what: "management API api-keys request failed", code: cfgRes.StatusCode, status: cfgRes.Status}
+				}
+				if hasPreV8CPAVersionHeader(cfgRes) {
+					return nil, errors.New("management API config response invalid")
+				}
+				limited, err := io.ReadAll(io.LimitReader(cfgRes.Body, maxResponseBytes+1))
+				if err != nil || len(limited) > maxResponseBytes {
+					return nil, errors.New("management API config response invalid")
+				}
+				return parseAPIKeysFromV8Config(limited)
+			}
+			ObserveExternalResponseStatus(WithoutExternalHeaderRelease(ctx), cfgRes.StatusCode)
+			_, _ = io.Copy(io.Discard, io.LimitReader(cfgRes.Body, maxResponseBytes))
+			_ = cfgRes.Body.Close()
+		}
 		v0Req, err := http.NewRequestWithContext(ctx, http.MethodGet, normalizedURL+"/v0/management/api-keys", nil)
 		if err != nil {
 			return nil, err
@@ -557,6 +688,65 @@ func parseAPIKeysPayload(data []byte) ([]string, error) {
 			return []string{}, nil
 		}
 		return nil, errors.New("management API api-keys response invalid")
+	}
+	return normalizeAPIKeys(rawKeys), nil
+}
+
+func isV8ConfigLeafNotFound(body []byte) bool {
+	raw, err := decodeJSONObject(bytes.TrimSpace(body))
+	if err != nil {
+		return false
+	}
+	errMsg, ok := raw["error"].(string)
+	return ok && strings.TrimSpace(errMsg) == "not_found"
+}
+
+func hasPreV8CPAVersionHeader(res *http.Response) bool {
+	if res == nil {
+		return false
+	}
+	ver := managementVersionHeader(res)
+	if ver == "" {
+		return false
+	}
+	major, ok := majorVersion(ver)
+	return ok && major < 8
+}
+
+func parseAPIKeysFromV8Config(data []byte) ([]string, error) {
+	raw, err := decodeJSONObject(data)
+	if err != nil {
+		return nil, errors.New("management API config response invalid")
+	}
+	if _, hasErr := raw["error"]; hasErr {
+		return nil, errors.New("management API config response invalid")
+	}
+	if !hasV8ConfigVersion(raw) {
+		return nil, errors.New("management API config response invalid")
+	}
+	accessRaw, hasAccess := raw["access"]
+	if !hasAccess || accessRaw == nil {
+		return []string{}, nil
+	}
+	accessMap, ok := accessRaw.(map[string]any)
+	if !ok {
+		return nil, errors.New("management API api-keys response invalid")
+	}
+	keysRaw, hasKeys := accessMap["api-keys"]
+	if !hasKeys || keysRaw == nil {
+		return []string{}, nil
+	}
+	items, ok := keysRaw.([]any)
+	if !ok {
+		return nil, errors.New("management API api-keys response invalid")
+	}
+	rawKeys := make([]string, 0, len(items))
+	for _, item := range items {
+		keyStr, ok := item.(string)
+		if !ok {
+			return nil, errors.New("management API api-keys response invalid")
+		}
+		rawKeys = append(rawKeys, keyStr)
 	}
 	return normalizeAPIKeys(rawKeys), nil
 }

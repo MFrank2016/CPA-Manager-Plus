@@ -165,9 +165,11 @@ func TestPluginResourceAdmissionRejects(t *testing.T) {
 		header map[string]string
 		want   int
 	}{
-		{"no fetch metadata", http.MethodGet, "/v0/resource/plugins/demo/index.html", nil, http.StatusForbidden},
-		{"admin script load", http.MethodGet, "/v0/resource/plugins/demo/index.html", map[string]string{"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Dest": "script"}, http.StatusForbidden},
-		{"worker load", http.MethodGet, "/v0/resource/plugins/demo/page.js", map[string]string{"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Dest": "worker"}, http.StatusForbidden},
+		{"absent fetch metadata write", http.MethodPost, "/v0/resource/plugins/demo/index.html", nil, http.StatusForbidden},
+		{"cross-site script load", http.MethodGet, "/v0/resource/plugins/demo/index.html", map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "script"}, http.StatusForbidden},
+		{"cross-site iframe load", http.MethodGet, "/v0/resource/plugins/demo/index.html", map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "iframe"}, http.StatusForbidden},
+		{"cross-site fetch load", http.MethodGet, "/v0/resource/plugins/demo/page.js", map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "empty"}, http.StatusForbidden},
+		{"cross-site document write", http.MethodPost, "/v0/resource/plugins/demo/index.html", map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "document"}, http.StatusForbidden},
 		{"outside namespace", http.MethodGet, "/v0/management/config", map[string]string{"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Dest": "iframe"}, http.StatusNotFound},
 	}
 	for _, testCase := range cases {
@@ -188,14 +190,13 @@ func TestPluginResourceAdmissionRejects(t *testing.T) {
 	}
 }
 
-// A query string is part of a plugin's own resource contract and must be
-// preserved, while the response still carries the sandbox contract.
-func TestPluginResourcePreservesQueryAndSandboxHeaders(t *testing.T) {
+func TestPluginResourcePreservesQueryAndHardeningHeaders(t *testing.T) {
 	fixture := newPluginProxyFixture(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.RawQuery != "v=7" {
 			t.Errorf("upstream query = %q", r.URL.RawQuery)
 		}
 		w.Header().Set("Content-Security-Policy", "sandbox allow-same-origin")
+		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Set-Cookie", "planted=1; Path=/")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("body"))
@@ -207,8 +208,8 @@ func TestPluginResourcePreservesQueryAndSandboxHeaders(t *testing.T) {
 		t.Fatalf("status = %d body=%q", recorder.Code, recorder.Body.String())
 	}
 	header := recorder.Header()
-	if got := header.Get("Content-Security-Policy"); got != pluginResourceSandboxCSP {
-		t.Fatalf("policy = %q", got)
+	if got := header.Get("Content-Security-Policy"); got != "" {
+		t.Fatalf("policy = %q, want empty", got)
 	}
 	if cookies := header.Values("Set-Cookie"); len(cookies) != 0 {
 		t.Fatalf("plugin Set-Cookie survived: %v", cookies)
@@ -216,8 +217,11 @@ func TestPluginResourcePreservesQueryAndSandboxHeaders(t *testing.T) {
 	if got := header.Get("X-Content-Type-Options"); got != "nosniff" {
 		t.Fatalf("nosniff = %q", got)
 	}
-	if got := header.Get("Access-Control-Allow-Origin"); got != "*" {
-		t.Fatalf("allow-origin = %q", got)
+	if got := header.Get("Referrer-Policy"); got != "no-referrer" {
+		t.Fatalf("referrer-policy = %q, want no-referrer", got)
+	}
+	if got := header.Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("allow-origin = %q, want empty", got)
 	}
 }
 
@@ -257,6 +261,11 @@ func TestPluginResourceAllowsRedirectWithinPlugin(t *testing.T) {
 
 func TestPluginManagementAndModelListStripUpstreamCORSHeaders(t *testing.T) {
 	fixture := newPluginProxyFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v8/management/plugins" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"plugins_enabled":true,"plugins":[{"id":"codex-invite","registered":true,"effective_enabled":true,"management_routes":[{"method":"GET","path":"/v0/management/codex-invite/status"}]}]}`))
+			return
+		}
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "*")
@@ -339,9 +348,6 @@ func TestPluginResourceNonSecureHTTPProxyStripsRefererAndCookies(t *testing.T) {
 		_, _ = w.Write([]byte("<svg/>"))
 	})
 
-	// 1. Explicit non-secure HTTP CPAMP_PUBLIC_ORIGIN admits same-origin Console
-	// <img> while stripping Referer, Cookie, and Cookie2 before forwarding to CPA.
-	fixture.service.SetPublicOrigin("http://nas.local:18317")
 	imgReq := httptest.NewRequest(http.MethodGet, "http://nas.local:18317/v0/resource/plugins/demo/logo.svg", nil)
 	imgReq.Header.Set("Referer", "http://nas.local:18317/secret-control-prefix/plugins")
 	imgReq.Header.Set("Accept", "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
@@ -352,8 +358,11 @@ func TestPluginResourceNonSecureHTTPProxyStripsRefererAndCookies(t *testing.T) {
 	if imgRec.Code != http.StatusOK {
 		t.Fatalf("LAN HTTP image status = %d, body = %q", imgRec.Code, imgRec.Body.String())
 	}
-	if got := imgRec.Header().Get("Content-Security-Policy"); got != pluginResourceSandboxCSP {
-		t.Fatalf("CSP = %q, want %q", got, pluginResourceSandboxCSP)
+	if got := imgRec.Header().Get("Content-Security-Policy"); got != "" {
+		t.Fatalf("CSP = %q, want empty", got)
+	}
+	if got := imgRec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("ACAO = %q, want empty", got)
 	}
 	if got := imgRec.Header().Get("Referrer-Policy"); got != "no-referrer" {
 		t.Fatalf("Referrer-Policy = %q, want no-referrer", got)
@@ -374,38 +383,41 @@ func TestPluginResourceNonSecureHTTPProxyStripsRefererAndCookies(t *testing.T) {
 		t.Fatalf("upstream received Authorization %q on caller-auth path", observed[0].authorization)
 	}
 
-	// 2. Same-origin Console <script> request on the same LAN HTTP origin is rejected.
-	scriptReq := httptest.NewRequest(http.MethodGet, "http://nas.local:18317/v0/resource/plugins/demo/app.js", nil)
-	scriptReq.Header.Set("Referer", "http://nas.local:18317/secret-control-prefix/plugins")
-	scriptReq.Header.Set("Accept", "*/*")
+	scriptReq := httptest.NewRequest(http.MethodGet, "https://cpamp.example.com/v0/resource/plugins/demo/app.js", nil)
+	scriptReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	scriptReq.Header.Set("Sec-Fetch-Dest", "script")
 	scriptRec := httptest.NewRecorder()
 	fixture.service.ProxyPluginResourceWithCallerAuth(scriptRec, scriptReq, writeProxyError)
-	if scriptRec.Code != http.StatusForbidden {
-		t.Fatalf("same-origin script status = %d, want 403", scriptRec.Code)
-	}
-	if len(observed) != 1 {
-		t.Fatalf("rejected script request reached upstream: %d", len(observed))
+	if scriptRec.Code != http.StatusOK {
+		t.Fatalf("same-origin script status = %d, want 200", scriptRec.Code)
 	}
 
-	// 3. Rebinding Host mismatch is rejected.
-	rebindReq := httptest.NewRequest(http.MethodGet, "http://rebind.external.example:18317/v0/resource/plugins/demo/index.html", nil)
-	rebindReq.Header.Set("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
-	rebindRec := httptest.NewRecorder()
-	fixture.service.ProxyPluginResourceWithCallerAuth(rebindRec, rebindReq, writeProxyError)
-	if rebindRec.Code != http.StatusForbidden {
-		t.Fatalf("rebinding host status = %d, want 403", rebindRec.Code)
+	crossSiteReq := httptest.NewRequest(http.MethodGet, "https://cpamp.example.com/v0/resource/plugins/demo/app.js", nil)
+	crossSiteReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	crossSiteReq.Header.Set("Sec-Fetch-Dest", "script")
+	crossSiteRec := httptest.NewRecorder()
+	fixture.service.ProxyPluginResourceWithCallerAuth(crossSiteRec, crossSiteReq, writeProxyError)
+	if crossSiteRec.Code != http.StatusForbidden {
+		t.Fatalf("cross-site script status = %d, want 403", crossSiteRec.Code)
 	}
+	if len(observed) != 2 {
+		t.Fatalf("rejected cross-site request reached upstream: %d", len(observed))
+	}
+}
 
-	// 4. Configured HTTPS public origin keeps missing Sec-Fetch-Site fail-closed even over LAN IP Host.
-	fixture.service.SetPublicOrigin("https://cpamp.example.com")
-	httpsReq := httptest.NewRequest(http.MethodGet, "http://192.168.1.50:18317/v0/resource/plugins/demo/index.html", nil)
-	httpsReq.Header.Set("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
-	httpsRec := httptest.NewRecorder()
-	fixture.service.ProxyPluginResourceWithCallerAuth(httpsRec, httpsReq, writeProxyError)
-	if httpsRec.Code != http.StatusForbidden {
-		t.Fatalf("HTTPS-configured missing Sec-Fetch-Site status = %d, want 403", httpsRec.Code)
+func TestPluginResourceRejectsMultiValuedLocationHeaders(t *testing.T) {
+	fixture := newPluginProxyFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Location", "/v0/resource/plugins/demo/next.html")
+		w.Header().Add("Location", "/console/")
+		w.WriteHeader(http.StatusFound)
+	})
+	request := sandboxResourceRequest(http.MethodGet, "/v0/resource/plugins/demo/index.html")
+	recorder := httptest.NewRecorder()
+	fixture.service.ProxyPluginResourceWithCallerAuth(recorder, request, writeProxyError)
+	if recorder.Code == http.StatusFound || recorder.Code == http.StatusMovedPermanently || recorder.Code == http.StatusTemporaryRedirect || recorder.Code == http.StatusPermanentRedirect {
+		t.Fatalf("multi-valued Location redirect escaped plugin prefix with status %d", recorder.Code)
 	}
-	if len(observed) != 1 {
-		t.Fatalf("rejected requests reached upstream: %d", len(observed))
+	if got := recorder.Header().Values("Location"); len(got) != 0 {
+		t.Fatalf("multi-valued Location leaked: %v", got)
 	}
 }

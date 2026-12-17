@@ -5680,7 +5680,7 @@
     "install_confirm_title": "安装插件",
     "install_confirm_message": "将下载 {{target}} 并安装到本地插件目录，是否继续？",
     "install_security_warning_title": "第三方插件可以访问服务内的数据",
-    "install_security_warning_message": "插件会在代理服务内部运行，可能读取你的凭据、请求和响应。请只安装你信任的插件，尤其要谨慎安装非官方 router-for-me 组织发布的插件。",
+    "install_security_warning_message": "插件会在代理服务内部运行，其界面也在与控制台相同的源中加载，可能读取你的凭据、请求、响应以及控制台会话存储。请只安装你信任的插件，尤其要谨慎安装非官方 router-for-me 组织发布的插件。",
     "update_confirm_title": "更新插件",
     "update_confirm_message": "将下载并安装 {{target}} 的最新版本，是否继续？",
     "install_version_label": "指定版本（可选）",
@@ -5732,7 +5732,7 @@
     "gate_title": "安装 {{name}}",
     "gate_title_update": "更新 {{name}}",
     "gate_warning": "第三方插件可以访问服务内的数据。",
-    "gate_effect_runs_code": "该插件会在代理服务内部运行第三方代码，并可能访问凭据、请求和响应。",
+    "gate_effect_runs_code": "该插件会在代理服务和控制台同源环境中运行第三方代码，并可能访问凭据、请求、响应及控制台会话存储。",
     "gate_effect_no_review": "它并非由官方组织 router-for-me 发布或审核，后续版本的行为可能变化。",
     "gate_effect_restart": "安装会修改本地插件目录，并可能需要重启服务。",
     "gate_untrusted_alert": "仅在你完全信任该插件的作者、仓库和来源时继续。",
@@ -5756,7 +5756,7 @@
     "empty_src": "插件页面地址为空",
     "empty_src_desc": "该插件菜单没有提供可打开的页面地址。",
     "unsupported_target": "无法显示该插件页面",
-    "unsupported_target_desc": "插件页面必须由本站点的 /v0/resource/plugins/ 命名空间提供。由于插件页面运行在沙箱源中，依赖同源访问、外部地址、data: 与 blob: 的页面不受支持。"
+    "unsupported_target_desc": "插件页面必须由本站点的 /v0/resource/plugins/ 命名空间提供。外部地址、data: 与 blob: URL 不受支持。"
   },
   "system_info": {
     "title": "系统信息",
