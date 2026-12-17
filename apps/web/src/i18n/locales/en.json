@@ -5681,7 +5681,7 @@
     "install_confirm_title": "Install plugin",
     "install_confirm_message": "Download {{target}} and install it into the local plugin directory?",
     "install_security_warning_title": "Third-party plugins can access service data",
-    "install_security_warning_message": "Plugins run inside the proxy service and may read your credentials, requests, and responses. Install only plugins you trust, and be especially cautious with anything not published by the official router-for-me organization.",
+    "install_security_warning_message": "Plugins run inside the proxy service and their UI runs in the same origin as the console. They may read your credentials, requests, responses, and console session storage. Install only plugins you trust, and be especially cautious with anything not published by the official router-for-me organization.",
     "update_confirm_title": "Update plugin",
     "update_confirm_message": "Download and install the latest version of {{target}}?",
     "install_version_label": "Version (optional)",
@@ -5733,7 +5733,7 @@
     "gate_title": "Install {{name}}",
     "gate_title_update": "Update {{name}}",
     "gate_warning": "Third-party plugins can access service data.",
-    "gate_effect_runs_code": "This plugin will run third-party code inside the proxy service and may access credentials, requests, and responses.",
+    "gate_effect_runs_code": "This plugin will run third-party code inside the proxy service and in the console origin, and may access credentials, requests, responses, and console session storage.",
     "gate_effect_no_review": "It is not published or reviewed by the official router-for-me organization. Future versions may change behavior.",
     "gate_effect_restart": "Installing it changes the local plugin directory and may require a service restart.",
     "gate_untrusted_alert": "Continue only if you fully trust this plugin's author, repository, and source.",
@@ -5757,7 +5757,7 @@
     "empty_src": "Plugin page URL is empty",
     "empty_src_desc": "This plugin menu does not provide a page URL that can be opened.",
     "unsupported_target": "This plugin page cannot be displayed",
-    "unsupported_target_desc": "Plugin pages must be served from this deployment's own /v0/resource/plugins/ namespace. Same-origin-dependent, external, data: and blob: pages are not supported because plugin pages run in a sandboxed origin."
+    "unsupported_target_desc": "Plugin pages must be served from this deployment's own /v0/resource/plugins/ namespace. External, data:, and blob: URLs are not supported."
   },
   "system_info": {
     "title": "System Info",

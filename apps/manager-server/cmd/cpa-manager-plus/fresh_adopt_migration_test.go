@@ -135,10 +135,10 @@ func (f *migrationFakeCPA) serve(w http.ResponseWriter, r *http.Request) {
 		body, _ := json.Marshal(f.config)
 		f.mu.Unlock()
 		_, _ = w.Write(body)
-	case f.serveUsageAPI && path == "/v0/management/config" && r.Method == http.MethodGet:
+	case path == "/v0/management/config" && r.Method == http.MethodGet && f.isUsageAPIEnabled():
 		w.Header().Set("X-CPA-Version", "v8.0.13")
 		_, _ = w.Write([]byte(`{}`))
-	case f.serveUsageAPI && path == "/v0/management/usage-queue" && r.Method == http.MethodGet:
+	case path == "/v0/management/usage-queue" && r.Method == http.MethodGet && f.isUsageAPIEnabled():
 		f.usageQueueMu.Lock()
 		f.usageQueuePolls++
 		poll := f.usageQueuePolls
@@ -168,6 +168,12 @@ func (f *migrationFakeCPA) serve(w http.ResponseWriter, r *http.Request) {
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}
+}
+
+func (f *migrationFakeCPA) isUsageAPIEnabled() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.serveUsageAPI
 }
 
 // clientKeys reports the destination's installed client key list.
@@ -359,6 +365,65 @@ func (f *migrationFakeCPA) value(path ...string) any {
 	defer f.mu.Unlock()
 	value, _ := migrationLookup(f.config, path)
 	return value
+}
+
+// configSnapshot returns a deep copy of the destination configuration so tests
+// can serve a v8 document that stays structurally valid for adoption proofs
+// while overriding selected usage settings.
+func (f *migrationFakeCPA) configSnapshot() map[string]any {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	encoded, err := json.Marshal(f.config)
+	if err != nil {
+		return map[string]any{}
+	}
+	var out map[string]any
+	if json.Unmarshal(encoded, &out) != nil {
+		return map[string]any{}
+	}
+	return out
+}
+
+// fakeUsageConfig returns the destination configuration with the usage switch
+// set as requested. The destination completion proof requires the adopted
+// destination template's usage-statistics-enabled=true; tests that need to
+// observe the usage-statistics-enabled=false path flip the switch after the
+// installation completes, or override only the usage reads of the same v8
+// document.
+func fakeUsageConfig(doc map[string]any, enabled bool, retention int) map[string]any {
+	observability, _ := doc["observability"].(map[string]any)
+	if observability == nil {
+		observability = map[string]any{}
+		doc["observability"] = observability
+	}
+	usage, _ := observability["usage"].(map[string]any)
+	if usage == nil {
+		usage = map[string]any{}
+		observability["usage"] = usage
+	}
+	_ = enabled
+	usage["usage-statistics-enabled"] = true
+	usage["redis-usage-queue-retention-seconds"] = retention
+	return doc
+}
+
+// fakeUsageStatsConfig returns the destination's v8 document (so the
+// destination stays provable) with only the usage switch masked to the
+// requested state, for the post-completion and direct-start collection paths.
+func fakeUsageStatsConfig(doc map[string]any, enabled bool, retention int) map[string]any {
+	observability, _ := doc["observability"].(map[string]any)
+	if observability == nil {
+		observability = map[string]any{}
+		doc["observability"] = observability
+	}
+	usage, _ := observability["usage"].(map[string]any)
+	if usage == nil {
+		usage = map[string]any{}
+		observability["usage"] = usage
+	}
+	usage["usage-statistics-enabled"] = enabled
+	usage["redis-usage-queue-retention-seconds"] = retention
+	return doc
 }
 
 // migratingDecisions is the fully qualified record decision set of a real-CPA

@@ -3209,6 +3209,9 @@ func (u *upgradeCanonicalServer) servePluginRuntime(w http.ResponseWriter, r *ht
 		}
 		op, err := u.configService.SavePluginGroup(r.Context(), parts[1], req)
 		gatewayConfigReply(w, op, err)
+		if u.appCtx != nil && u.appCtx.ProxyService != nil {
+			u.appCtx.ProxyService.InvalidatePluginManagementRoutesCache()
+		}
 	case parts[0] == "operations" && (len(parts) == 2 || len(parts) == 3 && parts[2] == "reconcile"):
 		reconcile := len(parts) == 3
 		wantMethod := http.MethodGet
@@ -3231,6 +3234,9 @@ func (u *upgradeCanonicalServer) servePluginRuntime(w http.ResponseWriter, r *ht
 		}
 		op, err := u.configService.PluginOperation(r.Context(), parts[1], reconcile)
 		gatewayConfigReply(w, op, err)
+		if reconcile && u.appCtx != nil && u.appCtx.ProxyService != nil {
+			u.appCtx.ProxyService.InvalidatePluginManagementRoutesCache()
+		}
 	default:
 		http.NotFound(w, r)
 	}
@@ -4959,6 +4965,12 @@ func (u *upgradeCanonicalServer) serveBridgedLegacyResource(w http.ResponseWrite
 		http.NotFound(w, r)
 		return
 	}
+	if u.targetMode == model.UpgradeTargetExternal &&
+		(strings.TrimRight(clone.URL.Path, "/") == "/v0/management/config" || strings.TrimRight(clone.URL.Path, "/") == "/v8/management/config") &&
+		r.Method != http.MethodGet &&
+		r.Method != http.MethodHead {
+		clone = clone.WithContext(withCPAMPBridgeExternalConfigWrite(clone.Context()))
+	}
 
 	if u.targetMode == model.UpgradeTargetExternal {
 		if externalLegacyReplacedWrite(clone.URL.Path, r.Method) {
@@ -5101,6 +5113,25 @@ func (u *upgradeCanonicalServer) serveBridgedLegacyResource(w http.ResponseWrite
 	}
 	if u.targetMode == model.UpgradeTargetExternal {
 		if legacyBridgePresentsSavedKey(clone) {
+			if proxysvc.IsCPAV8PluginRoutePath(clone.URL.Path) {
+				if u.workspace == nil {
+					u.writeExternalBridgePrecheckFailure(w, freshkeyapply.ErrExternalUnavailable)
+					return
+				}
+				if !u.workspace.credentialGate.acquire(clone.Context()) {
+					writeExternalCredentialWaitCancelled(w)
+					return
+				}
+				install, _, err := u.precheckExternalCredential(clone.Context())
+				u.workspace.credentialGate.release()
+				if err != nil {
+					u.writeExternalBridgePrecheckFailure(w, err)
+					return
+				}
+				overrideCtx := proxysvc.WithSavedSetupOverride(clone.Context(), install.BaseURL, install.ManagementKey)
+				u.inner.ServeHTTP(w, clone.WithContext(overrideCtx))
+				return
+			}
 			if u.appCtx != nil && u.appCtx.ProxyService != nil {
 				nextReq, releaseAuthFile, status, authErr := u.appCtx.ProxyService.AcquireRequestAuthFileMutation(clone)
 				if authErr != nil {
@@ -5116,12 +5147,11 @@ func (u *upgradeCanonicalServer) serveBridgedLegacyResource(w http.ResponseWrite
 				return
 			}
 			defer hold.finish()
-			if strings.TrimRight(clone.URL.Path, "/") == "/v0/management/config" &&
-				r.Method != http.MethodGet && r.Method != http.MethodHead {
+			if isCPAMPBridgeExternalConfigWrite(clone) {
 				writeLegacyRefusal(w, externalLegacyWriteReplaced)
 				return
 			}
-			overrideCtx := proxysvc.WithSavedSetupOverride(holdCtx, install.BaseURL, install.ManagementKey)
+			overrideCtx := proxysvc.WithSavedSetupOverride(u.workspace.withExternalGate(holdCtx), install.BaseURL, install.ManagementKey)
 			markedCtx, mark := proxysvc.WithSavedKeyMark(overrideCtx)
 			targetWriter := w
 			var sanitizingWriter *bridgeSanitizingResponseWriter

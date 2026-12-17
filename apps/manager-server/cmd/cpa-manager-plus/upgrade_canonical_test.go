@@ -1614,8 +1614,11 @@ func TestCompletedManagedUpgradeMountsConsoleResourcesAndIsolatesBridge(t *testi
 	}{
 		{http.MethodGet, "/upg-console/api/v2/cpamp/setup"},
 		{http.MethodGet, "/upg-console/api/v2/cpamp/setup/status"},
-		{http.MethodGet, "/upg-console/api/v2/cpamp/v8/management/config"},
-		{http.MethodGet, "/upg-console/api/v2/cpamp/v8/management/config/access/api-keys"},
+		{http.MethodGet, "/upg-console/api/v2/cpamp/v8/management/config/management"},
+		{http.MethodGet, "/upg-console/api/v2/cpamp/v8/management/config/remote-management"},
+		{http.MethodGet, "/upg-console/api/v2/cpamp/v8/management/config/server"},
+		{http.MethodGet, "/upg-console/api/v2/cpamp/v8/management/observability/usage/queue"},
+		{http.MethodPost, "/upg-console/api/v2/cpamp/v8/management/reload"},
 		{http.MethodGet, "/upg-console/api/v2/cpamp/v8/management/config/api-keys/unknown"},
 		{http.MethodPut, "/upg-console/api/v2/cpamp/v8/management/config/api-keys"},
 		{http.MethodPatch, "/upg-console/api/v2/cpamp/v8/management/config/api-keys/claude"},

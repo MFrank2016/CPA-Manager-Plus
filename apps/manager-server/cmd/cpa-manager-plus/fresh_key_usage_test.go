@@ -644,9 +644,15 @@ func usageManagementStub(t *testing.T) *httptest.Server {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v0/management/config":
+		case "/v8/management/config", "/v0/management/config":
 			w.Header().Set("X-CPA-Version", "v8.0.13")
-			_, _ = w.Write([]byte(`{}`))
+			if r.URL.Path == "/v8/management/config" {
+				_, _ = w.Write([]byte(`{"config-version":8}`))
+			} else {
+				_, _ = w.Write([]byte(`{}`))
+			}
+		case "/v8/management/config/observability/usage/usage-statistics-enabled":
+			_, _ = w.Write([]byte(`true`))
 		case "/v0/management/usage-queue":
 			_, _ = w.Write([]byte("[]"))
 		default:
@@ -1130,11 +1136,19 @@ func TestUsageManagerConfigPutReloadsRunningCollectorWithoutRestartingUnchanged(
 			return
 		}
 		switch {
-		case r.URL.Path == "/v0/management/config" && r.Method == http.MethodGet:
+		case (r.URL.Path == "/v8/management/config" || r.URL.Path == "/v0/management/config") && r.Method == http.MethodGet:
 			w.Header().Set("X-CPA-Version", "v8.0.13")
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"usage-statistics-enabled":true}`))
-		case r.URL.Path == "/v0/management/usage-statistics-enabled" && (r.Method == http.MethodPut || r.Method == http.MethodPatch):
+			if r.URL.Path == "/v8/management/config" {
+				_, _ = w.Write([]byte(`{"config-version":8,"observability":{"usage":{"usage-statistics-enabled":true,"redis-usage-queue-retention-seconds":60}}}`))
+			} else {
+				_, _ = w.Write([]byte(`{"usage-statistics-enabled":true}`))
+			}
+		case r.URL.Path == "/v8/management/config/observability/usage/usage-statistics-enabled" && r.Method == http.MethodGet:
+			w.Header().Set("X-CPA-Version", "v8.0.13")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`true`))
+		case (r.URL.Path == "/v8/management/config/observability/usage/usage-statistics-enabled" || r.URL.Path == "/v0/management/usage-statistics-enabled") && (r.Method == http.MethodPut || r.Method == http.MethodPatch):
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"status":"ok"}`))
 		case r.URL.Path == "/v0/management/usage-queue" && r.Method == http.MethodGet:
@@ -1287,12 +1301,16 @@ func TestUsageMonitoringSwitchConcurrentStartAndDisableStopsCollector(t *testing
 		var sampleCalls atomic.Int32
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
-			case "/v0/management/config":
+			case "/v8/management/config", "/v0/management/config":
 				sampleCalls.Add(1)
 				inSample.Do(func() { close(sampleEntered) })
 				<-releaseSample
 				w.Header().Set("X-CPA-Version", "v8.0.13")
-				_, _ = w.Write([]byte(`{}`))
+				if r.URL.Path == "/v8/management/config" {
+					_, _ = w.Write([]byte(`{"config-version":8}`))
+				} else {
+					_, _ = w.Write([]byte(`{}`))
+				}
 			case "/v0/management/usage-queue":
 				_, _ = w.Write([]byte("[]"))
 			default:
@@ -1508,10 +1526,17 @@ func startSelfSignedTLSCPAServer(t *testing.T, expectedKey string) *selfSignedTL
 			return
 		}
 		switch r.URL.Path {
+		case "/v8/management/config":
+			w.Header().Set("X-CPA-Version", "v8.0.13")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"config-version":8,"observability":{"usage":{"usage-statistics-enabled":true,"redis-usage-queue-retention-seconds":60}}}`))
 		case "/v0/management/config":
 			w.Header().Set("X-CPA-Version", "v8.0.13")
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"usage-statistics-enabled":true,"redis-usage-queue-retention-seconds":60}`))
+		case "/v8/management/config/observability/usage/usage-statistics-enabled":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`true`))
 		case "/v0/management/usage-statistics-enabled":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"usage-statistics-enabled":true,"status":"ok"}`))
@@ -2140,7 +2165,9 @@ func TestAdoptExistingCompletionAlignsCollectionStartAndReportsCompleteCoverage(
 		if _, err := fixture.app.runtimeSettings.PatchManagerCollectorEnabled(hostCtx, false); err != nil {
 			t.Fatal(err)
 		}
+		fixture.destination.mu.Lock()
 		fixture.destination.serveUsageAPI = true
+		fixture.destination.mu.Unlock()
 		op, err := fixture.app.current(hostCtx)
 		if err != nil {
 			t.Fatal(err)
@@ -3970,10 +3997,21 @@ func TestUsageConfigRetentionBudgetAndUnverifiedFailClosed(t *testing.T) {
 		errServed := make(chan struct{}, 4)
 		fixture, _ := adoptionFixtureWithDestination(t, func(dest *migrationFakeCPA) string {
 			muxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/v0/management/config" && r.Method == http.MethodGet {
+				if r.Method == http.MethodGet && r.URL.Path == "/v8/management/config" {
+					w.Header().Set("Content-Type", "application/json")
+					w.Header().Set("X-CPA-Version", "v8.0.13")
+					_ = json.NewEncoder(w).Encode(fakeUsageConfig(dest.configSnapshot(), true, 10))
+					return
+				}
+				if r.Method == http.MethodGet && r.URL.Path == "/v0/management/config" {
 					w.Header().Set("Content-Type", "application/json")
 					w.Header().Set("X-CPA-Version", "v8.0.13")
 					_, _ = io.WriteString(w, `{"redis-usage-queue-retention-seconds":10}`)
+					return
+				}
+				if r.Method == http.MethodGet && r.URL.Path == "/v8/management/config/observability/usage/usage-statistics-enabled" {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `true`)
 					return
 				}
 				dest.serve(w, r)
@@ -4055,10 +4093,14 @@ func TestUsageConfigRetentionBudgetAndUnverifiedFailClosed(t *testing.T) {
 		hostCtx, stopHost := context.WithCancel(t.Context())
 		defer stopHost()
 
+		var corruptConfig atomic.Bool
+		var allowPostureOnce atomic.Bool
 		fixture, _ := adoptionFixtureWithDestination(t, func(dest *migrationFakeCPA) string {
 			muxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/v0/management/config" && r.Method == http.MethodGet {
+				if r.Method == http.MethodGet && (r.URL.Path == "/v8/management/config" || r.URL.Path == "/v0/management/config") &&
+					corruptConfig.Load() && !allowPostureOnce.CompareAndSwap(true, false) {
 					w.Header().Set("Content-Type", "text/plain")
+					w.Header().Set("X-CPA-Version", "v8.0.13")
 					_, _ = io.WriteString(w, `not json`)
 					return
 				}
@@ -4075,6 +4117,10 @@ func TestUsageConfigRetentionBudgetAndUnverifiedFailClosed(t *testing.T) {
 		clockMS.Store(baseClock + 500)
 		fixture.app.legacyCollector.SetNowFunc(clockMS.Load)
 		fixture.app.usage.SetClock(func() int64 { return baseClock + 1000 })
+		// Allow the single destination posture proof inside decideAdoptionCompletion,
+		// then return non-JSON 200 config for warm-start and usage config sampling.
+		corruptConfig.Store(true)
+		allowPostureOnce.Store(true)
 
 		if complete := fixture.complete(t); complete.Code != http.StatusOK {
 			t.Fatalf("adopt complete = %d %s", complete.Code, complete.Body.String())
@@ -4438,14 +4484,35 @@ func TestManagedCPAUsageStatisticsDisabledRefusesStartupAndRecordsGap(t *testing
 		defer stopHost()
 
 		var statsEnabled atomic.Bool
+		var allowPostureOnce atomic.Bool
+		statsEnabled.Store(true)
 		fixture, _ := adoptionFixtureWithDestination(t, func(dest *migrationFakeCPA) string {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/v0/management/config" && r.Method == http.MethodGet {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config":
 					w.Header().Set("Content-Type", "application/json")
+					w.Header().Set("X-CPA-Version", "v8.0.13")
+					enabled := statsEnabled.Load()
+					if !enabled && allowPostureOnce.CompareAndSwap(true, false) {
+						enabled = true
+					}
+					_ = json.NewEncoder(w).Encode(fakeUsageStatsConfig(dest.configSnapshot(), enabled, 60))
+					return
+				case r.Method == http.MethodGet && r.URL.Path == "/v0/management/config":
+					w.Header().Set("Content-Type", "application/json")
+					w.Header().Set("X-CPA-Version", "v8.0.13")
 					if statsEnabled.Load() {
 						_, _ = io.WriteString(w, `{"usage-statistics-enabled":true,"redis-usage-queue-retention-seconds":60}`)
 					} else {
 						_, _ = io.WriteString(w, `{"usage-statistics-enabled":false,"redis-usage-queue-retention-seconds":60}`)
+					}
+					return
+				case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config/observability/usage/usage-statistics-enabled":
+					w.Header().Set("Content-Type", "application/json")
+					if statsEnabled.Load() {
+						_, _ = io.WriteString(w, `true`)
+					} else {
+						_, _ = io.WriteString(w, `false`)
 					}
 					return
 				}
@@ -4458,7 +4525,11 @@ func TestManagedCPAUsageStatisticsDisabledRefusesStartupAndRecordsGap(t *testing
 		fixture.app.cfg.CollectorMode = "http"
 		fixture.app.cfg.PollInterval = 15 * time.Millisecond
 		fixture.app.runCtx = hostCtx
-
+		// Allow the single destination posture proof inside decideAdoptionCompletion
+		// to observe usage-statistics-enabled=true, then let warm-start and completion
+		// usage startup observe the live usage-statistics-enabled=false state.
+		statsEnabled.Store(false)
+		allowPostureOnce.Store(true)
 		if complete := fixture.complete(t); complete.Code != http.StatusOK {
 			t.Fatalf("adopt complete = %d %s", complete.Code, complete.Body.String())
 		}
@@ -4498,11 +4569,32 @@ func TestManagedCPAUsageStatisticsDisabledRefusesStartupAndRecordsGap(t *testing
 		hostCtx, stopHost := context.WithCancel(t.Context())
 		defer stopHost()
 
+		var statsEnabled atomic.Bool
+		statsEnabled.Store(true)
 		fixture, _ := adoptionFixtureWithDestination(t, func(dest *migrationFakeCPA) string {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/v0/management/config" && r.Method == http.MethodGet {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config":
 					w.Header().Set("Content-Type", "application/json")
-					_, _ = io.WriteString(w, `{"usage-statistics-enabled":false,"redis-usage-queue-retention-seconds":60}`)
+					w.Header().Set("X-CPA-Version", "v8.0.13")
+					_ = json.NewEncoder(w).Encode(fakeUsageStatsConfig(dest.configSnapshot(), statsEnabled.Load(), 60))
+					return
+				case r.Method == http.MethodGet && r.URL.Path == "/v0/management/config":
+					w.Header().Set("Content-Type", "application/json")
+					w.Header().Set("X-CPA-Version", "v8.0.13")
+					if statsEnabled.Load() {
+						_, _ = io.WriteString(w, `{"usage-statistics-enabled":true,"redis-usage-queue-retention-seconds":60}`)
+					} else {
+						_, _ = io.WriteString(w, `{"usage-statistics-enabled":false,"redis-usage-queue-retention-seconds":60}`)
+					}
+					return
+				case r.Method == http.MethodGet && r.URL.Path == "/v8/management/config/observability/usage/usage-statistics-enabled":
+					w.Header().Set("Content-Type", "application/json")
+					if statsEnabled.Load() {
+						_, _ = io.WriteString(w, `true`)
+					} else {
+						_, _ = io.WriteString(w, `false`)
+					}
 					return
 				}
 				dest.serve(w, r)
@@ -4516,6 +4608,7 @@ func TestManagedCPAUsageStatisticsDisabledRefusesStartupAndRecordsGap(t *testing
 		if complete := fixture.complete(t); complete.Code != http.StatusOK {
 			t.Fatalf("adopt complete = %d %s", complete.Code, complete.Body.String())
 		}
+		statsEnabled.Store(false)
 		fixture.app.runCtx = hostCtx
 		op, err := fixture.app.current(hostCtx)
 		if err != nil {

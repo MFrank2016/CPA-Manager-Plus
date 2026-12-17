@@ -138,7 +138,7 @@ func TestCodexInspectionWorkersConcurrentTickCreateOneRun(t *testing.T) {
 	started := make(chan struct{})
 	var once sync.Once
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v0/management/auth-files" {
+		if r.URL.Path == "/v8/management/credentials" {
 			once.Do(func() { close(started) })
 			<-r.Context().Done()
 			return
@@ -276,7 +276,7 @@ func TestCodexInspectionWorkerScheduledXAIUsesUpgradedClientHeaders(t *testing.T
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/v0/management/auth-files" && r.Method == http.MethodGet:
+		case r.URL.Path == "/v8/management/credentials" && r.Method == http.MethodGet:
 			_, _ = w.Write([]byte(`{"files":[{"name":"xai-scheduled.json","auth_index":"xai-worker-1","provider":"xai","auth_kind":"oauth","account":"worker@example.com","user":{"id":"worker-user-1"}}]}`))
 		case r.URL.Path == "/v0/management/api-call" && r.Method == http.MethodPost:
 			var payload struct {
@@ -455,7 +455,7 @@ func newWorkerManagerConfig(upstreamURL string, enabled bool) store.ManagerConfi
 func newWorkerInspectionServer(t *testing.T, block bool) *httptest.Server {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v0/management/auth-files" {
+		if r.URL.Path == "/v8/management/credentials" {
 			if block {
 				<-r.Context().Done()
 				return
