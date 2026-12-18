@@ -415,6 +415,26 @@ describe('authFilesApi list normalization', () => {
     expect(mocks.get).toHaveBeenCalledTimes(1);
   });
 
+  it('stays strictly on v8 /credentials without fallback when v8Only is set', async () => {
+    const requestScope = {
+      apiBase: 'http://v8only-cpa.local:8317',
+      managementKey: 'v8-key',
+    };
+    for (const status of [404, 405]) {
+      mocks.get.mockReset();
+      const routeMissing = Object.assign(new Error('Not Found'), { status });
+      mocks.get.mockRejectedValueOnce(routeMissing);
+      await expect(authFilesApi.list(requestScope, { v8Only: true })).rejects.toBe(routeMissing);
+      expect(mocks.get).toHaveBeenCalledTimes(1);
+      expect(mocks.get).toHaveBeenCalledWith('/credentials', {
+        baseURL: 'http://v8only-cpa.local:8317/v8/management',
+        headers: { Authorization: 'Bearer v8-key' },
+        cpampScopedRequest: true,
+        cpampV8Namespace: true,
+      });
+    }
+  });
+
   it('scopes credential lookups over v8 /credentials and filters full responses from older CPA builds', async () => {
     mocks.get.mockResolvedValue({
       files: [
@@ -2287,7 +2307,7 @@ describe('applyAuthFileFieldsPatchToRecord', () => {
 });
 
 describe('authFilesApi resetQuota', () => {
-  it('posts /reset-quota with normalized auth_index and scope', async () => {
+  it('posts v8 routing cooldown reset with normalized auth_index and scope', async () => {
     mocks.post.mockResolvedValueOnce({
       status: 'ok',
       auth_index: 'idx-1',
@@ -2315,13 +2335,12 @@ describe('authFilesApi resetQuota', () => {
     );
   });
 
-  it('returns noop when auth_index is empty', async () => {
-    const result = await authFilesApi.resetQuota('   ');
-    expect(result).toEqual({ status: 'noop', auth_index: '', models: [] });
+  it('rejects when auth_index is empty', async () => {
+    await expect(authFilesApi.resetQuota('   ')).rejects.toThrow('auth_index is required');
     expect(mocks.post).not.toHaveBeenCalled();
   });
 
-  it('never falls back to v0 /reset-quota when v8 returns 404 {"error":"auth not found"}', async () => {
+  it('never falls back to deprecated v0 /reset-quota on any failure', async () => {
     const authMissing = Object.assign(new Error('auth not found'), {
       status: 404,
       details: { error: 'auth not found' },
@@ -2336,10 +2355,24 @@ describe('authFilesApi resetQuota', () => {
       { cpampV8Namespace: true }
     );
   });
+
+  it('surfaces unsupported-backend 404/405/501 without a v0 fallback', async () => {
+    for (const status of [404, 405, 501]) {
+      const unsupported = Object.assign(new Error('unsupported'), { status });
+      mocks.post.mockRejectedValueOnce(unsupported);
+      await expect(authFilesApi.resetQuota('idx-1')).rejects.toBe(unsupported);
+      expect(mocks.post).toHaveBeenLastCalledWith(
+        '/routing/cooldown/reset',
+        { auth_index: 'idx-1' },
+        { cpampV8Namespace: true }
+      );
+    }
+    expect(mocks.post).toHaveBeenCalledTimes(3);
+  });
 });
 
 describe('authFilesApi v8-first fallback and resource-404 safety', () => {
-  it('falls back to v0 on route-missing 404/405 for download, models, excluded-models, and resetQuota', async () => {
+  it('falls back to v0 on route-missing 404/405 for download, models, and excluded-models', async () => {
     mocks.getRaw
       .mockRejectedValueOnce(Object.assign(new Error('Not Found'), { status: 404 }))
       .mockResolvedValueOnce({ data: new Blob(['{"ok":true}']) });
@@ -2353,12 +2386,6 @@ describe('authFilesApi v8-first fallback and resource-404 safety', () => {
       .mockResolvedValueOnce({ models: [{ id: 'gpt-5' }] });
     await expect(authFilesApi.getModelsForAuthFile('a.json')).resolves.toEqual([{ id: 'gpt-5' }]);
     expect(mocks.get).toHaveBeenLastCalledWith('/auth-files/models?name=a.json');
-
-    mocks.post
-      .mockRejectedValueOnce(Object.assign(new Error('Not Found'), { status: 404 }))
-      .mockResolvedValueOnce({ status: 'ok', auth_index: 'idx-1', models: [] });
-    await authFilesApi.resetQuota('idx-1');
-    expect(mocks.post).toHaveBeenLastCalledWith('/reset-quota', { auth_index: 'idx-1' });
 
     // Omitted v8 config leaf 404 {"error":"not_found"} returns {} without falling back
     mocks.get.mockRejectedValueOnce(

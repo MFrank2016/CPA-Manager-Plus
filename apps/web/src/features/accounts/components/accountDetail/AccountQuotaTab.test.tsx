@@ -475,4 +475,61 @@ describe('AccountQuotaTab initial state', () => {
     expect(readText(expandedDisclosure)).toContain('Retired Bucket');
     act(() => renderer.unmount());
   });
+
+  it('renders a separate proxy cooldown card with its own clear action', () => {
+    const onClearProxyCooldown = vi.fn();
+    const detailView = makeDetailView(0);
+    let renderer!: ReactTestRenderer;
+    act(() => {
+      renderer = create(
+        <AccountQuotaTab
+          detailView={detailView}
+          windowUsageError=""
+          historyAvailable={false}
+          historyRefreshing={false}
+          onRefreshHistory={vi.fn()}
+          onResetQuota={vi.fn()}
+          resetQuotaDisabled
+          proxyCooldown={{ recoverAtMs: Date.now() + 60_000 }}
+          clearProxyCooldown={{
+            onClick: onClearProxyCooldown,
+            loading: false,
+            disabled: false,
+          }}
+        />
+      );
+    });
+    expect(renderer.root.findAllByProps({ 'data-account-proxy-cooldown': 'true' })).toHaveLength(1);
+    const proxyCard = renderer.root.findByProps({ 'data-account-proxy-cooldown': 'true' });
+    expect(proxyCard.props['data-account-detail-anchor']).toBe('proxy-cooldown');
+    const button = renderer.root.findByProps({ 'data-quota-clear-proxy-cooldown': 'true' });
+    act(() => {
+      button.props.onClick();
+    });
+    expect(onClearProxyCooldown).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(renderer.toJSON())).toContain('accounts.proxy_cooldown_clear_button');
+    act(() => renderer.unmount());
+  });
+
+  it('hides the proxy cooldown card when no proxy cooldown is active', () => {
+    let renderer!: ReactTestRenderer;
+    act(() => {
+      renderer = create(
+        <AccountQuotaTab
+          detailView={makeDetailView(0)}
+          windowUsageError=""
+          historyAvailable={false}
+          historyRefreshing={false}
+          onRefreshHistory={vi.fn()}
+          onResetQuota={vi.fn()}
+          resetQuotaDisabled
+        />
+      );
+    });
+    expect(renderer.root.findAllByProps({ 'data-account-proxy-cooldown': 'true' })).toHaveLength(0);
+    expect(
+      renderer.root.findAllByProps({ 'data-quota-clear-proxy-cooldown': 'true' })
+    ).toHaveLength(0);
+    act(() => renderer.unmount());
+  });
 });

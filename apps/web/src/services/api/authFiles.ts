@@ -15,7 +15,6 @@ import {
   v8FirstGet,
   v8FirstGetRaw,
   v8FirstPatch,
-  v8FirstPost,
   v8FirstPostForm,
   v8FirstPut,
   withV8RequestConfig,
@@ -1213,7 +1212,8 @@ const buildAuthFileStatusPayload = (
 
 const readAuthFilesEndpoint = async (
   requestScope?: AuthFilesApiRequestScope,
-  params?: Record<string, string>
+  params?: Record<string, string>,
+  options?: { v8Only?: boolean }
 ): Promise<unknown> => {
   const v8Config: ScopedApiRequestConfig = {
     ...(requestScope
@@ -1224,6 +1224,7 @@ const readAuthFilesEndpoint = async (
   try {
     return await apiClient.get<AuthFilesResponse>('/credentials', v8Config);
   } catch (err: unknown) {
+    if (options?.v8Only) throw err;
     const status = typeof err === 'object' && err !== null && 'status' in err ? err.status : undefined;
     if (status !== 404 && status !== 405) {
       throw err;
@@ -1242,8 +1243,11 @@ const readAuthFilesEndpoint = async (
 };
 
 export const authFilesApi = {
-  list: async (requestScope?: AuthFilesApiRequestScope) => {
-    const response = await readAuthFilesEndpoint(requestScope);
+  list: async (
+    requestScope?: AuthFilesApiRequestScope,
+    options?: { v8Only?: boolean }
+  ) => {
+    const response = await readAuthFilesEndpoint(requestScope, undefined, options);
     return dedupeAuthFilesResponse(response, AUTH_FILES_INVALID_LIST_RESPONSE_ERROR);
   },
 
@@ -1814,21 +1818,25 @@ export const authFilesApi = {
     return normalizeAuthFileModelItems(models);
   },
 
-  // 重置凭证配额与冷却状态 (清空 CPA 网关内存计时器与 .cds 冷却文件)
+  // Clear CPA local routing cooldown state for one credential only.
+  // Uses the CPA v8 endpoint exclusively: never falls back to the deprecated
+  // legacy reset-quota route and never touches upstream provider reset grants.
   resetQuota: async (
     authIndex: string,
     requestScope?: AuthFilesApiRequestScope
   ): Promise<{ status: string; auth_index: string; models: string[] }> => {
     const normalizedAuthIndex = String(authIndex ?? '').trim();
     if (!normalizedAuthIndex) {
-      return { status: 'noop', auth_index: '', models: [] };
+      throw new Error('auth_index is required');
     }
     const payload = { auth_index: normalizedAuthIndex };
-    return v8FirstPost(
+    const requestConfig = requestScope
+      ? createScopedV8ApiRequestConfig(requestScope)
+      : undefined;
+    return apiClient.post<{ status: string; auth_index: string; models: string[] }>(
       '/routing/cooldown/reset',
-      '/reset-quota',
       payload,
-      requestScope ? createScopedApiRequestConfig(requestScope) : undefined
+      withV8RequestConfig(requestConfig)
     );
   },
 };
