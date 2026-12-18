@@ -410,7 +410,7 @@ describe('v2 beta release content continuity', () => {
     }
   });
 
-  it.each(['v2.0.0', 'v2.0.0-rc.1', 'v2.0.0-beta.01', 'v2.0.0-beta3'])(
+  it.each(['v2.0.0', 'v2.0.0-rc.01', 'v2.0.0-rc1', 'v2.0.0-beta.01', 'v2.0.0-beta3'])(
     'rejects unsupported v2 version %s in both dry-run and real-publish modes', (tag) => {
       expect(() => validateReleaseContent({ tag, dryRun: true, allowV2Beta: true })).toThrow();
       expect(() => validateReleaseContent({ tag, dryRun: false, allowV2Beta: true })).toThrow();
