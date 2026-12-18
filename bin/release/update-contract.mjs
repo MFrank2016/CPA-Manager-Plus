@@ -207,9 +207,9 @@ export const assertBooleanOption = (options, name, fallback = false) => {
   return value;
 };
 
-// Gate M3 for v2 Beta release/rehearsal producers and verifiers:
-// v2.x.y-beta.N is unlocked for both dry-run and real publish when allowV2Beta === true;
-// v2.x.y Stable and v2.x.y-rc.N remain fail-closed via assertSupportedVersion;
+// Gate M3 for v2 Beta/RC release/rehearsal producers and verifiers:
+// v2.x.y-beta.N and v2.x.y-rc.N are unlocked for both dry-run and real publish when
+// allowV2Beta === true; v2.x.y Stable remains fail-closed via assertSupportedVersion;
 // ephemeral slot keys strictly require dryRun === true.
 export function assertV2BetaPublishAllowed(raw, options = {}) {
   const allowV2Beta = assertBooleanOption(options, 'allowV2Beta');
@@ -221,7 +221,7 @@ export function assertV2BetaPublishAllowed(raw, options = {}) {
   }
   if (allowV2ChannelDryRun && !dryRun) {
     throw new Error(
-      'allowV2ChannelDryRun requires dryRun === true; live v2 RC and Stable remain fail-closed'
+      'allowV2ChannelDryRun requires dryRun === true; live v2 Stable remains fail-closed'
     );
   }
   if (!isV2Version(raw)) return;
@@ -241,10 +241,10 @@ export function assertV2Rehearsal(raw, options = {}) {
  * Version gate shared by every producer/verifier.
  *
  * 1.x is unchanged. Any v2 tag stays fail-closed (Gate M3) unless the caller
- * explicitly opts in: `v2.x.y-beta.N` requires `allowV2Beta === true`, while
- * `v2.x.y-rc.N` and `v2.x.y` remain strictly fail-closed for live publishing
- * and are only accepted for dry-run rehearsal when BOTH `allowV2ChannelDryRun === true`
- * and `dryRun === true`.
+ * explicitly opts in: `v2.x.y-beta.N` and `v2.x.y-rc.N` require `allowV2Beta === true`,
+ * while `v2.x.y` remains strictly fail-closed for live publishing and is only
+ * accepted for dry-run rehearsal when BOTH `allowV2ChannelDryRun === true` and
+ * `dryRun === true`.
  */
 export function assertSupportedVersion(raw, options = {}) {
   const allowV2Beta = assertBooleanOption(options, 'allowV2Beta');
@@ -252,25 +252,23 @@ export function assertSupportedVersion(raw, options = {}) {
   const dryRun = assertBooleanOption(options, 'dryRun');
   if (allowV2ChannelDryRun && !dryRun) {
     throw new Error(
-      'allowV2ChannelDryRun requires dryRun === true; live v2 RC and Stable remain fail-closed'
+      'allowV2ChannelDryRun requires dryRun === true; live v2 Stable remains fail-closed'
     );
   }
   const v = parseVersion(raw);
   if (v.core[0] === '1') return v;
-  if (v.core[0] === '2' && v.stage === 'beta' && (allowV2Beta || (allowV2ChannelDryRun && dryRun)))
-    return v;
   if (
     v.core[0] === '2' &&
-    (v.stage === 'rc' || v.stage === 'stable') &&
-    allowV2ChannelDryRun &&
-    dryRun
+    (v.stage === 'beta' || v.stage === 'rc') &&
+    (allowV2Beta || (allowV2ChannelDryRun && dryRun))
   )
     return v;
+  if (v.core[0] === '2' && v.stage === 'stable' && allowV2ChannelDryRun && dryRun) return v;
   throw new Error(
     `Unqualified v2 Embedded release: v${v.core[0]}.x release contract is fail-closed (Gate M3) for ${raw}` +
-      (v.core[0] === '2' && v.stage === 'beta'
-        ? '; explicit v2 beta opt-in is required'
-        : '; only v2.x.y-beta.N is enabled')
+      (v.core[0] === '2' && (v.stage === 'beta' || v.stage === 'rc')
+        ? '; explicit v2 beta/rc opt-in is required'
+        : '; only v2.x.y-beta.N and v2.x.y-rc.N are enabled')
   );
 }
 
@@ -952,7 +950,7 @@ export function validateV2Index(index, options = {}) {
   const requireReleaseInfoSha256 = assertBooleanOption(options, 'requireReleaseInfoSha256');
   if (allowV2ChannelDryRun && !dryRun) {
     throw new Error(
-      'allowV2ChannelDryRun requires dryRun === true; live v2 RC and Stable remain fail-closed'
+      'allowV2ChannelDryRun requires dryRun === true; live v2 Stable remains fail-closed'
     );
   }
   if (
@@ -993,9 +991,17 @@ export function validateV2Index(index, options = {}) {
     )
       throw new Error('Invalid v2 update index target');
     if (!allowV2ChannelDryRun) {
-      if (channel !== 'beta') throw new Error('v2 release may only target the beta channel');
+      if (channel === 'stable')
+        throw new Error(
+          'v2 stable channel publication remains fail-closed until GA-02 live gate unlock'
+        );
+      if (channel !== 'beta' && channel !== 'rc')
+        throw new Error('v2 release may only target the beta or rc channel');
       assertSupportedVersion(target.version, { allowV2Beta: true });
-      if (v.stage !== 'beta') throw new Error('v2 beta channel target must be a beta prerelease');
+      if (channel === 'beta' && v.stage !== 'beta' && v.stage !== 'rc')
+        throw new Error('v2 beta channel target must be a beta or rc prerelease');
+      if (channel === 'rc' && v.stage !== 'rc')
+        throw new Error('v2 rc channel target must be an rc prerelease');
     } else {
       assertSupportedVersion(target.version, {
         allowV2Beta: true,
@@ -1048,7 +1054,7 @@ export function resolveV2Channels(infos, withdrawn = [], options = {}) {
   const dryRun = assertBooleanOption(options, 'dryRun');
   if (allowV2ChannelDryRun && !dryRun) {
     throw new Error(
-      'allowV2ChannelDryRun requires dryRun === true; live v2 RC and Stable remain fail-closed'
+      'allowV2ChannelDryRun requires dryRun === true; live v2 Stable remains fail-closed'
     );
   }
   if (!allowV2Beta && !allowV2ChannelDryRun)

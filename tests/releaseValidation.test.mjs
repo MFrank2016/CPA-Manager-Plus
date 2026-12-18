@@ -465,7 +465,7 @@ describe('v2 beta release content continuity', () => {
     ['v2.0.0-rc.1', 'origin/main', 'origin/v2'],
     ['v2.0.0', 'origin/main', 'origin/v2'],
   ])(
-    'supports GA-02 dry-run rehearsal for %s against %s while keeping live mode fail-closed',
+    'supports %s against %s: live RC via the v2 prerelease opt-in while live Stable stays fail-closed',
     (tag, expectedRef, wrongRef) => {
       const sha = 'a'.repeat(40);
       const templateTag = 'v2.0.0-beta.5';
@@ -511,32 +511,95 @@ describe('v2 beta release content continuity', () => {
       const fileExists = (filePath) => lookupFile(filePath) !== undefined;
       const git = (args) => {
         if (args[0] === 'rev-parse' && args[2] === `${expectedRef}^{commit}`) return sha;
+        if (args[0] === 'rev-parse' && args[2] === `refs/tags/${tag}^{commit}`) return sha;
         if (args[0] === 'show') return readFile(args[1].split(':')[1]);
         throw new Error(`Unexpected git call: ${args.join(' ')}`);
       };
 
-      // Live mode must stay strictly fail-closed even when allowV2ChannelDryRun is true.
-      expect(() =>
-        validateReleaseContent({
-          tag,
-          dryRun: false,
-          allowV2Beta: true,
-          allowV2ChannelDryRun: true,
-          readFile,
-          fileExists,
-        })
-      ).toThrow(/live v2 RC and Stable remain fail-closed/);
-      expect(() =>
-        validateReleaseTopology({
-          tag,
-          sha,
-          v2Ref: expectedRef,
-          dryRun: false,
-          allowV2Beta: true,
-          allowV2ChannelDryRun: true,
-          git,
-        })
-      ).toThrow(/live v2 RC and Stable remain fail-closed/);
+      // Live mode: RC is unlocked through the v2 prerelease opt-in; Stable stays fail-closed
+      // even when allowV2ChannelDryRun is true (which itself requires dryRun === true).
+      if (tag === 'v2.0.0-rc.1') {
+        expect(
+          validateReleaseContent({
+            tag,
+            dryRun: false,
+            allowV2Beta: true,
+            readFile,
+            fileExists,
+          })
+        ).toMatchObject({
+          paths: {
+            chinese: `docs/release-notes/${tag}-zh.md`,
+            english: `docs/release-notes/${tag}-en.md`,
+            japanese: `docs/release-notes/${tag}-ja.md`,
+            telegram: `docs/release-posts/${tag}-telegram.html`,
+          },
+        });
+        expect(
+          validateReleaseTopology({
+            tag,
+            sha,
+            v2Ref: expectedRef,
+            dryRun: false,
+            allowV2Beta: true,
+            git,
+          })
+        ).toMatchObject({ candidateSha: sha, sourceRef: expectedRef, dryRun: false });
+        // RC from origin/v2 stays fail-closed even in live mode.
+        expect(() =>
+          validateReleaseTopology({
+            tag,
+            sha,
+            v2Ref: wrongRef,
+            dryRun: false,
+            allowV2Beta: true,
+            git: () => sha,
+          })
+        ).toThrow(`Invalid v2 release source: expected ${expectedRef}`);
+      } else {
+        expect(() =>
+          validateReleaseContent({
+            tag,
+            dryRun: false,
+            allowV2Beta: true,
+            readFile,
+            fileExists,
+          })
+        ).toThrow(/only v2\.x\.y-beta\.N and v2\.x\.y-rc\.N are enabled/);
+        expect(() =>
+          validateReleaseTopology({
+            tag,
+            sha,
+            v2Ref: expectedRef,
+            dryRun: false,
+            allowV2Beta: true,
+            git,
+          })
+        ).toThrow(/only v2\.x\.y-beta\.N and v2\.x\.y-rc\.N are enabled/);
+      }
+      for (const run of [
+        () =>
+          validateReleaseContent({
+            tag,
+            dryRun: false,
+            allowV2Beta: true,
+            allowV2ChannelDryRun: true,
+            readFile,
+            fileExists,
+          }),
+        () =>
+          validateReleaseTopology({
+            tag,
+            sha,
+            v2Ref: expectedRef,
+            dryRun: false,
+            allowV2Beta: true,
+            allowV2ChannelDryRun: true,
+            git,
+          }),
+      ]) {
+        expect(run).toThrow(/live v2 Stable remains fail-closed/);
+      }
 
       // Dry-run rehearsal passes against origin/main and rejects origin/v2.
       expect(
