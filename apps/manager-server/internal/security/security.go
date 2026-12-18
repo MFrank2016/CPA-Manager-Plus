@@ -134,40 +134,83 @@ func LoadOrCreateDataKey(rawValue string, keyPath string) ([]byte, bool, error) 
 	if errors.Is(dirStatErr, os.ErrNotExist) {
 		_ = os.Chmod(keyDir, 0o700)
 	}
-	// Create atomically with O_CREATE|O_EXCL|O_NOFOLLOW so two concurrent cold
-	// startups cannot overwrite each other's key: the loser observes os.ErrExist
-	// and reads the winner's key instead of minting a second one.
-	for attempt := 0; attempt < dataKeyCreateAttempts; attempt++ {
+	// Stage the new key in a private temporary file in the same directory and
+	// publish it via os.Link so data.key never becomes visible in an empty or
+	// partially written state and concurrent startups never overwrite a winner.
+	for attempt := range dataKeyCreateAttempts {
 		key, err := randomBytes(32)
 		if err != nil {
 			return nil, false, err
 		}
-		content := base64.RawStdEncoding.EncodeToString(key) + "\n"
-		f, err := createDataKeyExclusive(keyPath)
+		content := []byte(base64.RawStdEncoding.EncodeToString(key) + "\n")
+		published, err := publishNewDataKeyAtomically(keyDir, keyPath, content)
 		if err != nil {
 			if errors.Is(err, os.ErrExist) {
 				// Another process won the race; read its key rather than overwrite.
-				if existing, ok, readErr := readStoredDataKeyOnce(keyPath, false); readErr != nil {
+				existing, ok, readErr := readStoredDataKeyOnce(keyPath, false)
+				if readErr != nil {
+					// On filesystems without hard-link support, the fallback
+					// O_CREATE|O_EXCL writer may still be flushing bytes; wait
+					// briefly before failing closed.
+					if errors.Is(readErr, errEmptyDataKey) && attempt+1 < dataKeyCreateAttempts {
+						time.Sleep(5 * time.Millisecond)
+						continue
+					}
 					return nil, false, readErr
-				} else if ok {
+				}
+				if ok {
 					return existing, false, nil
 				}
 				continue
 			}
 			return nil, false, fmt.Errorf("write data key %s: %w", keyPath, err)
 		}
-		if err := finishNewDataKeyFile(f, []byte(content)); err != nil {
-			_ = f.Close()
-			_ = os.Remove(keyPath)
-			return nil, false, fmt.Errorf("write data key %s: %w", keyPath, err)
+		if published {
+			return key, true, nil
 		}
-		if err := f.Close(); err != nil {
-			return nil, false, fmt.Errorf("write data key %s: %w", keyPath, err)
-		}
-		return key, true, nil
 	}
 	return nil, false, fmt.Errorf("create data key %s: concurrent creation did not settle", keyPath)
 }
+
+func publishNewDataKeyAtomically(keyDir, keyPath string, content []byte) (bool, error) {
+	tmp, err := os.CreateTemp(keyDir, ".data.key.tmp-*")
+	if err != nil {
+		return false, err
+	}
+	tmpPath := tmp.Name()
+	defer func() { _ = os.Remove(tmpPath) }()
+
+	if err := finishNewDataKeyFile(tmp, content); err != nil {
+		_ = tmp.Close()
+		return false, err
+	}
+	if err := tmp.Close(); err != nil {
+		return false, err
+	}
+	if err := os.Link(tmpPath, keyPath); err == nil {
+		return true, nil
+	} else if errors.Is(err, os.ErrExist) {
+		return false, err
+	}
+
+	// Fallback for filesystems that do not support hard links: exclusive create
+	// with O_NOFOLLOW still prevents symlink traversal and overwrites.
+	f, err := createDataKeyExclusive(keyPath)
+	if err != nil {
+		return false, err
+	}
+	if err := finishNewDataKeyFile(f, content); err != nil {
+		_ = f.Close()
+		_ = os.Remove(keyPath)
+		return false, err
+	}
+	if err := f.Close(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+var errEmptyDataKey = errors.New("data key is empty")
 
 // LoadExistingDataKey resolves the Manager data key without ever creating one on
 // disk. Read-only inspection and upgrade verification use it so a missing or
@@ -413,7 +456,7 @@ func deriveDataKey(value string) ([]byte, error) {
 func parseStoredDataKey(value string) ([]byte, error) {
 	value = strings.TrimSpace(value)
 	if value == "" {
-		return nil, errors.New("data key is empty")
+		return nil, errEmptyDataKey
 	}
 	if key, err := base64.RawStdEncoding.DecodeString(value); err == nil && len(key) == 32 {
 		return key, nil
