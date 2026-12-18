@@ -15,14 +15,37 @@ if (typeof globalThis.window === 'undefined') {
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
   true;
 
+import { StrictMode } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as PluginHostStyleModule from '@/features/plugins/pluginHostStyle';
-import type { PluginHostStyleOptions } from '@/features/plugins/pluginHostStyle';
+import {
+  PLUGIN_HOST_CONTEXT_MESSAGE,
+  PLUGIN_REFRESH_BRIDGE_MESSAGE,
+  PLUGIN_REFRESH_BRIDGE_RESULT_MESSAGE,
+  PLUGIN_REQUEST_MESSAGE,
+  type PluginHostStyleOptions,
+} from '@/features/plugins/pluginHostStyle';
+import {
+  __resetPluginHostBridgeRegistryForTests,
+  isPluginHostBridgeRegistered,
+} from '@/features/plugins/pluginHostBridgeRegistry';
 import type { AccountRow } from '@/features/accounts/model/accountRows';
-import type { AccountDetailPluginTab } from '@/stores/usePluginCatalogStore';
-import type { PluginListEntry } from '@/types';
-import type { VisualEffectsMode } from '@/types';
+import type * as StoresModule from '@/stores';
+import {
+  resolveAccountDetailPluginTabs,
+  useAuthStore,
+  usePluginCatalogStore,
+  type AccountDetailPluginTab,
+} from '@/stores';
+import { pluginsApi } from '@/services/api/plugins';
+import type {
+  PluginExtensionManifest,
+  PluginExtensionManifestFetchResult,
+  PluginListEntry,
+  PluginListResponse,
+  VisualEffectsMode,
+} from '@/types';
 import { AccountPluginTab } from './AccountPluginTab';
 
 const mocks = vi.hoisted(() => ({
@@ -32,17 +55,74 @@ const mocks = vi.hoisted(() => ({
   visualEffectsState: {
     mode: 'full' as VisualEffectsMode,
   },
+  authState: {
+    sessionMode: 'manager_embedded' as 'manager_embedded' | 'external_panel' | '',
+    apiBase: 'http://localhost:5173/panel/api/v2/cpamp',
+    connectionStatus: 'connected' as 'connected' | 'disconnected',
+    supportsPlugin: true,
+  },
+  catalogState: {
+    status: 'loaded' as 'idle' | 'loading' | 'loaded' | 'error' | 'revoked',
+    pluginsEnabled: true,
+    plugins: [
+      {
+        id: 'wb-plugin',
+        effectiveEnabled: true,
+        fused: false,
+        runtimeGeneration: 2,
+        artifactSha256: 'a'.repeat(64),
+        managementRoutes: [{ method: 'GET', path: '/v0/management/plugins/wb-plugin/quota' }],
+      },
+    ] as PluginListEntry[],
+    refreshCatalogCoalesced: vi.fn(
+      async (): Promise<'ok' | 'revoked' | 'unavailable' | 'failed' | 'superseded'> => 'ok'
+    ),
+  },
   bridgeRefresh: vi.fn<(options?: Partial<PluginHostStyleOptions>) => boolean>(() => true),
   bridgeDisconnect: vi.fn(),
   createBridge: vi.fn(),
+  useRealIntegration: false,
 }));
 
-vi.mock('@/stores', () => ({
-  useThemeStore: (selector: (state: typeof mocks.themeState) => unknown) =>
-    selector(mocks.themeState),
-  useVisualEffectsStore: (selector: (state: typeof mocks.visualEffectsState) => unknown) =>
-    selector(mocks.visualEffectsState),
-}));
+vi.mock('@/stores', async (importOriginal) => {
+  const actual = await importOriginal<typeof StoresModule>();
+  const catalogHook = Object.assign(
+    <T,>(selector: (state: unknown) => T) =>
+      mocks.useRealIntegration
+        ? actual.usePluginCatalogStore(selector as never)
+        : selector(mocks.catalogState),
+    {
+      getState: () =>
+        mocks.useRealIntegration ? actual.usePluginCatalogStore.getState() : mocks.catalogState,
+      setState: actual.usePluginCatalogStore.setState,
+      subscribe: actual.usePluginCatalogStore.subscribe,
+    }
+  );
+  const authHook = Object.assign(
+    <T,>(selector: (state: unknown) => T) =>
+      mocks.useRealIntegration
+        ? actual.useAuthStore(selector as never)
+        : selector(mocks.authState),
+    {
+      getState: actual.useAuthStore.getState,
+      setState: actual.useAuthStore.setState,
+      subscribe: actual.useAuthStore.subscribe,
+    }
+  );
+  return {
+    ...actual,
+    useThemeStore: <T,>(selector: (state: unknown) => T) =>
+      mocks.useRealIntegration
+        ? actual.useThemeStore(selector as never)
+        : selector(mocks.themeState),
+    useVisualEffectsStore: <T,>(selector: (state: unknown) => T) =>
+      mocks.useRealIntegration
+        ? actual.useVisualEffectsStore(selector as never)
+        : selector(mocks.visualEffectsState),
+    useAuthStore: authHook,
+    usePluginCatalogStore: catalogHook,
+  };
+});
 
 vi.mock('react-i18next', () => ({
   initReactI18next: { type: '3rdParty', init: () => {} },
@@ -60,10 +140,12 @@ vi.mock('@/features/plugins/pluginHostStyle', async (importOriginal) => {
   const actual = await importOriginal<typeof PluginHostStyleModule>();
   return {
     ...actual,
-    createPluginHostStyleBridge: mocks.createBridge,
+    createPluginHostStyleBridge: (iframe: HTMLIFrameElement, options: PluginHostStyleOptions) =>
+      mocks.useRealIntegration
+        ? actual.createPluginHostStyleBridge(iframe, options)
+        : mocks.createBridge(iframe, options),
   };
 });
-
 const makePluginTab = (
   overrides: Partial<AccountDetailPluginTab> = {}
 ): AccountDetailPluginTab => ({
@@ -154,6 +236,25 @@ describe('AccountPluginTab', () => {
     observerInstances = [];
     mocks.themeState.resolvedTheme = 'light';
     mocks.visualEffectsState.mode = 'full';
+    mocks.authState.sessionMode = 'manager_embedded';
+    mocks.authState.apiBase = 'http://localhost:5173/panel/api/v2/cpamp';
+    mocks.authState.connectionStatus = 'connected';
+    mocks.authState.supportsPlugin = true;
+    mocks.catalogState.status = 'loaded';
+    mocks.catalogState.pluginsEnabled = true;
+    mocks.catalogState.plugins = [
+      {
+        id: 'wb-plugin',
+        effectiveEnabled: true,
+        fused: false,
+        runtimeGeneration: 2,
+        artifactSha256: 'a'.repeat(64),
+        managementRoutes: [{ method: 'GET', path: '/v0/management/plugins/wb-plugin/quota' }],
+      } as PluginListEntry,
+    ];
+    mocks.catalogState.refreshCatalogCoalesced.mockReset();
+    mocks.catalogState.refreshCatalogCoalesced.mockResolvedValue('ok');
+    __resetPluginHostBridgeRegistryForTests();
 
     iframeWin = {
       location: { pathname: '/v0/resource/plugins/wb-plugin/tabs/quota.html' },
@@ -223,6 +324,7 @@ describe('AccountPluginTab', () => {
   });
 
   afterEach(() => {
+    mocks.useRealIntegration = false;
     vi.useRealTimers();
     if (renderer) {
       act(() => {
@@ -230,6 +332,7 @@ describe('AccountPluginTab', () => {
       });
       renderer = null;
     }
+    __resetPluginHostBridgeRegistryForTests();
     vi.unstubAllGlobals();
   });
 
@@ -802,5 +905,526 @@ describe('AccountPluginTab', () => {
     });
     const plainIframe = plainView.root.findByType('iframe');
     expect(String(plainIframe.props.className)).not.toContain('frameNativeTransparent');
+  });
+
+  it('wires live bridge context, StrictMode registration, in-place generation updates, and channelToken preservation', async () => {
+    const mountedIframes: HTMLIFrameElement[] = [];
+    const props = {
+      tab: makePluginTab(),
+      row: makeRow(),
+      apiBase: 'http://localhost:5173/panel/api/v2/cpamp',
+      onRefreshAccount: vi.fn(),
+      onOpenNativeTab: vi.fn(),
+      onStartReauth: vi.fn(),
+      onNotify: vi.fn(),
+    };
+
+    act(() => {
+      renderer = create(
+        <StrictMode>
+          <AccountPluginTab {...props} />
+        </StrictMode>,
+        {
+          createNodeMock: (element) => {
+            if (element.type !== 'iframe') return null;
+            const frame = {
+              isConnected: true,
+              contentWindow: iframeWin,
+              contentDocument: iframeDoc,
+            } as unknown as HTMLIFrameElement;
+            mountedIframes.push(frame);
+            return frame;
+          },
+        }
+      );
+    });
+
+    const activeIframe = mountedIframes[mountedIframes.length - 1];
+    expect(isPluginHostBridgeRegistered(activeIframe)).toBe(true);
+
+    act(() => {
+      renderer!.root.findByType('iframe').props.onLoad();
+    });
+    const initialToken = lastBridgeOptions?.channelToken ?? '';
+    expect(initialToken.length).toBeGreaterThanOrEqual(16);
+    expect(lastBridgeOptions?.bridge).toMatchObject({
+      version: 1,
+      mode: 'full-web',
+      pluginId: 'wb-plugin',
+      runtimeGeneration: 2,
+      managementBase: '/panel/api/v2/cpamp/v8/management',
+      pluginRouteBase: '/panel/api/v2/cpamp/v8/management/plugin-routes/wb-plugin',
+    });
+
+    // Live generation update refreshes bridge in place while preserving active channelToken
+    mocks.catalogState.plugins = [
+      {
+        id: 'wb-plugin',
+        effectiveEnabled: true,
+        fused: false,
+        runtimeGeneration: 3,
+        artifactSha256: 'b'.repeat(64),
+        managementRoutes: [{ method: 'GET', path: '/v0/management/plugins/wb-plugin/quota' }],
+      } as PluginListEntry,
+    ];
+    act(() => {
+      renderer!.update(
+        <StrictMode>
+          <AccountPluginTab {...props} />
+        </StrictMode>
+      );
+    });
+    expect(isPluginHostBridgeRegistered(activeIframe)).toBe(true);
+    expect(lastBridgeOptions?.channelToken).toBe(initialToken);
+    expect(lastBridgeOptions?.bridge?.runtimeGeneration).toBe(3);
+    await lastBridgeOptions?.onRefreshBridge?.(
+      { observedGeneration: 2 },
+      activeIframe.contentWindow!
+    );
+    expect(mocks.catalogState.refreshCatalogCoalesced).toHaveBeenCalledTimes(1);
+
+    // Revocation cleanly unregisters iframe and clears bridge snapshot
+    mocks.catalogState.status = 'revoked';
+    act(() => {
+      renderer!.update(
+        <StrictMode>
+          <AccountPluginTab {...props} />
+        </StrictMode>
+      );
+    });
+    expect(isPluginHostBridgeRegistered(activeIframe)).toBe(false);
+    expect(lastBridgeOptions?.bridge).toBeNull();
+  });
+
+  it('real parent integration: preserves mount & channelToken during same-artifact generation refresh, and remounts with rotated token & deterministic abort when artifactSha256 changes', async () => {
+    mocks.useRealIntegration = true;
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-18T12:00:00.000Z'));
+
+    const storageMap = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        storageMap.set(k, String(v));
+      },
+      removeItem: (k: string) => {
+        storageMap.delete(k);
+      },
+      clear: () => {
+        storageMap.clear();
+      },
+    });
+
+    const hostDocAttrs = new Map<string, string>();
+    const hostDocElement = {
+      getAttribute: (name: string) => hostDocAttrs.get(name) ?? null,
+      setAttribute: (name: string, val: string) => {
+        hostDocAttrs.set(name, val);
+      },
+      removeAttribute: (name: string) => {
+        hostDocAttrs.delete(name);
+      },
+      style: {},
+    };
+    vi.stubGlobal('document', {
+      documentElement: hostDocElement,
+      querySelector: () => null,
+    });
+    vi.stubGlobal(
+      'MutationObserver',
+      class MockMutationObserver {
+        observe() {}
+        disconnect() {}
+      }
+    );
+
+    const winListeners = new Map<string, Set<EventListener>>();
+    const hostWin = {
+      location: {
+        origin: 'http://localhost:5173',
+        href: 'http://localhost:5173/panel/accounts',
+      },
+      document: globalThis.document,
+      setTimeout: globalThis.setTimeout,
+      clearTimeout: globalThis.clearTimeout,
+      requestAnimationFrame: (cb: () => void) => {
+        cb();
+        return 1;
+      },
+      cancelAnimationFrame: vi.fn(),
+      addEventListener: (type: string, listener: EventListener) => {
+        const set = winListeners.get(type) ?? new Set<EventListener>();
+        set.add(listener);
+        winListeners.set(type, set);
+      },
+      removeEventListener: (type: string, listener: EventListener) => {
+        winListeners.get(type)?.delete(listener);
+      },
+      dispatchEvent: (event: Event) => {
+        for (const listener of Array.from(winListeners.get(event.type) ?? [])) {
+          listener(event);
+        }
+        return true;
+      },
+      getComputedStyle: () => ({ length: 0, item: () => '', getPropertyValue: () => '' }),
+    };
+    vi.stubGlobal('window', hostWin);
+
+    const shaA = 'a'.repeat(64);
+    const shaB = 'b'.repeat(64);
+    const apiBase = 'http://localhost:5173/panel/api/v2/cpamp';
+    const drawerManifest: PluginExtensionManifest = {
+      schemaVersion: 1,
+      ui: { nativeKit: true, shell: 'full-bleed' },
+      drawerTabs: [
+        {
+          id: 'quota-tab',
+          target: 'account-detail',
+          providers: ['wb'],
+          label: { en: 'Workbuddy Quota' },
+          entry: '/v0/resource/plugins/wb-plugin/tabs/quota.html',
+          order: 10,
+        },
+      ],
+    };
+
+    const makeCatalogPlugin = (gen: number, sha: string): PluginListEntry => ({
+      id: 'wb-plugin',
+      path: 'plugins/wb-plugin.so',
+      configured: true,
+      registered: true,
+      enabled: true,
+      effectiveEnabled: true,
+      fused: false,
+      supportsOAuth: true,
+      oauthProviders: ['wb'],
+      logo: '',
+      configFields: [],
+      menus: [],
+      runtimeGeneration: gen,
+      artifactSha256: sha,
+      managementRoutes: [
+        { method: 'GET', path: '/v0/management/cpamp-ext/wb-plugin/manifest' },
+        { method: 'GET', path: '/v0/management/plugins/wb-plugin/quota' },
+      ],
+      metadata: { name: 'WB', version: '1.0.0', author: 'a', githubRepository: '', logo: '', configFields: [] },
+    });
+
+    const listSpy = vi.spyOn(pluginsApi, 'list');
+    const manifestSpy = vi.spyOn(pluginsApi, 'getExtensionManifest');
+
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 6; i += 1) {
+        await Promise.resolve();
+      }
+    };
+
+    interface IntegrationFrameRecord {
+      iframe: HTMLIFrameElement;
+      contentWindow: Window;
+      postMessage: ReturnType<typeof vi.fn>;
+    }
+    const createdFrames: IntegrationFrameRecord[] = [];
+
+    const makeIntegrationIframe = (): HTMLIFrameElement => {
+      const postMessage = vi.fn();
+      const styleMap = new Map<string, string>();
+      const attrMap = new Map<string, string>();
+      const iframeDocElement = {
+        scrollHeight: 480,
+        dataset: {} as Record<string, string>,
+        style: {
+          setProperty: (k: string, v: string) => styleMap.set(k, v),
+          removeProperty: (k: string) => styleMap.delete(k),
+          getPropertyValue: (k: string) => styleMap.get(k) ?? '',
+        },
+        setAttribute: (k: string, v: string) => attrMap.set(k, v),
+        getAttribute: (k: string) => attrMap.get(k) ?? null,
+        removeAttribute: (k: string) => attrMap.delete(k),
+      };
+      const iframeDoc = {
+        nodeType: 9,
+        location: { pathname: '/v0/resource/plugins/wb-plugin/tabs/quota.html' },
+        documentElement: iframeDocElement,
+        body: { scrollHeight: 480 },
+        head: { querySelector: () => null, appendChild: vi.fn() },
+        getElementById: () => null,
+        querySelector: () => null,
+        createElement: () => ({ id: '', textContent: '', remove: vi.fn() }),
+      };
+      const frameListeners = new Map<string, Set<EventListener>>();
+      const win = {
+        parent: hostWin,
+        location: {
+          origin: 'http://localhost:5173',
+          pathname: '/v0/resource/plugins/wb-plugin/tabs/quota.html',
+        },
+        document: iframeDoc,
+        postMessage,
+        addEventListener: (type: string, listener: EventListener) => {
+          const set = frameListeners.get(type) ?? new Set<EventListener>();
+          set.add(listener);
+          frameListeners.set(type, set);
+        },
+        removeEventListener: (type: string, listener: EventListener) => {
+          frameListeners.get(type)?.delete(listener);
+        },
+      } as unknown as Window;
+      const iframe = {
+        isConnected: true,
+        contentWindow: win,
+        contentDocument: iframeDoc,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      } as unknown as HTMLIFrameElement;
+      createdFrames.push({ iframe, contentWindow: win, postMessage });
+      return iframe;
+    };
+
+    const dispatchFrameMessage = (sourceWin: Window, data: unknown) => {
+      for (const listener of Array.from(winListeners.get('message') ?? [])) {
+        listener({
+          type: 'message',
+          origin: 'http://localhost:5173',
+          source: sourceWin,
+          data,
+        } as unknown as MessageEvent);
+      }
+    };
+
+    function RealDrawerHost({ row }: { row: AccountRow }) {
+      const pluginsEnabled = usePluginCatalogStore((s) => s.pluginsEnabled);
+      const plugins = usePluginCatalogStore((s) => s.plugins);
+      const manifestsByPluginId = usePluginCatalogStore((s) => s.manifestsByPluginId);
+      const tabs = resolveAccountDetailPluginTabs(
+        { pluginsEnabled, plugins, manifestsByPluginId },
+        {
+          provider: row.provider,
+          quotaProvider: row.quotaProvider,
+          quotaPluginId: row.quotaPluginId,
+        },
+        'en',
+        apiBase
+      );
+      const matched = tabs.find((candidate) => candidate.fullTabId === 'plugin:wb-plugin:quota-tab');
+      if (!matched) {
+        return <div data-testid="drawer-loading">loading</div>;
+      }
+      return (
+        <AccountPluginTab
+          key={`${matched.pluginId}:${matched.tabId}:${row.selectionKey}`}
+          tab={matched}
+          row={row}
+          apiBase={apiBase}
+          onRefreshAccount={vi.fn()}
+          onOpenNativeTab={vi.fn()}
+          onStartReauth={vi.fn()}
+          onNotify={vi.fn()}
+        />
+      );
+    }
+
+    try {
+      __resetPluginHostBridgeRegistryForTests();
+      usePluginCatalogStore.getState().reset();
+      useAuthStore.setState({
+        isAuthenticated: true,
+        apiBase,
+        managementKey: 'real-admin-key',
+        rememberPassword: false,
+        connectionStatus: 'connected',
+        connectionError: null,
+        supportsPlugin: true,
+        sessionMode: 'manager_embedded',
+        serverVersion: 'v8.1.30',
+      });
+
+      // Initial load: gen 1 + shaA
+      listSpy.mockResolvedValueOnce({
+        pluginsEnabled: true,
+        pluginsDir: 'plugins',
+        plugins: [makeCatalogPlugin(1, shaA)],
+      });
+      manifestSpy.mockResolvedValueOnce({ status: 'ok', manifest: drawerManifest });
+      await usePluginCatalogStore.getState().ensureLoaded({ force: true });
+
+      const row = makeRow();
+      await act(async () => {
+        renderer = create(<RealDrawerHost row={row} />, {
+          createNodeMock: (el) => (el.type === 'iframe' ? makeIntegrationIframe() : null),
+        });
+        await flushMicrotasks();
+      });
+
+      expect(createdFrames).toHaveLength(1);
+      const frame1 = createdFrames[0];
+      expect(isPluginHostBridgeRegistered(frame1.iframe)).toBe(true);
+
+      await act(async () => {
+        renderer!.root.findByType('iframe').props.onLoad();
+        await flushMicrotasks();
+      });
+
+      const initialContextMsg = frame1.postMessage.mock.calls
+        .map(([msg]) => msg)
+        .find((msg) => msg?.type === PLUGIN_HOST_CONTEXT_MESSAGE && msg?.bridge);
+      expect(initialContextMsg).toBeDefined();
+      const token1 = initialContextMsg.channelToken as string;
+      expect(token1.length).toBeGreaterThanOrEqual(16);
+      expect(initialContextMsg.bridge.runtimeGeneration).toBe(1);
+      expect(initialContextMsg.bridge.artifactSha256).toBe(shaA);
+
+      // (a) Same-artifact generation refresh (gen 1 -> gen 2, SAME shaA) with DELAYED manifest fetch:
+      // AccountPluginTab stays mounted, preserves channelToken, and delivers correlated updated result!
+      let resolveGen2Manifest!: (res: PluginExtensionManifestFetchResult) => void;
+      listSpy.mockResolvedValueOnce({
+        pluginsEnabled: true,
+        pluginsDir: 'plugins',
+        plugins: [makeCatalogPlugin(2, shaA)],
+      } satisfies PluginListResponse);
+      manifestSpy.mockImplementationOnce(
+        () =>
+          new Promise<PluginExtensionManifestFetchResult>((resolve) => {
+            resolveGen2Manifest = resolve;
+          })
+      );
+      frame1.postMessage.mockClear();
+
+      await act(async () => {
+        dispatchFrameMessage(frame1.contentWindow, {
+          type: PLUGIN_REFRESH_BRIDGE_MESSAGE,
+          version: 1,
+          requestId: 'same-sha-refresh',
+          observedGeneration: 1,
+          channelToken: token1,
+        });
+        await flushMicrotasks();
+      });
+
+      // While delayed manifest fetch is still pending, AccountPluginTab MUST remain mounted (no drawer-loading!)
+      expect(renderer!.root.findAllByProps({ 'data-testid': 'drawer-loading' })).toHaveLength(0);
+      expect(createdFrames).toHaveLength(1);
+      expect(isPluginHostBridgeRegistered(frame1.iframe)).toBe(true);
+
+      await act(async () => {
+        resolveGen2Manifest({ status: 'ok', manifest: drawerManifest });
+        await flushMicrotasks();
+      });
+
+      const refreshResultMsg = frame1.postMessage.mock.calls
+        .map(([msg]) => msg)
+        .find((msg) => msg?.type === PLUGIN_REFRESH_BRIDGE_RESULT_MESSAGE);
+      expect(refreshResultMsg).toMatchObject({
+        type: PLUGIN_REFRESH_BRIDGE_RESULT_MESSAGE,
+        version: 1,
+        requestId: 'same-sha-refresh',
+        channelToken: token1,
+        status: 'updated',
+        bridge: {
+          runtimeGeneration: 2,
+          artifactSha256: shaA,
+        },
+      });
+      expect(createdFrames).toHaveLength(1);
+
+      // (b) Changed artifactSha256 (shaA -> shaB) with DELAYED manifest fetch:
+      // Unmounts AccountPluginTab immediately, aborts in-flight cpamp:plugin-request, suppresses stale reply,
+      // and remounts cleanly with a freshly rotated channelToken once manifest settles!
+      let pendingFetchSignal: AbortSignal | undefined;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn((_url: string, init?: RequestInit) => {
+          pendingFetchSignal = init?.signal ?? undefined;
+          return new Promise<Response>(() => {});
+        })
+      );
+      await act(async () => {
+        dispatchFrameMessage(frame1.contentWindow, {
+          type: PLUGIN_REQUEST_MESSAGE,
+          version: 1,
+          requestId: 'inflight-before-sha-change',
+          channelToken: token1,
+          request: { target: 'config', method: 'GET' },
+        });
+        await flushMicrotasks();
+      });
+      expect(pendingFetchSignal?.aborted).toBe(false);
+
+      vi.advanceTimersByTime(3100);
+      let resolveGen3Manifest!: (res: PluginExtensionManifestFetchResult) => void;
+      listSpy.mockResolvedValueOnce({
+        pluginsEnabled: true,
+        pluginsDir: 'plugins',
+        plugins: [makeCatalogPlugin(3, shaB)],
+      } satisfies PluginListResponse);
+      manifestSpy.mockImplementationOnce(
+        () =>
+          new Promise<PluginExtensionManifestFetchResult>((resolve) => {
+            resolveGen3Manifest = resolve;
+          })
+      );
+      frame1.postMessage.mockClear();
+
+      await act(async () => {
+        dispatchFrameMessage(frame1.contentWindow, {
+          type: PLUGIN_REFRESH_BRIDGE_MESSAGE,
+          version: 1,
+          requestId: 'changed-sha-refresh',
+          observedGeneration: 2,
+          channelToken: token1,
+        });
+        await flushMicrotasks();
+      });
+
+      // Immediately unmounted during loading -> iframe1 unregistered and pending fetch aborted!
+      expect(renderer!.root.findAllByProps({ 'data-testid': 'drawer-loading' })).toHaveLength(1);
+      expect(isPluginHostBridgeRegistered(frame1.iframe)).toBe(false);
+      expect(pendingFetchSignal?.aborted).toBe(true);
+
+      await act(async () => {
+        resolveGen3Manifest({ status: 'ok', manifest: drawerManifest });
+        await flushMicrotasks();
+      });
+
+      // Stale frame1 never received a reply; fresh frame2 mounted with rotated channelToken
+      expect(frame1.postMessage).not.toHaveBeenCalled();
+      expect(createdFrames).toHaveLength(2);
+      const frame2 = createdFrames[1];
+      expect(frame2.iframe).not.toBe(frame1.iframe);
+      expect(isPluginHostBridgeRegistered(frame2.iframe)).toBe(true);
+
+      await act(async () => {
+        renderer!.root.findByType('iframe').props.onLoad();
+        await flushMicrotasks();
+      });
+
+      const remountedContextMsg = frame2.postMessage.mock.calls
+        .map(([msg]) => msg)
+        .find((msg) => msg?.type === PLUGIN_HOST_CONTEXT_MESSAGE && msg?.bridge);
+      expect(remountedContextMsg).toBeDefined();
+      const token2 = remountedContextMsg.channelToken as string;
+      expect(token2.length).toBeGreaterThanOrEqual(16);
+      expect(token2).not.toBe(token1);
+      expect(remountedContextMsg.bridge.runtimeGeneration).toBe(3);
+      expect(remountedContextMsg.bridge.artifactSha256).toBe(shaB);
+    } finally {
+      if (renderer) {
+        act(() => {
+          renderer?.unmount();
+        });
+        renderer = null;
+      }
+      listSpy.mockRestore();
+      manifestSpy.mockRestore();
+      usePluginCatalogStore.getState().reset();
+      useAuthStore.setState({
+        isAuthenticated: false,
+        apiBase: '',
+        managementKey: '',
+        connectionStatus: 'disconnected',
+        supportsPlugin: false,
+        sessionMode: '',
+      });
+    }
   });
 });

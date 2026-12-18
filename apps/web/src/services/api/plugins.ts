@@ -920,13 +920,16 @@ const readPluginConfigForNullPatchV8 = async (
 };
 
 export const pluginsApi = {
-  async list(requestScope?: ApiClientRequestScope): Promise<PluginListResponse> {
+  async list(
+    requestScope?: ApiClientRequestScope,
+    options?: { signal?: AbortSignal }
+  ): Promise<PluginListResponse> {
     const scope = resolveRequestScope(requestScope);
-    const data = await v8FirstGet(
-      '/plugins',
-      '/plugins',
-      scope ? createScopedApiRequestConfig(scope) : undefined
-    );
+    const baseConfig = scope ? createScopedApiRequestConfig(scope) : undefined;
+    const config = options?.signal
+      ? { ...(baseConfig ?? {}), signal: options.signal }
+      : baseConfig;
+    const data = await v8FirstGet('/plugins', '/plugins', config);
     return normalizePluginList(data);
   },
 

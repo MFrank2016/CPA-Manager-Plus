@@ -130,6 +130,7 @@ const authFileWriteContentSHA256Header = "X-CPAMP-Auth-File-Write-Content-SHA256
 const maxAuthFileMutationRequestBytes int64 = 10*1024*1024 + 64*1024
 const maxAuthFileMutationResponseBytes int64 = 1024 * 1024
 const maxPluginManagementOriginBodyBytes int64 = 256 << 10
+const maxV8PluginRouteBodyBytes int64 = 2 << 20
 const authFileOwnershipPersistenceTimeout = 5 * time.Second
 const pluginExtensionManifestTimeoutDefault = 3 * time.Second
 const maxPluginExtensionManifestResponseBytes int64 = 64 * 1024
@@ -595,7 +596,11 @@ func (s *Service) proxyWithResponseHook(w http.ResponseWriter, r *http.Request, 
 				}
 			}
 		} else {
-			bodyErr = rewritePluginManagementOriginBody(r, target)
+			bodyLimit := maxPluginManagementOriginBodyBytes
+			if r.URL != nil && IsCPAV8PluginRoutePath(r.URL.Path) {
+				bodyLimit = maxV8PluginRouteBodyBytes
+			}
+			bodyErr = rewritePluginManagementOriginBodyWithLimit(r, target, bodyLimit)
 		}
 		if bodyErr != nil {
 			closeUnreadProxyBody(w, r)
@@ -2451,8 +2456,15 @@ func trimPluginJSONWhitespaceAndBOM(raw []byte) []byte {
 }
 
 func rewritePluginManagementOriginBody(r *http.Request, target *url.URL) error {
+	return rewritePluginManagementOriginBodyWithLimit(r, target, maxPluginManagementOriginBodyBytes)
+}
+
+func rewritePluginManagementOriginBodyWithLimit(r *http.Request, target *url.URL, limitBytes int64) error {
 	if r == nil || target == nil || (r.URL != nil && IsCPAPluginResourcePath(r.URL.Path)) {
 		return nil
+	}
+	if limitBytes <= 0 {
+		limitBytes = maxPluginManagementOriginBodyBytes
 	}
 	if hasUnsupportedPluginContentEncoding(r.Header) {
 		return errUnsupportedPluginContentEncoding
@@ -2516,7 +2528,7 @@ func rewritePluginManagementOriginBody(r *http.Request, target *url.URL) error {
 			if foundNonWS {
 				break
 			}
-			if int64(len(peeked)) > maxPluginManagementOriginBodyBytes {
+			if int64(len(peeked)) > limitBytes {
 				return errPluginManagementBodyTooLarge
 			}
 			if eof {
@@ -2526,13 +2538,13 @@ func rewritePluginManagementOriginBody(r *http.Request, target *url.URL) error {
 				restoreRequestBody(r, peeked)
 				return nil
 			}
-			remaining := int(maxPluginManagementOriginBodyBytes) + 1 - len(peeked)
+			remaining := limitBytes + 1 - int64(len(peeked))
 			if remaining <= 0 {
 				return errPluginManagementBodyTooLarge
 			}
 			chunkSize := peekChunkSize
-			if remaining < chunkSize {
-				chunkSize = remaining
+			if remaining < int64(chunkSize) {
+				chunkSize = int(remaining)
 			}
 			buf := make([]byte, chunkSize)
 			n, err := r.Body.Read(buf)
@@ -2576,19 +2588,19 @@ func rewritePluginManagementOriginBody(r *http.Request, target *url.URL) error {
 			return nil
 		}
 
-		if r.ContentLength > maxPluginManagementOriginBodyBytes || int64(len(peeked)) > maxPluginManagementOriginBodyBytes {
+		if r.ContentLength > limitBytes || int64(len(peeked)) > limitBytes {
 			return errPluginManagementBodyTooLarge
 		}
 		if eof {
 			raw = peeked
 		} else {
-			remainingLimit := maxPluginManagementOriginBodyBytes + 1 - int64(len(peeked))
+			remainingLimit := limitBytes + 1 - int64(len(peeked))
 			rest, err := io.ReadAll(io.LimitReader(r.Body, remainingLimit))
 			if err != nil {
 				return err
 			}
 			raw = append(peeked, rest...)
-			if int64(len(raw)) > maxPluginManagementOriginBodyBytes {
+			if int64(len(raw)) > limitBytes {
 				return errPluginManagementBodyTooLarge
 			}
 		}
@@ -2596,15 +2608,15 @@ func rewritePluginManagementOriginBody(r *http.Request, target *url.URL) error {
 			return errClose
 		}
 	} else {
-		if r.ContentLength > maxPluginManagementOriginBodyBytes {
+		if r.ContentLength > limitBytes {
 			return errPluginManagementBodyTooLarge
 		}
 		var err error
-		raw, err = io.ReadAll(io.LimitReader(r.Body, maxPluginManagementOriginBodyBytes+1))
+		raw, err = io.ReadAll(io.LimitReader(r.Body, limitBytes+1))
 		if err != nil {
 			return err
 		}
-		if int64(len(raw)) > maxPluginManagementOriginBodyBytes {
+		if int64(len(raw)) > limitBytes {
 			return errPluginManagementBodyTooLarge
 		}
 		if errClose := r.Body.Close(); errClose != nil {

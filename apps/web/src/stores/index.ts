@@ -39,6 +39,7 @@ export {
 } from './usePluginCatalogStore';
 export type {
   AccountDetailPluginTab,
+  PluginCatalogRefreshOutcome,
   PluginCatalogSelectorState,
   PluginCatalogState,
   PluginManifestLoadState,

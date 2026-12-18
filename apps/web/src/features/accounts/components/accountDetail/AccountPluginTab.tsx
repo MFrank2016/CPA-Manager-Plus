@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/Button';
 import { EmptyState } from '@/components/ui/EmptyState';
@@ -10,9 +10,23 @@ import {
   type PluginHostStyleBridge,
   type PluginHostStyleOptions,
 } from '@/features/plugins/pluginHostStyle';
+import {
+  executePluginHostBridgeRequest,
+  getLivePluginHostBridgeContextForWindow,
+  isPluginHostBridgeRegistered,
+  registerPluginHostBridge,
+  resolvePluginHostBridgeSnapshot,
+  unregisterPluginHostBridge,
+  type PluginHostBridgeRequest,
+} from '@/features/plugins/pluginHostBridgeRegistry';
 import type { DetailTab } from '@/features/accounts/model/accountsPagePresentation';
 import type { AccountRow } from '@/features/accounts/model/accountRows';
-import { useThemeStore, useVisualEffectsStore } from '@/stores';
+import {
+  useAuthStore,
+  usePluginCatalogStore,
+  useThemeStore,
+  useVisualEffectsStore,
+} from '@/stores';
 import type { AccountDetailPluginTab } from '@/stores/usePluginCatalogStore';
 import { sanitizePlainPluginText } from '@/utils/plainHtmlEntities';
 import { isOwnedPluginDocumentPath, resolveOwnedPluginDocumentURL } from '@/utils/pluginAssets';
@@ -132,9 +146,25 @@ export function AccountPluginTab({
   const { t, i18n } = useTranslation();
   const resolvedTheme = useThemeStore((state) => state.resolvedTheme);
   const visualEffectsMode = useVisualEffectsStore((state) => state.mode);
+  const authSessionMode = useAuthStore((state) => state.sessionMode);
+  const authApiBase = useAuthStore((state) => state.apiBase);
+  const authConnectionStatus = useAuthStore((state) => state.connectionStatus);
+  const authSupportsPlugin = useAuthStore((state) => state.supportsPlugin);
+  const catalogPluginsEnabled = usePluginCatalogStore((state) => state.pluginsEnabled);
+  const catalogStatus = usePluginCatalogStore((state) => state.status);
+  const liveCatalogPlugin = usePluginCatalogStore((state) =>
+    Array.isArray(state.plugins) ? state.plugins.find((entry) => entry.id === tab.pluginId) : undefined
+  );
+  const refreshCatalogCoalesced = usePluginCatalogStore((state) => state.refreshCatalogCoalesced);
 
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const bridgeRef = useRef<PluginHostStyleBridge | null>(null);
+  const bridgeRegistrationRef = useRef<{
+    iframe: HTMLIFrameElement;
+    epoch: number;
+    pluginId: string;
+    apiBase: string;
+  } | null>(null);
   const resizeObserverRef = useRef<ResizeObserver | null>(null);
   const resizeTimerRef = useRef<number | null>(null);
   const resizeRafRef = useRef<number | null>(null);
@@ -197,6 +227,19 @@ export function AccountPluginTab({
     ? currentDetectedUi.active
     : tab.manifest.ui?.nativeKit === true;
 
+  const effectiveApiBase = authApiBase || apiBase;
+  const activePlugin =
+    liveCatalogPlugin && liveCatalogPlugin.effectiveEnabled && liveCatalogPlugin.fused !== true
+      ? liveCatalogPlugin
+      : null;
+  const bridgeEligible =
+    authConnectionStatus === 'connected' &&
+    authSupportsPlugin === true &&
+    catalogPluginsEnabled === true &&
+    catalogStatus !== 'revoked' &&
+    Boolean(iframeSrc) &&
+    !currentError &&
+    Boolean(activePlugin);
   const activeLocale = i18n.resolvedLanguage || i18n.language || 'en';
   const activeDir = useMemo(() => {
     if (typeof document !== 'undefined' && document.documentElement?.dir) {
@@ -235,27 +278,166 @@ export function AccountPluginTab({
 
   const manifestNativeKit = tab.manifest.ui?.nativeKit;
   const manifestShell = tab.manifest.ui?.shell;
+  const ensureIframeRegistered = useCallback(
+    (node: HTMLIFrameElement | null) => {
+      if (!node || !bridgeEligible) {
+        const currentReg = bridgeRegistrationRef.current;
+        if (currentReg) {
+          unregisterPluginHostBridge(currentReg.iframe, currentReg.epoch);
+          bridgeRegistrationRef.current = null;
+        }
+        return null;
+      }
+
+      const currentReg = bridgeRegistrationRef.current;
+      if (
+        currentReg &&
+        currentReg.iframe === node &&
+        currentReg.pluginId === tab.pluginId &&
+        currentReg.apiBase === effectiveApiBase &&
+        isPluginHostBridgeRegistered(node, currentReg.epoch)
+      ) {
+        return currentReg;
+      }
+
+      if (currentReg) {
+        unregisterPluginHostBridge(currentReg.iframe, currentReg.epoch);
+        bridgeRegistrationRef.current = null;
+      }
+
+      const epoch = registerPluginHostBridge(node, {
+        pluginId: tab.pluginId,
+        apiBase: effectiveApiBase,
+      });
+      if (epoch === null) {
+        return null;
+      }
+      const nextReg = { iframe: node, epoch, pluginId: tab.pluginId, apiBase: effectiveApiBase };
+      bridgeRegistrationRef.current = nextReg;
+      return nextReg;
+    },
+    [bridgeEligible, effectiveApiBase, tab.pluginId]
+  );
+
+  const handleIframeRef = useCallback(
+    (node: HTMLIFrameElement | null) => {
+      const previous = iframeRef.current;
+      iframeRef.current = node;
+      if (!node) {
+        bridgeRef.current?.disconnect();
+        bridgeRef.current = null;
+        const currentReg = bridgeRegistrationRef.current;
+        if (currentReg && (!previous || currentReg.iframe === previous)) {
+          unregisterPluginHostBridge(currentReg.iframe, currentReg.epoch);
+          bridgeRegistrationRef.current = null;
+        }
+        return;
+      }
+      if (previous && previous !== node) {
+        bridgeRef.current?.disconnect();
+        bridgeRef.current = null;
+      }
+      ensureIframeRegistered(node);
+    },
+    [ensureIframeRegistered]
+  );
+
+  useLayoutEffect(() => {
+    const iframe = iframeRef.current;
+    if (!iframe || !bridgeEligible) {
+      const currentReg = bridgeRegistrationRef.current;
+      if (currentReg) {
+        unregisterPluginHostBridge(currentReg.iframe, currentReg.epoch);
+        bridgeRegistrationRef.current = null;
+      }
+      return;
+    }
+    const activeReg = ensureIframeRegistered(iframe);
+    return () => {
+      if (!activeReg) return;
+      unregisterPluginHostBridge(activeReg.iframe, activeReg.epoch);
+      if (
+        bridgeRegistrationRef.current &&
+        bridgeRegistrationRef.current.iframe === activeReg.iframe &&
+        bridgeRegistrationRef.current.epoch === activeReg.epoch
+      ) {
+        bridgeRegistrationRef.current = null;
+      }
+    };
+  }, [bridgeEligible, ensureIframeRegistered, instanceKey]);
+
+  const handleRefreshBridge = useCallback(
+    async (_detail: { observedGeneration?: number }, targetWin: Window) => {
+      if (typeof refreshCatalogCoalesced !== 'function') {
+        return { outcome: 'unavailable' as const, bridge: null };
+      }
+      const outcome = await refreshCatalogCoalesced();
+      if (outcome !== 'ok') {
+        return {
+          outcome,
+          ...(outcome === 'revoked' || outcome === 'unavailable' ? { bridge: null } : {}),
+        };
+      }
+      return {
+        outcome,
+        bridge: getLivePluginHostBridgeContextForWindow(targetWin),
+      };
+    },
+    [refreshCatalogCoalesced]
+  );
+
+  const handlePluginRequest = useCallback(
+    (request: PluginHostBridgeRequest, targetWin: Window) =>
+      executePluginHostBridgeRequest(targetWin, request),
+    []
+  );
+
   const buildBridgeOptions = useCallback(
-    (activeToken: string): PluginHostStyleOptions => ({
-      theme: resolvedTheme,
-      locale: activeLocale,
-      dir: activeDir,
-      visualEffects: visualEffectsMode,
-      surface: 'drawer-tab',
-      shell: manifestShell,
-      nativeKit: manifestNativeKit,
-      plugin: { id: tab.pluginId, tabId: tab.tabId },
-      account: accountContext,
-      channelToken: activeToken,
-      isAllowedDocument: (el) => isOwnedIframePathname(tab.pluginId, readIframePathname(el)),
-      onNativeUiDetected: (active, shell) => {
-        setDetectedUiState({ key: instanceKey, active, shell });
-      },
-    }),
+    (activeToken: string): PluginHostStyleOptions => {
+      const bridge =
+        bridgeEligible && activePlugin
+          ? resolvePluginHostBridgeSnapshot(iframeRef.current, {
+              pluginId: tab.pluginId,
+              plugin: activePlugin,
+              apiBase: effectiveApiBase,
+              sessionMode: authSessionMode,
+            })
+          : null;
+      return {
+        theme: resolvedTheme,
+        locale: activeLocale,
+        dir: activeDir,
+        visualEffects: visualEffectsMode,
+        surface: 'drawer-tab',
+        shell: manifestShell,
+        nativeKit: manifestNativeKit,
+        plugin: { id: tab.pluginId, tabId: tab.tabId },
+        account: accountContext,
+        channelToken: activeToken,
+        bridge,
+        onRefreshBridge: handleRefreshBridge,
+        onPluginRequest: handlePluginRequest,
+        isRevoked: () =>
+          typeof usePluginCatalogStore?.getState === 'function'
+            ? usePluginCatalogStore.getState().status === 'revoked'
+            : catalogStatus === 'revoked',
+        isAllowedDocument: (el) => isOwnedIframePathname(tab.pluginId, readIframePathname(el)),
+        onNativeUiDetected: (active, shell) => {
+          setDetectedUiState({ key: instanceKey, active, shell });
+        },
+      };
+    },
     [
       accountContext,
       activeDir,
       activeLocale,
+      activePlugin,
+      authSessionMode,
+      bridgeEligible,
+      catalogStatus,
+      effectiveApiBase,
+      handlePluginRequest,
+      handleRefreshBridge,
       instanceKey,
       manifestNativeKit,
       manifestShell,
@@ -428,7 +610,7 @@ export function AccountPluginTab({
     setLoadState({ key: instanceKey, loading: false, error: true });
   }, [disconnectResizeObserver, instanceKey]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     loadedOwnedDocRef.current = false;
     lastActionAtRef.current = {};
     disconnectResizeObserver();
@@ -449,7 +631,7 @@ export function AccountPluginTab({
     }
     syncBridge();
   }, [channelToken, disconnectResizeObserver, iframeSrc, syncBridge]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     return () => {
       disconnectResizeObserver();
       bridgeRef.current?.disconnect();
@@ -624,7 +806,7 @@ export function AccountPluginTab({
       ) : null}
       <iframe
         key={instanceKey}
-        ref={iframeRef}
+        ref={handleIframeRef}
         className={[styles.frame, nativeUiActive ? styles.frameNativeTransparent : '']
           .filter(Boolean)
           .join(' ')}

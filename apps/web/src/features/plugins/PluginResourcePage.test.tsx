@@ -30,6 +30,7 @@ if (typeof globalThis.window === 'undefined') {
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
   true;
 
+import { StrictMode } from 'react';
 import type * as ReactRouterDomModule from 'react-router-dom';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
@@ -38,6 +39,10 @@ import i18n from '@/i18n';
 import type { PluginExtensionManifest, PluginListEntry, VisualEffectsMode } from '@/types';
 import type * as PluginHostStyleModule from './pluginHostStyle';
 import type { PluginHostStyleOptions } from './pluginHostStyle';
+import {
+  __resetPluginHostBridgeRegistryForTests,
+  isPluginHostBridgeRegistered,
+} from './pluginHostBridgeRegistry';
 import { PluginResourcePage } from './PluginResourcePage';
 
 const mocks = vi.hoisted(() => ({
@@ -46,6 +51,7 @@ const mocks = vi.hoisted(() => ({
     apiBase: 'http://localhost:5173/panel/api/v2/cpamp',
     managementKey: 'admin-key',
     supportsPlugin: true,
+    sessionMode: 'manager_embedded' as 'manager_embedded' | 'external_panel' | '',
   },
   themeState: {
     resolvedTheme: 'light' as 'light' | 'dark',
@@ -54,6 +60,7 @@ const mocks = vi.hoisted(() => ({
     mode: 'full' as VisualEffectsMode,
   },
   catalogState: {
+    status: 'loaded' as 'idle' | 'loading' | 'loaded' | 'error' | 'revoked',
     pluginsEnabled: true,
     plugins: [] as PluginListEntry[],
     manifestsByPluginId: {} as Record<string, PluginExtensionManifest | null>,
@@ -61,16 +68,21 @@ const mocks = vi.hoisted(() => ({
     loaded: true,
     error: '',
     ensureLoaded: vi.fn(async () => {}),
+    refreshCatalogCoalesced: vi.fn(
+      async (): Promise<'ok' | 'revoked' | 'unavailable' | 'failed' | 'superseded'> => 'ok'
+    ),
   },
   iframePathname: '' as string | Error,
   bridgeRefresh: vi.fn(() => true),
   bridgeDisconnect: vi.fn(),
   createBridge: vi.fn(),
   navigate: vi.fn(),
+  realUseNavigate: null as (() => (to: string) => void) | null,
 }));
 
 vi.mock('react-router-dom', async (importOriginal) => {
   const actual = await importOriginal<typeof ReactRouterDomModule>();
+  mocks.realUseNavigate = actual.useNavigate as unknown as () => (to: string) => void;
   return {
     ...actual,
     useNavigate: () => mocks.navigate,
@@ -148,9 +160,11 @@ describe('PluginResourcePage CPAMC compatibility & native host integration', () 
     mocks.authState.apiBase = 'http://localhost:5173/panel/api/v2/cpamp';
     mocks.authState.managementKey = 'admin-key';
     mocks.authState.supportsPlugin = true;
+    mocks.authState.sessionMode = 'manager_embedded';
     mocks.themeState.resolvedTheme = 'light';
     mocks.visualEffectsState.mode = 'full';
 
+    mocks.catalogState.status = 'loaded';
     mocks.catalogState.pluginsEnabled = true;
     mocks.catalogState.plugins = [];
     mocks.catalogState.manifestsByPluginId = {};
@@ -159,6 +173,9 @@ describe('PluginResourcePage CPAMC compatibility & native host integration', () 
     mocks.catalogState.error = '';
     mocks.catalogState.ensureLoaded.mockReset();
     mocks.catalogState.ensureLoaded.mockResolvedValue(undefined);
+    mocks.catalogState.refreshCatalogCoalesced.mockReset();
+    mocks.catalogState.refreshCatalogCoalesced.mockResolvedValue('ok');
+    __resetPluginHostBridgeRegistryForTests();
     mocks.navigate.mockReset();
 
     mocks.iframePathname = '';
@@ -190,6 +207,7 @@ describe('PluginResourcePage CPAMC compatibility & native host integration', () 
       });
       renderer = null;
     }
+    __resetPluginHostBridgeRegistryForTests();
     vi.unstubAllGlobals();
   });
 
@@ -593,5 +611,139 @@ describe('PluginResourcePage CPAMC compatibility & native host integration', () 
     expect(String(view.root.findByType('iframe').props.className)).not.toContain(
       'frameNativeTransparent'
     );
+  });
+
+  it('registers iframe synchronously, updates bridge in place on generation change, survives StrictMode, and isolates Plugin A to B transitions', async () => {
+    const mountedIframes: HTMLIFrameElement[] = [];
+    const sha1 = '1'.repeat(64);
+    const sha2 = '2'.repeat(64);
+    mocks.catalogState.plugins = [
+      createPluginEntry({
+        id: 'plugin-a',
+        runtimeGeneration: 1,
+        artifactSha256: sha1,
+        managementRoutes: [{ method: 'GET', path: '/v0/management/plugins/plugin-a/state' }],
+        menus: [{ menu: 'Plugin A', path: '/v0/resource/plugins/plugin-a/index.html', description: '' }],
+      }),
+      createPluginEntry({
+        id: 'plugin-b',
+        runtimeGeneration: 5,
+        artifactSha256: sha2,
+        managementRoutes: [{ method: 'POST', path: '/v0/management/plugins/plugin-b/run' }],
+        menus: [{ menu: 'Plugin B', path: '/v0/resource/plugins/plugin-b/index.html', description: '' }],
+      }),
+    ];
+    mocks.iframePathname = '/v0/resource/plugins/plugin-a/index.html';
+
+    const makeMockIframe = () => {
+      const frame = {
+        isConnected: true,
+        contentWindow: {
+          location: {
+            origin: 'http://localhost:5173',
+            get pathname() {
+              if (mocks.iframePathname instanceof Error) throw mocks.iframePathname;
+              return mocks.iframePathname;
+            },
+          },
+        },
+      } as unknown as HTMLIFrameElement;
+      mountedIframes.push(frame);
+      return frame;
+    };
+
+    let driveNavigate: ((to: string) => void) | null = null;
+    function RouteDriver() {
+      driveNavigate = mocks.realUseNavigate ? mocks.realUseNavigate() : null;
+      return null;
+    }
+
+    await act(async () => {
+      renderer = create(
+        <StrictMode>
+          <MemoryRouter initialEntries={['/plugin-pages/plugin-a/0']}>
+            <RouteDriver />
+            <Routes>
+              <Route path="/plugin-pages/:pluginId/:menuIndex" element={<PluginResourcePage />} />
+            </Routes>
+          </MemoryRouter>
+        </StrictMode>,
+        {
+          createNodeMock: (el) => (el.type === 'iframe' ? makeMockIframe() : null),
+        }
+      );
+      await flushPromises();
+    });
+
+    const iframeA = mountedIframes[mountedIframes.length - 1];
+    expect(isPluginHostBridgeRegistered(iframeA)).toBe(true);
+    expect(lastBridgeOptions?.bridge).toMatchObject({
+      version: 1,
+      mode: 'full-web',
+      pluginId: 'plugin-a',
+      runtimeGeneration: 1,
+      artifactSha256: sha1,
+      managementBase: '/panel/api/v2/cpamp/v8/management',
+      pluginRouteBase: '/panel/api/v2/cpamp/v8/management/plugin-routes/plugin-a',
+    });
+    const initialRev = lastBridgeOptions?.bridge?.bridgeRevision ?? 0;
+
+    // Metadata update (runtimeGeneration 1 -> 2) on same iframeSrc updates bridge in place without remounting
+    mocks.catalogState.plugins = [
+      createPluginEntry({
+        id: 'plugin-a',
+        runtimeGeneration: 2,
+        artifactSha256: sha2,
+        managementRoutes: [{ method: 'GET', path: '/v0/management/plugins/plugin-a/state' }],
+        menus: [{ menu: 'Plugin A', path: '/v0/resource/plugins/plugin-a/index.html', description: '' }],
+      }),
+      mocks.catalogState.plugins[1],
+    ];
+    await act(async () => {
+      renderer!.update(
+        <StrictMode>
+          <MemoryRouter initialEntries={['/plugin-pages/plugin-a/0']}>
+            <RouteDriver />
+            <Routes>
+              <Route path="/plugin-pages/:pluginId/:menuIndex" element={<PluginResourcePage />} />
+            </Routes>
+          </MemoryRouter>
+        </StrictMode>
+      );
+      await flushPromises();
+    });
+    expect(isPluginHostBridgeRegistered(iframeA)).toBe(true);
+    expect(lastBridgeOptions?.bridge?.runtimeGeneration).toBe(2);
+    expect(lastBridgeOptions?.bridge?.artifactSha256).toBe(sha2);
+    expect(lastBridgeOptions?.bridge?.bridgeRevision).toBeGreaterThan(initialRev);
+
+    // onRefreshBridge delegates to refreshCatalogCoalesced using the verified sender window
+    await lastBridgeOptions?.onRefreshBridge?.({ observedGeneration: 1 }, iframeA.contentWindow!);
+    expect(mocks.catalogState.refreshCatalogCoalesced).toHaveBeenCalledTimes(1);
+
+    // Switch Plugin A -> Plugin B inside the SAME MemoryRouter instance (no key remount!)
+    mocks.bridgeDisconnect.mockClear();
+    mocks.iframePathname = '/v0/resource/plugins/plugin-b/index.html';
+    expect(driveNavigate).not.toBeNull();
+    await act(async () => {
+      driveNavigate!('/plugin-pages/plugin-b/0');
+      await flushPromises();
+    });
+    const iframeB = mountedIframes[mountedIframes.length - 1];
+    expect(iframeB).not.toBe(iframeA);
+    expect(mocks.bridgeDisconnect).toHaveBeenCalled();
+    expect(isPluginHostBridgeRegistered(iframeA)).toBe(false);
+    expect(isPluginHostBridgeRegistered(iframeB)).toBe(true);
+    expect(lastBridgeOptions?.bridge?.pluginId).toBe('plugin-b');
+    expect(lastBridgeOptions?.bridge?.runtimeGeneration).toBe(5);
+
+    // Unmount cleanly disconnects style bridge and unregisters Plugin B
+    mocks.bridgeDisconnect.mockClear();
+    act(() => {
+      renderer?.unmount();
+    });
+    renderer = null;
+    expect(mocks.bridgeDisconnect).toHaveBeenCalled();
+    expect(isPluginHostBridgeRegistered(iframeB)).toBe(false);
   });
 });
