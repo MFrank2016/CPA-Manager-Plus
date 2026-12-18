@@ -69,6 +69,15 @@ type AuthFileModelApiItem = {
   type?: string;
   owned_by?: string;
 };
+export type AuthFileModelAliasEntry = {
+  name: string;
+  alias?: string;
+  'display-name'?: string;
+  fork?: boolean;
+  'force-mapping'?: boolean;
+  openapi?: boolean;
+};
+
 export type AuthFileFieldsPatch = {
   expired?: string;
   last_refresh?: string;
@@ -91,6 +100,9 @@ export type AuthFileFieldsPatch = {
   'excluded-models'?: string[] | null;
   excluded_models?: string[] | null;
   excludedModels?: null;
+  model_aliases?: AuthFileModelAliasEntry[] | null;
+  'model-aliases'?: AuthFileModelAliasEntry[] | null;
+  models?: unknown[] | null;
   disable_cooling?: boolean | null;
   disableCooling?: null;
   'disable-cooling'?: null;
@@ -114,6 +126,7 @@ export type AuthFileFieldsPatch = {
   toolPrefixDisabled?: null;
 };
 export type AuthFilePatchAuthIndex = string | number;
+type AuthFileRawMutationOptions = { v8Only?: boolean };
 type AuthFileBatchFailure = { name: string; error: string };
 type AuthFileBatchUploadResponse = {
   status?: string;
@@ -283,7 +296,8 @@ const readUploadErrorMessage = (err: unknown): string => {
 const uploadSingleAuthFile = async (
   file: File,
   headers: Record<string, string> = {},
-  requestScope?: AuthFilesApiRequestScope
+  requestScope?: AuthFilesApiRequestScope,
+  options?: AuthFileRawMutationOptions
 ): Promise<AuthFileBatchUploadResult> => {
   const formData = new FormData();
   formData.append('file', file, file.name);
@@ -296,12 +310,18 @@ const uploadSingleAuthFile = async (
     : Object.keys(headers).length > 0
       ? { headers }
       : undefined;
-  const payload = await v8FirstPostForm<AuthFileBatchUploadResponse>(
-    '/credentials',
-    '/auth-files',
-    formData,
-    requestConfig
-  );
+  const payload = options?.v8Only
+    ? await apiClient.postForm<AuthFileBatchUploadResponse>(
+        '/credentials',
+        formData,
+        withV8RequestConfig(requestConfig)
+      )
+    : await v8FirstPostForm<AuthFileBatchUploadResponse>(
+        '/credentials',
+        '/auth-files',
+        formData,
+        requestConfig
+      );
   return normalizeBatchUploadResponse(payload, [file.name]);
 };
 
@@ -796,6 +816,71 @@ export const applyAuthFileFieldsPatchToRecord = (
   }
   if (fields.excludedModels === null) delete next.excludedModels;
 
+  const modelAliasesPatch =
+    fields.model_aliases !== undefined ? fields.model_aliases : fields['model-aliases'];
+  if (modelAliasesPatch !== undefined) {
+    if (modelAliasesPatch === null) {
+      delete next.model_aliases;
+      delete next['model-aliases'];
+      delete next.modelAliases;
+    } else if (fields.model_aliases !== undefined) {
+      const aliases = modelAliasesPatch
+        .map((entry) => {
+          const rawEntry = entry as unknown as Record<string, unknown>;
+          const name = String(entry.name ?? '').trim();
+          const alias = String(entry.alias ?? '').trim();
+          const openapi =
+            typeof entry.openapi === 'boolean' ? entry.openapi : undefined;
+          if (!name) return null;
+          const isEditableAlias = Boolean(alias && name.toLowerCase() !== alias.toLowerCase());
+          if (!isEditableAlias) {
+            // Preserve non-alias Vertex openapi rules with all custom fields intact.
+            if (openapi === undefined) return null;
+            return { ...rawEntry, name } as AuthFileModelAliasEntry;
+          }
+          const displayName = String(entry['display-name'] ?? '').trim();
+          const normalized: Record<string, unknown> = { ...rawEntry, name, alias };
+          if (displayName) {
+            normalized['display-name'] = displayName;
+          } else {
+            delete normalized['display-name'];
+          }
+          if (entry.fork === true) {
+            normalized.fork = true;
+          } else {
+            delete normalized.fork;
+          }
+          if (entry['force-mapping'] === true) {
+            normalized['force-mapping'] = true;
+          } else {
+            delete normalized['force-mapping'];
+          }
+          if (openapi !== undefined) {
+            normalized.openapi = openapi;
+          } else {
+            delete normalized.openapi;
+          }
+          return normalized as AuthFileModelAliasEntry;
+        })
+        .filter((entry): entry is AuthFileModelAliasEntry => entry !== null);
+      if (aliases.length > 0) {
+        next.model_aliases = aliases;
+      } else {
+        delete next.model_aliases;
+      }
+      delete next['model-aliases'];
+      delete next.modelAliases;
+    } else {
+      next['model-aliases'] = modelAliasesPatch;
+      delete next.modelAliases;
+    }
+  }
+  if (fields.models === null) {
+    delete next.models;
+  } else if (Array.isArray(fields.models)) {
+    next.models = fields.models;
+  }
+
   if (fields.disable_cooling !== undefined) {
     if (fields.disable_cooling === null) {
       delete next.disable_cooling;
@@ -1012,10 +1097,11 @@ const saveAuthFileText = async (
   name: string,
   text: string,
   headers: Record<string, string> = {},
-  requestScope?: AuthFilesApiRequestScope
+  requestScope?: AuthFilesApiRequestScope,
+  options?: AuthFileRawMutationOptions
 ) => {
   const file = new File([text], name, { type: 'application/json' });
-  const result = await uploadSingleAuthFile(file, headers, requestScope);
+  const result = await uploadSingleAuthFile(file, headers, requestScope, options);
   const normalizedStatus = result.status.trim().toLowerCase();
   const hasExplicitFailureStatus =
     normalizedStatus === 'error' || normalizedStatus === 'failed' || normalizedStatus === 'partial';
@@ -1213,7 +1299,7 @@ const buildAuthFileStatusPayload = (
 const readAuthFilesEndpoint = async (
   requestScope?: AuthFilesApiRequestScope,
   params?: Record<string, string>,
-  options?: { v8Only?: boolean }
+  options?: AuthFileRawMutationOptions
 ): Promise<unknown> => {
   const v8Config: ScopedApiRequestConfig = {
     ...(requestScope
@@ -1243,22 +1329,23 @@ const readAuthFilesEndpoint = async (
 };
 
 export const authFilesApi = {
-  list: async (
+  list: async (requestScope?: AuthFilesApiRequestScope, options?: AuthFileRawMutationOptions) => {
+    const response = await readAuthFilesEndpoint(requestScope, undefined, options);
+    return dedupeAuthFilesResponse(response, AUTH_FILES_INVALID_LIST_RESPONSE_ERROR);
+  },
+
+  listStrict: async (
     requestScope?: AuthFilesApiRequestScope,
-    options?: { v8Only?: boolean }
+    options?: AuthFileRawMutationOptions
   ) => {
     const response = await readAuthFilesEndpoint(requestScope, undefined, options);
     return dedupeAuthFilesResponse(response, AUTH_FILES_INVALID_LIST_RESPONSE_ERROR);
   },
 
-  listStrict: async (requestScope?: AuthFilesApiRequestScope) => {
-    const response = await readAuthFilesEndpoint(requestScope);
-    return dedupeAuthFilesResponse(response, AUTH_FILES_INVALID_LIST_RESPONSE_ERROR);
-  },
-
   lookup: async (
     target: AuthFileLookupTarget,
-    requestScope?: AuthFilesApiRequestScope
+    requestScope?: AuthFilesApiRequestScope,
+    options?: AuthFileRawMutationOptions
   ): Promise<AuthFileItem[]> => {
     const name = String(target.name ?? '').trim();
     if (!name) return [];
@@ -1270,7 +1357,7 @@ export const authFilesApi = {
       name,
       ...(authIndex ? { auth_index: authIndex } : {}),
     };
-    const response = await readAuthFilesEndpoint(requestScope, params);
+    const response = await readAuthFilesEndpoint(requestScope, params, options);
     const normalized = dedupeAuthFilesResponse(response, AUTH_FILES_INVALID_LOOKUP_RESPONSE_ERROR);
     // Older CPA builds may ignore lookup parameters. Always filter the response
     // locally so a caller cannot mistake a full inventory for a scoped result.
@@ -1279,7 +1366,6 @@ export const authFilesApi = {
       ...(authIndex ? { authIndex } : {}),
     });
   },
-
   setStatus: (
     target: AuthFileStatusTarget,
     disabled: boolean,
@@ -1429,7 +1515,8 @@ export const authFilesApi = {
     targets: AuthFileStatusTarget[],
     sourceIdentities: AuthFileStatusTarget[],
     fields: AuthFileFieldsPatch,
-    requestScope?: AuthFilesApiRequestScope
+    requestScope?: AuthFilesApiRequestScope,
+    options?: AuthFileRawMutationOptions
   ) => {
     const authIndexes = targets
       .map((target) => target.authIndex)
@@ -1437,7 +1524,7 @@ export const authFilesApi = {
         (authIndex): authIndex is AuthFilePatchAuthIndex =>
           authIndex !== undefined && authIndex !== null && String(authIndex).trim() !== ''
       );
-    const rawText = await authFilesApi.downloadText(name, requestScope);
+    const rawText = await authFilesApi.downloadText(name, requestScope, options);
     const value = parseAuthFileJsonValue(rawText);
     if (!Array.isArray(value) && sourceIdentities.length !== 1) {
       throw new Error('Auth file patch target changed');
@@ -1454,7 +1541,8 @@ export const authFilesApi = {
         ...buildAuthFileIdentityHeaders(AUTH_FILE_WRITE_IDENTITIES_HEADER, sourceIdentities),
         [AUTH_FILE_WRITE_CONTENT_SHA256_HEADER]: sha256RawTextHex(rawText),
       },
-      requestScope
+      requestScope,
+      options
     );
   },
 
@@ -1556,17 +1644,27 @@ export const authFilesApi = {
     }
   },
 
-  downloadText: async (name: string, requestScope?: AuthFilesApiRequestScope): Promise<string> => {
+  downloadText: async (
+    name: string,
+    requestScope?: AuthFilesApiRequestScope,
+    options?: AuthFileRawMutationOptions
+  ): Promise<string> => {
     const encodedName = encodeURIComponent(name);
     const scopedRequestConfig = requestScope ? createScopedApiRequestConfig(requestScope) : {};
-    const response = await v8FirstGetRaw(
-      `/credentials/download?name=${encodedName}`,
-      `/auth-files/download?name=${encodedName}`,
-      {
-        ...scopedRequestConfig,
-        responseType: 'blob',
-      }
-    );
+    const requestConfig = {
+      ...scopedRequestConfig,
+      responseType: 'blob' as const,
+    };
+    const response = options?.v8Only
+      ? await apiClient.getRaw(
+          `/credentials/download?name=${encodedName}`,
+          withV8RequestConfig(requestConfig)
+        )
+      : await v8FirstGetRaw(
+          `/credentials/download?name=${encodedName}`,
+          `/auth-files/download?name=${encodedName}`,
+          requestConfig
+        );
     const blob = response.data as Blob;
     return blob.text();
   },

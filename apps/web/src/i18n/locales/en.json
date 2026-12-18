@@ -1896,6 +1896,20 @@
     "connectivity_diag_endpoint_type": "Target: {{type}}"
   },
   "accounts": {
+    "config_model_aliases_hint": "Per-credential model aliases. Each alias must be unique within this credential; use Remove to delete a row. Completely empty rows are ignored.",
+    "config_model_aliases_empty": "No model aliases configured.",
+    "config_model_alias_add": "Add alias",
+    "config_model_alias_name_label": "Model name",
+    "config_model_alias_name_placeholder": "e.g. gpt-5-codex",
+    "config_model_alias_alias_label": "Alias",
+    "config_model_alias_alias_placeholder": "e.g. gpt-5",
+    "config_model_alias_display_name_label": "Display name",
+    "config_model_alias_display_name_placeholder": "Optional",
+    "config_model_alias_fork_label": "Keep original model in /v1/models",
+    "config_model_alias_force_mapping_label": "Rewrite response model field to alias",
+    "config_error_model_alias_incomplete": "Each model alias row needs both a model name and an alias.",
+    "config_error_model_alias_identity": "A model alias cannot be identical to its model name.",
+    "config_error_model_alias_duplicate_alias": "Aliases must be unique within a credential.",
     "title": "Credential Management",
     "subtitle": "Manage login credentials, availability, remaining allowance, and inspection results in one place.",
     "tabs_label": "Credential management views",
@@ -2632,6 +2646,8 @@
     "reauth_select_oauth_entry": "Multiple OAuth login entries exist for this provider; please choose one on the OAuth page"
   },
   "auth_files": {
+    "model_aliases_label": "Model aliases",
+    "model_alias_remove": "Remove",
     "upload_button": "Upload File",
     "paste_button": "Paste JSON",
     "paste_title": "Paste Auth JSON",

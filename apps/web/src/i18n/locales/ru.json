@@ -1902,6 +1902,20 @@
     "connectivity_diag_endpoint_type": "Шлюз: {{type}}"
   },
   "accounts": {
+    "config_model_aliases_hint": "Псевдонимы моделей для этого учётного данных; псевдонимы должны быть уникальны. Используйте кнопку «Удалить», чтобы удалить строку; полностью пустые строки игнорируются.",
+    "config_model_aliases_empty": "Псевдонимы моделей не заданы.",
+    "config_model_alias_add": "Добавить псевдоним",
+    "config_model_alias_name_label": "Имя модели",
+    "config_model_alias_name_placeholder": "например gpt-5-codex",
+    "config_model_alias_alias_label": "Псевдоним",
+    "config_model_alias_alias_placeholder": "например gpt-5",
+    "config_model_alias_display_name_label": "Отображаемое имя",
+    "config_model_alias_display_name_placeholder": "Необязательно",
+    "config_model_alias_fork_label": "Оставлять исходную модель в /v1/models",
+    "config_model_alias_force_mapping_label": "Заменять поле model в ответе на псевдоним",
+    "config_error_model_alias_incomplete": "В каждой строке псевдонима должны быть указаны имя модели и псевдоним.",
+    "config_error_model_alias_identity": "Псевдоним не может совпадать с именем модели.",
+    "config_error_model_alias_duplicate_alias": "Псевдонимы должны быть уникальными в рамках учётного данных.",
     "title": "Управление учётными данными",
     "subtitle": "Управляйте учётными данными для входа, доступностью, остатком квоты и результатами проверок в одном месте.",
     "tabs_label": "Представления управления учётными данными",
@@ -2638,6 +2652,8 @@
     "reauth_select_oauth_entry": "Для этого провайдера доступно несколько вариантов OAuth входа — выберите нужный на странице OAuth"
   },
   "auth_files": {
+    "model_aliases_label": "Псевдонимы моделей",
+    "model_alias_remove": "Удалить",
     "upload_button": "Загрузить файл",
     "paste_button": "Вставить JSON",
     "paste_title": "Вставить JSON авторизации",

@@ -860,6 +860,7 @@ vi.mock('@/features/authFiles/hooks/useAuthFileConfigurationEditor', () => ({
       note: '',
       headersText: '',
       excludedModelsText: '',
+  modelAliases: [],
       disableCooling: 'inherit' as const,
       requestRetry: '',
       websockets: false,
