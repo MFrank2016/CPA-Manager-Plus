@@ -2,6 +2,7 @@ package freshkeyapply
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"slices"
@@ -72,13 +73,18 @@ type Service struct {
 	// the committed address. It is injected like the probe, so a test can decide
 	// what the user's CPA answers without a second fake server.
 	externalRebindVerifier ExternalRebindVerifier
-	endpoint               string
-	profile                string
-	keyOperations          bool
-	startedAtMS            int64
-	selectFor              func(bootstrap.FreshOperation) *Service
-	loadOp                 func() (bootstrap.FreshOperation, bool)
-	authCache              authProofCache
+	// externalCommitFence runs inside the adopted-registration SQLite
+	// transaction, after the inserts hold the write lock and before commit, to
+	// re-verify the durable External target. It is injected by each host so the
+	// service stays storage-agnostic.
+	externalCommitFence func(ctx context.Context, tx *sql.Tx, expected ExternalInstall) error
+	endpoint            string
+	profile             string
+	keyOperations       bool
+	startedAtMS         int64
+	selectFor           func(bootstrap.FreshOperation) *Service
+	loadOp              func() (bootstrap.FreshOperation, bool)
+	authCache           authProofCache
 }
 
 // NewStrategySelector delegates installation-authority calls to the profile

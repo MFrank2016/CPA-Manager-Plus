@@ -2193,6 +2193,21 @@ func (s freshStoreView) Load(ctx context.Context) (freshstore.Record, error) {
 	return s.app.store.Load(ctx)
 }
 
+// LoadTx reads the record inside the caller's transaction for the adopt commit
+// fence, delegating to the underlying store when it supports it.
+func (s freshStoreView) LoadTx(ctx context.Context, tx *sql.Tx) (freshstore.Record, error) {
+	if s.app == nil || s.app.store == nil {
+		return freshstore.Record{}, freshstore.ErrNotFresh
+	}
+	loader, ok := any(s.app.store).(interface {
+		LoadTx(context.Context, *sql.Tx) (freshstore.Record, error)
+	})
+	if !ok {
+		return freshstore.Record{}, freshstore.ErrNotFresh
+	}
+	return loader.LoadTx(ctx, tx)
+}
+
 func (s freshStoreView) Create(ctx context.Context, id bootstrap.FreshIdentity, admin *model.AdminCredential) (freshstore.Record, error) {
 	if s.app == nil || s.app.store == nil {
 		return freshstore.Record{}, freshstore.ErrNotFresh

@@ -661,6 +661,7 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 				return a.externalSource(ctx)
 			},
 		)
+		externalAuthority.SetExternalCommitFence(freshExternalCommitFence(storeView))
 		a.keyApply = freshkeyapply.NewStrategySelector(
 			func(op bootstrap.FreshOperation) *freshkeyapply.Service {
 				switch {
