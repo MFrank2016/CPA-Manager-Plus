@@ -1896,6 +1896,20 @@
     "connectivity_diag_endpoint_type": "网关识别: {{type}}"
   },
   "accounts": {
+    "config_model_aliases_hint": "单凭证模型别名；同一凭证内别名需唯一。使用“移除”按钮删除条目，完全空白的行会被忽略。",
+    "config_model_aliases_empty": "未配置模型别名。",
+    "config_model_alias_add": "添加别名",
+    "config_model_alias_name_label": "模型名称",
+    "config_model_alias_name_placeholder": "例如 gpt-5-codex",
+    "config_model_alias_alias_label": "别名",
+    "config_model_alias_alias_placeholder": "例如 gpt-5",
+    "config_model_alias_display_name_label": "显示名称",
+    "config_model_alias_display_name_placeholder": "可选",
+    "config_model_alias_fork_label": "在 /v1/models 中保留原模型",
+    "config_model_alias_force_mapping_label": "将响应 model 字段改写为别名",
+    "config_error_model_alias_incomplete": "每条模型别名都需要填写模型名称与别名。",
+    "config_error_model_alias_identity": "模型别名不能与模型名称相同。",
+    "config_error_model_alias_duplicate_alias": "同一凭证内的别名不能重复。",
     "title": "凭证管理",
     "subtitle": "统一管理登录凭证、可用状态、剩余额度和巡检结果。",
     "tabs_label": "凭证管理视图",
@@ -2632,6 +2646,8 @@
     "reauth_select_oauth_entry": "该提供方存在多个 OAuth 登录入口，请在 OAuth 页面手动选择"
   },
   "auth_files": {
+    "model_aliases_label": "模型别名",
+    "model_alias_remove": "移除",
     "upload_button": "上传文件",
     "paste_button": "粘贴 JSON",
     "paste_title": "粘贴认证 JSON",

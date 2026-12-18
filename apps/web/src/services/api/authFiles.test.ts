@@ -2228,6 +2228,88 @@ describe('applyAuthFileFieldsPatchToRecord', () => {
     });
   });
 
+  it('gives model_aliases canonical precedence when both aliases are present in a patch', () => {
+    expect(
+      applyAuthFileFieldsPatchToRecord(
+        { type: 'codex', 'model-aliases': [{ name: 'old', alias: 'old' }] },
+        {
+          model_aliases: [{ name: 'canonical', alias: 'canonical-alias' }],
+          'model-aliases': [{ name: 'legacy', alias: 'legacy-alias' }],
+        }
+      )
+    ).toEqual({
+      type: 'codex',
+      model_aliases: [{ name: 'canonical', alias: 'canonical-alias' }],
+    });
+  });
+
+  it('preserves non-alias models entries unless models is explicitly replaced', () => {
+    expect(
+      applyAuthFileFieldsPatchToRecord(
+        {
+          type: 'vertex',
+          model_aliases: [{ name: 'gpt-5-codex', alias: 'gpt-5' }],
+          models: ['anthropic/claude-sonnet-4', { name: 'custom', context: 128 }],
+        },
+        { model_aliases: [] }
+      )
+    ).toEqual({
+      type: 'vertex',
+      models: ['anthropic/claude-sonnet-4', { name: 'custom', context: 128 }],
+    });
+
+    expect(
+      applyAuthFileFieldsPatchToRecord(
+        {
+          type: 'vertex',
+          models: [{ name: 'custom', context: 128 }],
+        },
+        { models: ['keep-me'] }
+      )
+    ).toEqual({ type: 'vertex', models: ['keep-me'] });
+
+    expect(
+      applyAuthFileFieldsPatchToRecord(
+        { type: 'vertex', models: ['keep-me'] },
+        { models: null }
+      )
+    ).toEqual({ type: 'vertex' });
+  });
+
+  it('normalizes model_aliases patches and removes legacy model-aliases keys', () => {
+    expect(
+      applyAuthFileFieldsPatchToRecord(
+        {
+          type: 'codex',
+          'model-aliases': [{ name: 'legacy', alias: 'legacy' }],
+          note: 'keep',
+        },
+        {
+          model_aliases: [
+            { name: ' gpt-5-codex ', alias: ' gpt-5 ', 'display-name': ' GPT-5 ', fork: true },
+          ],
+        }
+      )
+    ).toEqual({
+      type: 'codex',
+      note: 'keep',
+      model_aliases: [
+        { name: 'gpt-5-codex', alias: 'gpt-5', 'display-name': 'GPT-5', fork: true },
+      ],
+    });
+
+    expect(
+      applyAuthFileFieldsPatchToRecord(
+        {
+          type: 'codex',
+          model_aliases: [{ name: 'gpt-5-codex', alias: 'gpt-5' }],
+          'model-aliases': [{ name: 'legacy', alias: 'legacy' }],
+        },
+        { model_aliases: [] }
+      )
+    ).toEqual({ type: 'codex' });
+  });
+
   it('tombstones every supported legacy alias when canonical fields are written', () => {
     const result = applyAuthFileFieldsPatchToRecord(
       {
@@ -2461,4 +2543,142 @@ describe('authFilesApi v8-first fallback and resource-404 safety', () => {
     await expect(authFilesApi.downloadText('missing-str.json')).rejects.toBe(stringFileMissing);
     expect(mocks.getRaw).toHaveBeenCalledTimes(2);
   });
+
+  it('keeps v8Only model alias source rewrites off the legacy fallback route', async () => {
+    const missing = Object.assign(new Error('Not Found'), { status: 404 });
+    const target = {
+      name: 'model.json',
+      runtimeId: 'model.json',
+      authIndex: 'auth-1',
+    };
+    mocks.getRaw.mockRejectedValueOnce(missing);
+    await expect(
+      authFilesApi.patchFieldsForAuthIndexes(
+        'model.json',
+        [target],
+        [target],
+        { model_aliases: [{ name: 'gpt-5-codex', alias: 'gpt-5' }] },
+        undefined,
+        { v8Only: true }
+      )
+    ).rejects.toBe(missing);
+    expect(mocks.getRaw).toHaveBeenCalledWith(
+      '/credentials/download?name=model.json',
+      { responseType: 'blob', cpampV8Namespace: true }
+    );
+    expect(mocks.getRaw).toHaveBeenCalledTimes(1);
+    expect(mocks.postForm).not.toHaveBeenCalled();
+
+    mocks.getRaw.mockReset();
+    mocks.getRaw.mockResolvedValueOnce({
+      data: new Blob([JSON.stringify({ type: 'codex', auth_index: 'auth-1' })]),
+    });
+    const uploadRouteMissing = Object.assign(new Error('Not Found'), { status: 404 });
+    mocks.postForm.mockRejectedValueOnce(uploadRouteMissing);
+    await expect(
+      authFilesApi.patchFieldsForAuthIndexes(
+        'model.json',
+        [target],
+        [target],
+        { model_aliases: [{ name: 'gpt-5-codex', alias: 'gpt-5' }] },
+        undefined,
+        { v8Only: true }
+      )
+    ).rejects.toBe(uploadRouteMissing);
+    expect(mocks.postForm).toHaveBeenCalledTimes(1);
+    expect(mocks.postForm).toHaveBeenCalledWith(
+      '/credentials',
+      expect.any(FormData),
+      expect.objectContaining({ cpampV8Namespace: true })
+    );
+  });
+
+  it('keeps v8Only list, lookup, downloadText, and source rewrites off legacy routes on 404 and 405', async () => {
+    for (const status of [404, 405]) {
+      mocks.get.mockReset();
+      mocks.getRaw.mockReset();
+      mocks.postForm.mockReset();
+      const err = Object.assign(new Error(`HTTP ${status}`), { status });
+
+      mocks.get.mockRejectedValueOnce(err);
+      await expect(authFilesApi.listStrict(undefined, { v8Only: true })).rejects.toBe(err);
+      expect(mocks.get).toHaveBeenCalledTimes(1);
+      expect(mocks.get).toHaveBeenCalledWith('/credentials', { cpampV8Namespace: true });
+
+      mocks.get.mockReset();
+      mocks.get.mockRejectedValueOnce(err);
+      await expect(
+        authFilesApi.lookup({ name: 'model.json', authIndex: 'auth-1' }, undefined, { v8Only: true })
+      ).rejects.toBe(err);
+      expect(mocks.get).toHaveBeenCalledTimes(1);
+      expect(mocks.get).toHaveBeenCalledWith('/credentials', {
+        cpampV8Namespace: true,
+        params: { name: 'model.json', auth_index: 'auth-1' },
+      });
+
+      mocks.getRaw.mockRejectedValueOnce(err);
+      await expect(
+        authFilesApi.downloadText('model.json', undefined, { v8Only: true })
+      ).rejects.toBe(err);
+      expect(mocks.getRaw).toHaveBeenCalledTimes(1);
+      expect(mocks.getRaw).toHaveBeenCalledWith('/credentials/download?name=model.json', {
+        responseType: 'blob',
+        cpampV8Namespace: true,
+      });
+
+      mocks.getRaw.mockReset();
+      mocks.getRaw.mockResolvedValueOnce({
+        data: new Blob([JSON.stringify({ type: 'codex', auth_index: 'auth-1' })]),
+      });
+      mocks.postForm.mockRejectedValueOnce(err);
+      const target = { name: 'model.json', runtimeId: 'model.json', authIndex: 'auth-1' };
+      await expect(
+        authFilesApi.patchFieldsForAuthIndexes(
+          'model.json',
+          [target],
+          [target],
+          { model_aliases: [{ name: 'gpt-5-codex', alias: 'gpt-5' }] },
+          undefined,
+          { v8Only: true }
+        )
+      ).rejects.toBe(err);
+      expect(mocks.postForm).toHaveBeenCalledTimes(1);
+      expect(mocks.postForm).toHaveBeenCalledWith(
+        '/credentials',
+        expect.any(FormData),
+        expect.objectContaining({ cpampV8Namespace: true })
+      );
+    }
+  });
+
+  it('preserves unknown properties on non-alias openapi and identity entries in applyAuthFileFieldsPatchToRecord', () => {
+    const record = {
+      type: 'vertex',
+      model_aliases: [
+        { name: 'gemini-2.5-pro', alias: 'gemini-pro', openapi: true },
+        { name: 'vertex-only', openapi: false, context: 128, customFlag: 'keep' },
+      ],
+      models: [
+        { name: 'custom', openapi: false, context: 128 },
+        { name: 'same', alias: 'same', extra: 'keep-identity' },
+      ],
+    };
+    const next = applyAuthFileFieldsPatchToRecord(record, {
+      model_aliases: [
+        { name: 'vertex-only', openapi: false, context: 128, customFlag: 'keep' } as unknown as {
+          name: string;
+          alias?: string;
+          openapi?: boolean;
+        },
+      ],
+    });
+    expect(next.model_aliases).toEqual([
+      { name: 'vertex-only', openapi: false, context: 128, customFlag: 'keep' },
+    ]);
+    expect(next.models).toEqual([
+      { name: 'custom', openapi: false, context: 128 },
+      { name: 'same', alias: 'same', extra: 'keep-identity' },
+    ]);
+  });
+
 });

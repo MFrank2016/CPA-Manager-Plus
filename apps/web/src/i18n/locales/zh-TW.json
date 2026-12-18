@@ -1896,6 +1896,20 @@
     "connectivity_diag_endpoint_type": "閘道識別: {{type}}"
   },
   "accounts": {
+    "config_model_aliases_hint": "單憑證模型別名；同一憑證內別名需唯一。使用「移除」按鈕刪除項目，完全空白的列會被忽略。",
+    "config_model_aliases_empty": "未設定模型別名。",
+    "config_model_alias_add": "新增別名",
+    "config_model_alias_name_label": "模型名稱",
+    "config_model_alias_name_placeholder": "例如 gpt-5-codex",
+    "config_model_alias_alias_label": "別名",
+    "config_model_alias_alias_placeholder": "例如 gpt-5",
+    "config_model_alias_display_name_label": "顯示名稱",
+    "config_model_alias_display_name_placeholder": "可選",
+    "config_model_alias_fork_label": "在 /v1/models 中保留原模型",
+    "config_model_alias_force_mapping_label": "將回應 model 欄位改寫為別名",
+    "config_error_model_alias_incomplete": "每筆模型別名都需要填寫模型名稱與別名。",
+    "config_error_model_alias_identity": "模型別名不能與模型名稱相同。",
+    "config_error_model_alias_duplicate_alias": "同一憑證內的別名不能重複。",
     "title": "憑證管理",
     "subtitle": "統一管理登入憑證、可用狀態、剩餘額度和巡檢結果。",
     "tabs_label": "憑證管理視圖",
@@ -2632,6 +2646,8 @@
     "reauth_select_oauth_entry": "此提供方存在多個 OAuth 登入入口，請在 OAuth 頁面手動選擇"
   },
   "auth_files": {
+    "model_aliases_label": "模型別名",
+    "model_alias_remove": "移除",
     "upload_button": "上傳檔案",
     "paste_button": "貼上 JSON",
     "paste_title": "貼上驗證 JSON",
