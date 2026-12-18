@@ -446,6 +446,7 @@ const { mocks } = vi.hoisted(() => {
       navigate: vi.fn(),
       showNotification: vi.fn(),
       showConfirmation: vi.fn(),
+      hideConfirmation: vi.fn(),
       loadFiles: vi.fn<
         (options?: {
           throwOnError?: boolean;
@@ -477,7 +478,13 @@ const { mocks } = vi.hoisted(() => {
           windowsReset: 1,
         })
       ),
-      resetQuota: vi.fn(async () => ({ status: 'ok', auth_index: 'auth-1', models: [] })),
+      resetQuota: vi.fn<
+        (authIndex?: string, requestScope?: unknown) => Promise<{
+          status: string;
+          auth_index: string;
+          models: string[];
+        }>
+      >(async () => ({ status: 'ok', auth_index: 'auth-1', models: [] })),
       apiRequest: vi.fn(
         async (
           _call?: { url?: string; authIndex?: string; method?: string; header?: Record<string, string> },
@@ -1091,11 +1098,13 @@ vi.mock('@/stores', () => ({
     selector?: (state: {
       showNotification: typeof mocks.showNotification;
       showConfirmation: typeof mocks.showConfirmation;
+      hideConfirmation: typeof mocks.hideConfirmation;
     }) => unknown
   ) => {
     const state = {
       showNotification: mocks.showNotification,
       showConfirmation: mocks.showConfirmation,
+      hideConfirmation: mocks.hideConfirmation,
     };
     return selector ? selector(state) : state;
   },
@@ -1667,6 +1676,7 @@ describe('AccountsPage replacement flows', () => {
     });
     mocks.showNotification.mockClear();
     mocks.showConfirmation.mockClear();
+    mocks.hideConfirmation.mockClear();
     vi.mocked(publishAccountCredentialMutationRevision).mockClear();
     mocks.toggleSelect.mockClear();
     mocks.selectAllVisible.mockClear();
@@ -14488,7 +14498,7 @@ describe('AccountsPage replacement flows', () => {
     mocks.getAccountWindowUsage.mockImplementation(async (_base, _key, request) => {
       return {
         generated_at_ms: Date.now(),
-        items: request.windows.map((w: any) => ({
+        items: request.windows.map((w) => ({
           request_key: w.request_key,
           row_key: w.row_key,
           window_key: w.window_key,
@@ -14566,7 +14576,7 @@ describe('AccountsPage replacement flows', () => {
     mocks.getAccountWindowUsage.mockImplementation(async (_base, _key, request) => {
       return {
         generated_at_ms: nowMs,
-        items: request.windows.map((w: any) => ({
+        items: request.windows.map((w) => ({
           request_key: w.request_key,
           row_key: w.row_key,
           window_key: w.window_key,
@@ -19588,7 +19598,7 @@ describe('AccountsPage replacement flows', () => {
       mocks.getAccountWindowUsage.mockImplementation(async (_base, _key, request) => {
         return {
           generated_at_ms: now,
-          items: request.windows.map((w: any) => ({
+          items: request.windows.map((w) => ({
             request_key: w.request_key,
             row_key: w.row_key,
             window_key: w.window_key,
@@ -24061,6 +24071,538 @@ describe('AccountsPage replacement flows', () => {
       expect(mocks.authFilesList).toHaveBeenCalledTimes(2);
       expect(mocks.resetQuota).not.toHaveBeenCalled();
       expect(mocks.recoverQuotaCooldown).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('per-account clear proxy cooldown', () => {
+    const makeCooldownClaudeFile = (
+      overrides: Partial<AuthFileItem> = {}
+    ): AuthFileItem => ({
+      name: 'claude-cooldown.json',
+      type: 'claude',
+      provider: 'claude',
+      authIndex: 'auth-claude-1',
+      account: 'claude@example.com',
+      priority: 0,
+      disabled: false,
+      status: 'error',
+      statusMessage: '429 rate_limit_exceeded',
+      cooldowns: [
+        {
+          scope: 'credential',
+          model_key: '',
+          reason: 'quota',
+          retry_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+          remaining_seconds: 3600,
+        },
+      ],
+      ...overrides,
+    });
+
+    const openDrawerForFile = async (renderer: ReactTestRenderer, fileName: string) => {
+      await act(async () => {
+        findDetailButtonByName(renderer, fileName).props.onClick();
+      });
+      await flushPromises();
+    };
+
+    it('offers the drawer action for an active proxy cooldown, confirms local-only scope, resets and refreshes', async () => {
+      const file = makeCooldownClaudeFile();
+      mocks.files = [file];
+      mocks.authFilesList.mockImplementation(async () => ({ files: mocks.files }));
+      mocks.useRealAuthFilesData = true;
+
+      const renderer = await renderAccountsPage();
+      await openDrawerForFile(renderer, file.name);
+
+      const item = findDrawerMoreItem(renderer, 'clear-proxy-cooldown');
+      expect(item).toMatchObject({ key: 'clear-proxy-cooldown' });
+
+      await act(async () => {
+        item.onClick();
+        await Promise.resolve();
+      });
+
+      expect(mocks.showConfirmation).toHaveBeenCalledTimes(1);
+      const confirmation = mocks.showConfirmation.mock.calls[0]?.[0] as {
+        title: string;
+        message: string;
+        onConfirm: () => void;
+      };
+      expect(confirmation.message).toContain('accounts.proxy_cooldown_clear_confirm_message');
+      expect(confirmation.message).toContain('claude@example.com');
+
+      mocks.loadFiles.mockClear();
+      mocks.resetQuota.mockResolvedValueOnce({
+        status: 'ok',
+        auth_index: 'auth-claude-1',
+        models: [],
+      });
+      await act(async () => {
+        confirmation.onConfirm();
+        await Promise.resolve();
+      });
+      await flushPromises();
+
+      expect(mocks.resetQuota).toHaveBeenCalledTimes(1);
+      expect(mocks.resetQuota).toHaveBeenCalledWith('auth-claude-1', expect.anything());
+      expect(mocks.authFilesList.mock.calls.length).toBeGreaterThanOrEqual(2);
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        expect.stringContaining('accounts.proxy_cooldown_clear_success'),
+        'success'
+      );
+    });
+
+    it('does not offer or clear a proxy cooldown for an explicitly disabled credential', async () => {
+      const file = makeCooldownClaudeFile({ disabled: true });
+      mocks.files = [file];
+
+      const renderer = await renderAccountsPage();
+      await openDrawerForFile(renderer, file.name);
+
+      expect(
+        renderer.root.findByType(DropdownMenu).props.items.some(
+          (entry: { key?: string }) => entry.key === 'clear-proxy-cooldown'
+        )
+      ).toBe(false);
+    });
+
+    it('does not offer a proxy cooldown clear for an authentication failure', async () => {
+      const file = makeCooldownClaudeFile({
+        status: 'error',
+        statusMessage: '401 unauthorized',
+        statusCode: 401,
+      });
+      mocks.files = [file];
+
+      const renderer = await renderAccountsPage();
+      await openDrawerForFile(renderer, file.name);
+
+      expect(
+        renderer.root.findByType(DropdownMenu).props.items.some(
+          (entry: { key?: string }) => entry.key === 'clear-proxy-cooldown'
+        )
+      ).toBe(false);
+    });
+
+    it('surfaces unsupported-backend errors without falling back to another reset path', async () => {
+      const file = makeCooldownClaudeFile();
+      mocks.files = [file];
+      const renderer = await renderAccountsPage();
+      await openDrawerForFile(renderer, file.name);
+
+      const item = findDrawerMoreItem(renderer, 'clear-proxy-cooldown');
+      await act(async () => {
+        item.onClick();
+        await Promise.resolve();
+      });
+      const confirmation = mocks.showConfirmation.mock.calls[0]?.[0] as {
+        onConfirm: () => void;
+      };
+      const unsupported = Object.assign(new Error('unsupported'), { status: 404 });
+      mocks.resetQuota.mockRejectedValueOnce(unsupported);
+
+      await act(async () => {
+        confirmation.onConfirm();
+        await Promise.resolve();
+      });
+      await flushPromises();
+
+      expect(mocks.resetQuota).toHaveBeenCalledTimes(1);
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        expect.stringContaining('accounts.proxy_cooldown_clear_unsupported'),
+        'error'
+      );
+    });
+
+    it('runs a single proxy-cooldown reset when confirmed twice quickly', async () => {
+      const file = makeCooldownClaudeFile();
+      mocks.files = [file];
+      const renderer = await renderAccountsPage();
+      await openDrawerForFile(renderer, file.name);
+
+      const item = findDrawerMoreItem(renderer, 'clear-proxy-cooldown');
+      await act(async () => {
+        item.onClick();
+        await Promise.resolve();
+      });
+      const confirmation = mocks.showConfirmation.mock.calls[0]?.[0] as {
+        onConfirm: () => void;
+      };
+
+      const deferred = createDeferred<{
+        status: string;
+        auth_index: string;
+        models: string[];
+      }>();
+      mocks.resetQuota.mockImplementationOnce(() => deferred.promise);
+
+      await act(async () => {
+        confirmation.onConfirm();
+        confirmation.onConfirm();
+        await Promise.resolve();
+      });
+      expect(mocks.resetQuota).toHaveBeenCalledTimes(1);
+      deferred.resolve({ status: 'ok', auth_index: 'auth-claude-1', models: [] });
+      await flushPromises();
+      expect(mocks.resetQuota).toHaveBeenCalledTimes(1);
+    });
+
+    const openProxyCooldownConfirmation = async (
+      renderer: ReactTestRenderer,
+      fileName: string
+    ) => {
+      await openDrawerForFile(renderer, fileName);
+      const item = findDrawerMoreItem(renderer, 'clear-proxy-cooldown');
+      await act(async () => {
+        item.onClick();
+        await Promise.resolve();
+      });
+      const calls = mocks.showConfirmation.mock.calls;
+      return calls[calls.length - 1]?.[0] as { onConfirm: () => void };
+    };
+
+    it('reloads inventory and reports failure for CPA v8 404 {"error":"auth not found"} (not unsupported)', async () => {
+      const file = makeCooldownClaudeFile();
+      mocks.files = [file];
+      const renderer = await renderAccountsPage();
+      const confirmation = await openProxyCooldownConfirmation(renderer, file.name);
+      mocks.authFilesList.mockClear();
+      mocks.loadFiles.mockClear();
+      const notFound = Object.assign(new Error('auth not found'), {
+        status: 404,
+        details: { error: 'auth not found' },
+      });
+      mocks.resetQuota.mockRejectedValueOnce(notFound);
+
+      await act(async () => {
+        confirmation.onConfirm();
+        await Promise.resolve();
+      });
+      await flushPromises();
+
+      expect(mocks.resetQuota).toHaveBeenCalledTimes(1);
+      expect(mocks.loadFiles).toHaveBeenCalled();
+      expect(mocks.showNotification).not.toHaveBeenCalledWith(
+        expect.stringContaining('accounts.proxy_cooldown_clear_unsupported'),
+        expect.anything()
+      );
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        expect.stringContaining('accounts.proxy_cooldown_clear_failed'),
+        'error'
+      );
+    });
+
+    it.each([404, 405, 501])(
+      'reports unsupported backend for route-missing %d without falling back',
+      async (status) => {
+        const file = makeCooldownClaudeFile();
+        mocks.files = [file];
+        const renderer = await renderAccountsPage();
+        const confirmation = await openProxyCooldownConfirmation(renderer, file.name);
+        mocks.resetQuota.mockRejectedValueOnce(Object.assign(new Error('route missing'), { status }));
+
+        await act(async () => {
+          confirmation.onConfirm();
+          await Promise.resolve();
+        });
+        await flushPromises();
+
+        expect(mocks.resetQuota).toHaveBeenCalledTimes(1);
+        expect(mocks.showNotification).toHaveBeenCalledWith(
+          expect.stringContaining('accounts.proxy_cooldown_clear_unsupported'),
+          'error'
+        );
+      }
+    );
+
+    it('does not send requests or leak locks when the server changes while confirmation is open', async () => {
+      const file = makeCooldownClaudeFile();
+      mocks.files = [file];
+      const renderer = await renderAccountsPage();
+      const confirmation = await openProxyCooldownConfirmation(renderer, file.name);
+
+      mocks.apiBase = 'http://cpa-b.local:8317';
+      await act(async () => {
+        renderer.update(<AccountsPage />);
+        await Promise.resolve();
+      });
+      await flushPromises();
+      expect(mocks.hideConfirmation).toHaveBeenCalled();
+
+      mocks.authFilesList.mockClear();
+      await act(async () => {
+        confirmation.onConfirm();
+        await Promise.resolve();
+      });
+      await flushPromises();
+      expect(mocks.resetQuota).not.toHaveBeenCalled();
+      expect(mocks.authFilesList).not.toHaveBeenCalled();
+
+      // Switching back and re-confirming works: no stale lock on the new scope.
+      mocks.apiBase = 'http://cpa-a.local:8317';
+      await act(async () => {
+        renderer.update(<AccountsPage />);
+        await Promise.resolve();
+      });
+      await flushPromises();
+      const freshConfirmation = await openProxyCooldownConfirmation(renderer, file.name);
+      mocks.resetQuota.mockResolvedValueOnce({
+        status: 'ok',
+        auth_index: 'auth-claude-1',
+        models: [],
+      });
+      await act(async () => {
+        freshConfirmation.onConfirm();
+        await Promise.resolve();
+      });
+      await flushPromises();
+      expect(mocks.resetQuota).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not pollute locks when the server changes while resetQuota is in flight', async () => {
+      const file = makeCooldownClaudeFile();
+      mocks.files = [file];
+      const renderer = await renderAccountsPage();
+      const confirmation = await openProxyCooldownConfirmation(renderer, file.name);
+      const deferred = createDeferred<{
+        status: string;
+        auth_index: string;
+        models: string[];
+      }>();
+      mocks.resetQuota.mockImplementationOnce(() => deferred.promise);
+
+      await act(async () => {
+        confirmation.onConfirm();
+        await Promise.resolve();
+      });
+      await flushPromises();
+      expect(mocks.resetQuota).toHaveBeenCalledTimes(1);
+
+      mocks.apiBase = 'http://cpa-b.local:8317';
+      await act(async () => {
+        renderer.update(<AccountsPage />);
+        await Promise.resolve();
+      });
+      await flushPromises();
+      mocks.showNotification.mockClear();
+      deferred.resolve({ status: 'ok', auth_index: 'auth-claude-1', models: [] });
+      await flushPromises();
+      expect(mocks.showNotification).not.toHaveBeenCalledWith(
+        expect.stringContaining('accounts.proxy_cooldown_clear_success'),
+        'success'
+      );
+
+      // Back on A the action remains usable: the stale finally did not leak a lock.
+      mocks.apiBase = 'http://cpa-a.local:8317';
+      await act(async () => {
+        renderer.update(<AccountsPage />);
+        await Promise.resolve();
+      });
+      await flushPromises();
+      const freshConfirmation = await openProxyCooldownConfirmation(renderer, file.name);
+      mocks.resetQuota.mockResolvedValueOnce({
+        status: 'ok',
+        auth_index: 'auth-claude-1',
+        models: [],
+      });
+      await act(async () => {
+        freshConfirmation.onConfirm();
+        await Promise.resolve();
+      });
+      await flushPromises();
+      expect(mocks.resetQuota).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not show duplicate proxy-cooldown UI for a Codex credential governed by the Codex workflow', async () => {
+      const codexFile: AuthFileItem = {
+        ...makeCodexFile('codex-cooldown.json', 'auth-codex-1', 'codex@example.com'),
+        account_id: 'workspace-codex-1',
+        disabled: false,
+        status: 'error',
+        statusMessage: '429 rate_limit_exceeded',
+        cooldowns: [
+          {
+            scope: 'credential',
+            reason: 'quota',
+            retry_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+            remaining_seconds: 3600,
+          },
+        ],
+      };
+      mocks.files = [codexFile];
+
+      const renderer = await renderAccountsPage();
+      await openCodexQuotaTab(renderer, codexFile.name);
+
+      expect(
+        renderer.root.findAllByProps({ 'data-account-quota-cooldown': 'true' })
+      ).toHaveLength(1);
+      expect(
+        renderer.root.findAllByProps({ 'data-account-proxy-cooldown': 'true' })
+      ).toHaveLength(0);
+      expect(
+        renderer.root.findAllByProps({ 'data-quota-clear-proxy-cooldown': 'true' })
+      ).toHaveLength(0);
+
+      const drawerItems = renderer.root.findByType(DropdownMenu).props.items as Array<{
+        key?: string;
+      }>;
+      expect(drawerItems.some((entry) => entry.key === 'clear-proxy-cooldown')).toBe(false);
+    });
+
+    it('masks the account label in the missing-identity notification when display is masked', async () => {
+      const file = makeCooldownClaudeFile({ authIndex: 'auth-claude-1' });
+      mocks.files = [file];
+      mocks.location = { pathname: '/accounts', search: '?display=masked' };
+      const renderer = await renderAccountsPage();
+      await openDrawerForFile(renderer, file.name);
+      await act(async () => {
+        findHostButtonByText(renderer, 'accounts.detail_tab_config').props.onClick();
+      });
+      await flushPromises();
+      const item = findDrawerMoreItem(renderer, 'clear-proxy-cooldown');
+      // Simulate the selected row losing its auth_index between render and click.
+      const rowWithRaw = renderer.root
+        .findAll((node) => Boolean(node.props && typeof node.props.row === 'object'))
+        .map((node) => node.props.row as { authIndex?: string; raw?: { authIndex?: string } })
+        .find((row) => row.raw?.authIndex === 'auth-claude-1');
+      expect(rowWithRaw).toBeTruthy();
+      if (rowWithRaw) rowWithRaw.authIndex = '';
+
+      await act(async () => {
+        item.onClick();
+        await Promise.resolve();
+      });
+
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        expect.stringContaining('accounts.proxy_cooldown_clear_blocked_missing_identity'),
+        'warning'
+      );
+      expect(mocks.showNotification).not.toHaveBeenCalledWith(
+        expect.stringContaining('claude@example.com'),
+        expect.anything()
+      );
+    });
+
+    it('blocks when live file keeps fileName and auth_index but the account changed', async () => {
+      const file = makeCooldownClaudeFile();
+      mocks.files = [file];
+      const renderer = await renderAccountsPage();
+      const confirmation = await openProxyCooldownConfirmation(renderer, file.name);
+      // Same file name and auth_index, different account identity in live inventory.
+      mocks.files = [makeCooldownClaudeFile({ account: 'other@example.com', email: undefined })];
+      mocks.resetQuota.mockClear();
+
+      await act(async () => {
+        confirmation.onConfirm();
+        await Promise.resolve();
+      });
+      await flushPromises();
+
+      expect(mocks.resetQuota).not.toHaveBeenCalled();
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        expect.stringContaining('accounts.proxy_cooldown_clear_blocked_missing_identity'),
+        'warning'
+      );
+    });
+
+    it('fails closed when two live credentials share the same auth_index', async () => {
+      const file = makeCooldownClaudeFile();
+      mocks.files = [file];
+      const renderer = await renderAccountsPage();
+      const confirmation = await openProxyCooldownConfirmation(renderer, file.name);
+      mocks.files = [
+        file,
+        makeCooldownClaudeFile({ name: 'claude-other-file.json', account: 'other@example.com' }),
+      ];
+      mocks.resetQuota.mockClear();
+
+      await act(async () => {
+        confirmation.onConfirm();
+        await Promise.resolve();
+      });
+      await flushPromises();
+
+      expect(mocks.resetQuota).not.toHaveBeenCalled();
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        expect.stringContaining('accounts.proxy_cooldown_clear_blocked_ambiguous_identity'),
+        'warning'
+      );
+    });
+
+    it('uses strictly v8-only inventory precheck without /auth-files fallback', async () => {
+      const file = makeCooldownClaudeFile();
+      mocks.files = [file];
+      const renderer = await renderAccountsPage();
+      const confirmation = await openProxyCooldownConfirmation(renderer, file.name);
+      mocks.authFilesList.mockClear();
+      mocks.resetQuota.mockResolvedValueOnce({
+        status: 'ok',
+        auth_index: 'auth-claude-1',
+        models: [],
+      });
+
+      await act(async () => {
+        confirmation.onConfirm();
+        await Promise.resolve();
+      });
+      await flushPromises();
+
+      expect(mocks.authFilesList).toHaveBeenCalledWith(expect.anything(), { v8Only: true });
+    });
+
+    it('blocks dispatch when live inventory flips the credential to runtime_only: true', async () => {
+      const file = makeCooldownClaudeFile();
+      mocks.files = [file];
+      const renderer = await renderAccountsPage();
+      const confirmation = await openProxyCooldownConfirmation(renderer, file.name);
+      mocks.files = [makeCooldownClaudeFile({ runtime_only: true })];
+      mocks.resetQuota.mockClear();
+
+      await act(async () => {
+        confirmation.onConfirm();
+        await Promise.resolve();
+      });
+      await flushPromises();
+
+      expect(mocks.resetQuota).not.toHaveBeenCalled();
+      expect(mocks.showNotification).toHaveBeenCalledWith(
+        expect.stringContaining('accounts.proxy_cooldown_clear_blocked_missing_identity'),
+        'warning'
+      );
+    });
+
+    it('preserves Codex HTTP 402 payment_required recovery timestamp on the unified Codex cooldown card', async () => {
+      const retryAt = new Date(Date.now() + 90 * 60 * 1000).toISOString();
+      const codexFile: AuthFileItem = {
+        ...makeCodexFile('codex-402-cooldown.json', 'auth-codex-402', 'codex402@example.com'),
+        account_id: 'workspace-codex-402',
+        disabled: false,
+        status: 'error',
+        statusMessage: '402 payment_required',
+        cooldowns: [
+          {
+            scope: 'credential',
+            reason: 'payment_required',
+            http_status: 402,
+            retry_at: retryAt,
+            remaining_seconds: 5400,
+          },
+        ],
+      };
+      mocks.files = [codexFile];
+      const renderer = await renderAccountsPage();
+      await openCodexQuotaTab(renderer, codexFile.name);
+
+      const cooldownCard = renderer.root.findByProps({ 'data-account-quota-cooldown': 'true' });
+      const text = cooldownCard
+        .findAll(() => true)
+        .flatMap((node) => node.children)
+        .filter((child): child is string => typeof child === 'string')
+        .join(' ');
+      expect(text).toContain('codex_quota.cooldown_reason_gateway_retry');
+      expect(text).toMatch(/\d{2}\/\d{2}\s+\d{2}:\d{2}/);
     });
   });
 

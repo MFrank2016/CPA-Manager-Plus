@@ -176,6 +176,11 @@ import {
   type CodexCooldownTarget,
 } from '@/features/accounts/model/codexCooldownSync';
 import {
+  getProxyCooldownClearAvailability,
+  readProxyCooldownState,
+} from '@/features/accounts/model/proxyCooldown';
+import { isResourceNotFoundError, readHttpStatus } from '@/services/api/v8Fallback';
+import {
   loadAccountCredentialEvidenceBoundaryState,
   saveAccountCredentialEvidenceBoundaryState,
 } from '@/features/accounts/model/accountCredentialEvidenceStorage';
@@ -1466,6 +1471,7 @@ export function AccountsPage() {
   const location = useLocation();
   const showNotification = useNotificationStore((state) => state.showNotification);
   const showConfirmation = useNotificationStore((state) => state.showConfirmation);
+  const hideConfirmation = useNotificationStore((state) => state.hideConfirmation);
   const apiBase = useAuthStore((state) => state.apiBase);
   const managementKey = useAuthStore((state) => state.managementKey);
   const connectionStatus = useAuthStore((state) => state.connectionStatus);
@@ -1822,6 +1828,9 @@ export function AccountsPage() {
   const [clearingCodexCooldownKeys, setClearingCodexCooldownKeys] = useState<ReadonlySet<string>>(
     () => new Set()
   );
+  const [clearingProxyCooldownKeys, setClearingProxyCooldownKeys] = useState<ReadonlySet<string>>(
+    () => new Set()
+  );
   const [cooldownLockTick, setCooldownLockTick] = useState(0);
   const [accountActionCandidates, setAccountActionCandidates] = useState<AccountActionCandidate[]>(
     []
@@ -2073,6 +2082,7 @@ export function AccountsPage() {
   const activeCodexResetLocksRef = useRef<Map<string, CodexResetCreditLockHandle>>(new Map());
   const activeCodexResetTxRef = useRef<ActiveCodexResetTransaction | null>(null);
   const clearingCodexCooldownKeysRef = useRef<Set<string>>(new Set());
+  const clearingProxyCooldownKeysRef = useRef<Set<string>>(new Set());
   const connectionEpochRef = useRef(0);
   const cooldownScopeGenerationRef = useRef(0);
   const cooldownContextRef = useRef({
@@ -2120,6 +2130,7 @@ export function AccountsPage() {
     const activeLocks = activeCodexResetLocksRef.current;
     const resettingKeys = resettingQuotaKeysRef.current;
     const clearingKeys = clearingCodexCooldownKeysRef.current;
+    const clearingProxyKeys = clearingProxyCooldownKeysRef.current;
     return () => {
       isMountedRef.current = false;
       cooldownScopeGenerationRef.current += 1;
@@ -2130,6 +2141,7 @@ export function AccountsPage() {
       activeCodexResetTxRef.current = null;
       resettingKeys.clear();
       clearingKeys.clear();
+      clearingProxyKeys.clear();
     };
   }, []);
 
@@ -2177,12 +2189,15 @@ export function AccountsPage() {
     setResettingQuotaKeys(new Set());
     clearingCodexCooldownKeysRef.current.clear();
     setClearingCodexCooldownKeys(new Set());
+    clearingProxyCooldownKeysRef.current.clear();
+    setClearingProxyCooldownKeys(new Set());
+    hideConfirmation();
     codexResetCreditDetailRequestsRef.current.clear();
     quotaRequestVersionsRef.current.forEach((version, key) => {
       quotaRequestVersionsRef.current.set(key, version + 1);
     });
     setQuotaRefreshing(false);
-  }, [connectionFingerprint]);
+  }, [connectionFingerprint, hideConfirmation]);
 
   useLayoutEffect(() => {
     cooldownScopeGenerationRef.current += 1;
@@ -7350,6 +7365,27 @@ export function AccountsPage() {
     },
     [connectionFingerprint, getCooldownLockKeys]
   );
+  // The confirmation modal can outlive the render that opened it; read the
+  // latest busy flags and reset-transaction state when it is confirmed instead
+  // of trusting the closure captured at modal-open time.
+  const proxyCooldownConfirmLatestRef = useRef({
+    disableControls,
+    configurationSaving,
+    statusUpdating,
+    batchFieldsUpdating,
+    connectionFingerprint,
+    hasBlockedCooldownTransaction,
+    rows,
+  });
+  proxyCooldownConfirmLatestRef.current = {
+    disableControls,
+    configurationSaving,
+    statusUpdating,
+    batchFieldsUpdating,
+    connectionFingerprint,
+    hasBlockedCooldownTransaction,
+    rows,
+  };
 
   const readCodexCooldownBaseline = useCallback(
     async (row: AccountRow): Promise<CodexCooldownTarget | null> => {
@@ -7818,6 +7854,362 @@ export function AccountsPage() {
       showNotification,
       statusUpdating,
       syncCodexCooldown,
+      t,
+    ]
+  );
+
+  const clearProxyCooldown = useCallback(
+    (row: AccountRow) => {
+      if (row.runtimeOnly) return;
+      const rawName = row.accountLabel || row.fileName;
+      const displayName = accountDisplayMode === 'full' ? rawName : maskQuotaAccountText(rawName);
+      const authIndex = normalizeAuthIndex(row.authIndex);
+      if (!authIndex) {
+        showNotification(
+          t('accounts.proxy_cooldown_clear_blocked_missing_identity', { name: displayName }),
+          'warning'
+        );
+        return;
+      }
+      const requestKey = `${row.provider}:${authIndex}`;
+      if (
+        clearingProxyCooldownKeysRef.current.has(requestKey) ||
+        disableControls ||
+        configurationSaving ||
+        statusUpdating ||
+        batchFieldsUpdating
+      ) {
+        return;
+      }
+      const availability = getProxyCooldownClearAvailability(row.raw, {
+        runtimeOnly: row.runtimeOnly,
+        disabled: row.disabled,
+      });
+      if (!availability.visible) {
+        const messageKey =
+          availability.blockedReason === 'disabled'
+            ? 'accounts.proxy_cooldown_clear_blocked_disabled'
+            : availability.blockedReason === 'auth_or_policy_failure'
+              ? 'accounts.proxy_cooldown_clear_blocked_auth'
+              : 'accounts.proxy_cooldown_clear_no_longer_active';
+        showNotification(
+          t(messageKey, {
+            name: displayName,
+            defaultValue:
+              availability.blockedReason === 'disabled'
+                ? 'Credential {{name}} is explicitly disabled; enable it manually instead of clearing a proxy cooldown.'
+                : availability.blockedReason === 'auth_or_policy_failure'
+                  ? 'Credential {{name}} has an authentication or policy error; clearing a proxy cooldown will not resolve it.'
+                  : 'No active proxy cooldown remains for {{name}}',
+          }),
+          availability.blockedReason === 'not_active' ? 'info' : 'warning'
+        );
+        return;
+      }
+      if (hasBlockedCooldownTransaction(row, authIndex)) {
+        showNotification(
+          t('codex_quota.cooldown_clear_blocked_reset', { name: displayName }),
+          'warning'
+        );
+        return;
+      }
+
+      // Capture modal-open connection identity BEFORE showing confirmation so a
+      // server/owner switch while the modal is open invalidates onConfirm.
+      const openedConnectionEpoch = connectionEpochRef.current;
+      const openedScopeGeneration = cooldownScopeGenerationRef.current;
+      const openedConnectionFingerprint = connectionFingerprint;
+      const openedRequestScope = authFilesRequestScope;
+      const {
+        managerServiceBase: openedManagerServiceBase,
+        managementKey: openedManagementKey,
+      } = cooldownContextRef.current;
+      const isOpenedContextCurrent = () => {
+        const current = cooldownContextRef.current;
+        return (
+          isMountedRef.current &&
+          connectionEpochRef.current === openedConnectionEpoch &&
+          cooldownScopeGenerationRef.current === openedScopeGeneration &&
+          current.connectionFingerprint === openedConnectionFingerprint &&
+          current.managerServiceBase === openedManagerServiceBase &&
+          current.managementKey === openedManagementKey
+        );
+      };
+
+      showConfirmation({
+        title: t('accounts.proxy_cooldown_clear_confirm_title'),
+        message: t('accounts.proxy_cooldown_clear_confirm_message', { name: displayName }),
+        confirmText: t('accounts.proxy_cooldown_clear_button'),
+        cancelText: t('common.cancel'),
+        onConfirm: () => {
+          if (!isOpenedContextCurrent()) return;
+          if (clearingProxyCooldownKeysRef.current.has(requestKey)) return;
+          const latest = proxyCooldownConfirmLatestRef.current;
+          if (
+            latest.disableControls ||
+            latest.configurationSaving ||
+            latest.statusUpdating ||
+            latest.batchFieldsUpdating ||
+            latest.hasBlockedCooldownTransaction(row, authIndex, latest.connectionFingerprint)
+          ) {
+            return;
+          }
+
+          clearingProxyCooldownKeysRef.current.add(requestKey);
+          setClearingProxyCooldownKeys((prev) => new Set(prev).add(requestKey));
+
+          void (async () => {
+            try {
+              const liveFiles = await authFilesApi
+                .list(openedRequestScope, { v8Only: true })
+                .then((res) => (Array.isArray(res?.files) ? res.files : []));
+              if (!isOpenedContextCurrent()) return;
+
+              // Fail closed if more than one live credential shares this auth_index.
+              const authIndexFiles = liveFiles.filter(
+                (file) =>
+                  normalizeAuthIndex(file.authIndex ?? file['auth_index']) === authIndex
+              );
+              if (authIndexFiles.length > 1) {
+                showNotification(
+                  t('accounts.proxy_cooldown_clear_blocked_ambiguous_identity', {
+                    name: displayName,
+                  }),
+                  'warning'
+                );
+                return;
+              }
+              const expectedProvider = String(row.provider ?? '').trim().toLowerCase();
+              const expectedAccount = row.raw.email ?? row.raw.account;
+              const expectedAccountId = row.raw.account_id ?? row.raw.accountId;
+              // Always verify file name, provider and account identity — never
+              // skip these checks for a single same-auth_index match.
+              const matchedLive = authIndexFiles.filter((file) => {
+                if (file.name !== row.fileName) return false;
+                if (expectedProvider && normalizeAccountProvider(file) !== expectedProvider) {
+                  return false;
+                }
+                if (expectedAccount) {
+                  const fileAccount = file.email ?? file.account;
+                  if (fileAccount !== expectedAccount) return false;
+                }
+                if (expectedAccountId) {
+                  const fileAccountId = file.account_id ?? file.accountId;
+                  if (fileAccountId !== expectedAccountId) return false;
+                }
+                return true;
+              });
+              if (matchedLive.length !== 1) {
+                showNotification(
+                  t('accounts.proxy_cooldown_clear_blocked_missing_identity', {
+                    name: displayName,
+                  }),
+                  'warning'
+                );
+                return;
+              }
+              const liveFile = matchedLive[0];
+              const liveAvailability = getProxyCooldownClearAvailability(liveFile, {
+                disabled: liveFile.disabled === true,
+              });
+              if (!liveAvailability.visible) {
+                if (liveAvailability.blockedReason === 'not_active') {
+                  await reloadCooldownState({
+                    files: true,
+                    cooldowns: Boolean(openedManagerServiceBase),
+                    silent: true,
+                  }).catch(() => undefined);
+                  if (isOpenedContextCurrent()) {
+                    showNotification(
+                      t('accounts.proxy_cooldown_clear_no_longer_active', { name: displayName }),
+                      'info'
+                    );
+                  }
+                  return;
+                }
+                // Disabled/auth failure means the cached cooldown state is stale:
+                // refresh so the obsolete UI clears immediately.
+                await reloadCooldownState({
+                  files: true,
+                  cooldowns: Boolean(openedManagerServiceBase),
+                  silent: true,
+                }).catch(() => undefined);
+                if (!isOpenedContextCurrent()) return;
+                showNotification(
+                  t(
+                    liveAvailability.blockedReason === 'disabled'
+                      ? 'accounts.proxy_cooldown_clear_blocked_disabled'
+                      : liveAvailability.blockedReason === 'runtime_only'
+                        ? 'accounts.proxy_cooldown_clear_blocked_missing_identity'
+                        : 'accounts.proxy_cooldown_clear_blocked_auth',
+                    { name: displayName }
+                  ),
+                  'warning'
+                );
+                return;
+              }
+
+              // Final live eligibility check immediately before dispatch: read the
+              // latest busy flags and effective rendered row state (including any
+              // intervening inspection-disabled state) via refs.
+              const finalLatest = proxyCooldownConfirmLatestRef.current;
+              if (
+                finalLatest.disableControls ||
+                finalLatest.configurationSaving ||
+                finalLatest.statusUpdating ||
+                finalLatest.batchFieldsUpdating ||
+                finalLatest.hasBlockedCooldownTransaction(
+                  row,
+                  authIndex,
+                  finalLatest.connectionFingerprint
+                )
+              ) {
+                return;
+              }
+              const latestRow = finalLatest.rows.find(
+                (candidate) =>
+                  candidate.fileName === row.fileName &&
+                  normalizeAuthIndex(candidate.authIndex) === authIndex
+              );
+              if (!latestRow) {
+                showNotification(
+                  t('accounts.proxy_cooldown_clear_blocked_missing_identity', {
+                    name: displayName,
+                  }),
+                  'warning'
+                );
+                return;
+              }
+              const liveRuntimeOnly = Boolean(liveFile.runtime_only ?? liveFile.runtimeOnly);
+              if (latestRow.runtimeOnly || liveRuntimeOnly || latestRow.disabled) {
+                await reloadCooldownState({
+                  files: true,
+                  cooldowns: Boolean(openedManagerServiceBase),
+                  silent: true,
+                }).catch(() => undefined);
+                if (!isOpenedContextCurrent()) return;
+                showNotification(
+                  t(
+                    latestRow.disabled
+                      ? 'accounts.proxy_cooldown_clear_blocked_disabled'
+                      : 'accounts.proxy_cooldown_clear_blocked_missing_identity',
+                    { name: displayName }
+                  ),
+                  'warning'
+                );
+                return;
+              }
+              const latestAvailability = getProxyCooldownClearAvailability(liveFile, {
+                disabled: latestRow.disabled,
+                runtimeOnly: latestRow.runtimeOnly || liveRuntimeOnly,
+              });
+              if (!latestAvailability.visible) {
+                await reloadCooldownState({
+                  files: true,
+                  cooldowns: Boolean(openedManagerServiceBase),
+                  silent: true,
+                }).catch(() => undefined);
+                if (!isOpenedContextCurrent()) return;
+                showNotification(
+                  t(
+                    latestAvailability.blockedReason === 'disabled'
+                      ? 'accounts.proxy_cooldown_clear_blocked_disabled'
+                      : latestAvailability.blockedReason === 'auth_or_policy_failure'
+                        ? 'accounts.proxy_cooldown_clear_blocked_auth'
+                        : 'accounts.proxy_cooldown_clear_no_longer_active',
+                    { name: displayName }
+                  ),
+                  latestAvailability.blockedReason === 'not_active' ? 'info' : 'warning'
+                );
+                return;
+              }
+
+              await authFilesApi.resetQuota(authIndex, openedRequestScope);
+              if (!isOpenedContextCurrent()) return;
+
+              const reloadSucceeded = await reloadCooldownState({
+                files: true,
+                cooldowns: Boolean(openedManagerServiceBase),
+                silent: true,
+              });
+              if (!isOpenedContextCurrent()) return;
+
+              showNotification(
+                reloadSucceeded
+                  ? t('accounts.proxy_cooldown_clear_success', { name: displayName })
+                  : t('accounts.proxy_cooldown_clear_failed', {
+                      name: displayName,
+                      message: t('notification.refresh_failed'),
+                    }),
+                reloadSucceeded ? 'success' : 'warning'
+              );
+            } catch (err: unknown) {
+              if (!isOpenedContextCurrent()) return;
+              const status = readHttpStatus(err);
+              if (status === 404) {
+                if (isResourceNotFoundError(err)) {
+                  // CPA v8 returns 404 {"error":"auth not found"} when the
+                  // credential was deleted/rotated concurrently. Refresh the
+                  // inventory and surface a failure, not an unsupported backend.
+                  await reloadCooldownState({
+                    files: true,
+                    cooldowns: Boolean(openedManagerServiceBase),
+                    silent: true,
+                  }).catch(() => undefined);
+                  if (!isOpenedContextCurrent()) return;
+                  showNotification(
+                    t('accounts.proxy_cooldown_clear_failed', {
+                      name: displayName,
+                      message:
+                        err instanceof Error ? err.message : t('common.unknown_error'),
+                    }),
+                    'error'
+                  );
+                  return;
+                }
+              }
+              if (status === 405 || status === 501 || status === 404) {
+                showNotification(
+                  t('accounts.proxy_cooldown_clear_unsupported', { name: displayName }),
+                  'error'
+                );
+                return;
+              }
+              const message = err instanceof Error ? err.message : t('common.unknown_error');
+              showNotification(
+                t('accounts.proxy_cooldown_clear_failed', { name: displayName, message }),
+                'error'
+              );
+            } finally {
+              if (
+                isMountedRef.current &&
+                connectionEpochRef.current === openedConnectionEpoch
+              ) {
+                clearingProxyCooldownKeysRef.current.delete(requestKey);
+                setClearingProxyCooldownKeys((prev) => {
+                  if (!prev.has(requestKey)) return prev;
+                  const next = new Set(prev);
+                  next.delete(requestKey);
+                  return next;
+                });
+              }
+            }
+          })();
+        },
+      });
+    },
+    [
+      accountDisplayMode,
+      authFilesRequestScope,
+      batchFieldsUpdating,
+      configurationSaving,
+      connectionFingerprint,
+      disableControls,
+      hasBlockedCooldownTransaction,
+      reloadCooldownState,
+      showConfirmation,
+      showNotification,
+      statusUpdating,
       t,
     ]
   );
@@ -14155,21 +14547,67 @@ export function AccountsPage() {
         : null;
     const selectedGatewayCooldownRecoverAtMs = (() => {
       const raw = selectedRow.raw.next_retry_after ?? selectedRow.raw.nextRetryAfter;
-      if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
-        return raw < 1e12 ? raw * 1000 : raw;
-      }
-      if (typeof raw === 'string' && raw.trim()) {
-        const numeric = Number(raw.trim());
-        if (Number.isFinite(numeric) && numeric > 0) {
-          return numeric < 1e12 ? numeric * 1000 : numeric;
+      const readScalar = (): number | undefined => {
+        if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+          return raw < 1e12 ? raw * 1000 : raw;
         }
-        const parsed = Date.parse(raw.trim());
-        if (Number.isFinite(parsed) && parsed > 0) return parsed;
+        if (typeof raw === 'string' && raw.trim()) {
+          const numeric = Number(raw.trim());
+          if (Number.isFinite(numeric) && numeric > 0) {
+            return numeric < 1e12 ? numeric * 1000 : numeric;
+          }
+          const parsed = Date.parse(raw.trim());
+          if (Number.isFinite(parsed) && parsed > 0) return parsed;
+        }
+        return undefined;
+      };
+      // Authoritative CPA v8 structured state: never bypass readProxyCooldownState
+      // (which excludes auth failures and explicitly expired remaining_seconds).
+      if (Array.isArray(selectedRow.raw.cooldowns)) {
+        return (
+          readProxyCooldownState(selectedRow.raw, Date.now(), { blockPaymentRequired: false })
+            .recoverAtMs ?? undefined
+        );
       }
-      return undefined;
+      return (
+        readScalar() ??
+        readProxyCooldownState(selectedRow.raw, Date.now(), { blockPaymentRequired: false })
+          .recoverAtMs ??
+        undefined
+      );
     })();
     const selectedGatewayCooldown = selectedGatewayInfo?.quota
       ? { recoverAtMs: selectedGatewayCooldownRecoverAtMs }
+      : undefined;
+    const selectedProxyCooldownKey = (() => {
+      const authIndex = normalizeAuthIndex(selectedRow.authIndex);
+      return authIndex ? `${selectedRow.provider}:${authIndex}` : null;
+    })();
+    const clearingSelectedProxyCooldown =
+      selectedProxyCooldownKey !== null && clearingProxyCooldownKeys.has(selectedProxyCooldownKey);
+    // Codex credentials are governed by the unified Codex cooldown workflow
+    // (#quota-cooldown). Do not render a second generic proxy-cooldown card or
+    // action for them, to avoid duplicate cards and disjoint mutation locks.
+    const isCodexCredentialGovernedByCodexWorkflow =
+      selectedRow.provider === CODEX_CONFIG.type;
+    const selectedProxyCooldownState = readProxyCooldownState(selectedRow.raw);
+    const selectedProxyCooldownAvailability = isCodexCredentialGovernedByCodexWorkflow
+      ? { visible: false as const }
+      : getProxyCooldownClearAvailability(selectedRow.raw, {
+          runtimeOnly: selectedRow.runtimeOnly,
+          disabled: selectedRow.disabled,
+        });
+    const selectedProxyCooldownClear = selectedProxyCooldownAvailability.visible
+      ? {
+          onClick: () => clearProxyCooldown(selectedRow),
+          loading: clearingSelectedProxyCooldown,
+          disabled:
+            clearingSelectedProxyCooldown ||
+            disableControls ||
+            configurationSaving ||
+            statusUpdating ||
+            batchFieldsUpdating,
+        }
       : undefined;
     const selectedClearCooldown = (() => {
       if (selectedRow.provider !== CODEX_CONFIG.type || selectedRow.runtimeOnly) return undefined;
@@ -14395,6 +14833,12 @@ export function AccountsPage() {
             }
             gatewayCooldown={selectedGatewayCooldown}
             clearCooldown={selectedClearCooldown}
+            proxyCooldown={
+              selectedProxyCooldownAvailability.visible && selectedProxyCooldownState.active
+                ? { recoverAtMs: selectedProxyCooldownState.recoverAtMs ?? undefined }
+                : undefined
+            }
+            clearProxyCooldown={selectedProxyCooldownClear}
           />
         );
       }
@@ -14551,6 +14995,18 @@ export function AccountsPage() {
               disabled: configurationSaving || resettingSelectedQuota || clearingSelectedCooldown,
             } satisfies DropdownMenuItem,
           ]
+        : []),
+      ...(selectedProxyCooldownClear
+        ? ([
+            { key: 'drawer-proxy-cooldown-divider', type: 'divider' },
+            {
+              key: 'clear-proxy-cooldown',
+              label: t('accounts.proxy_cooldown_clear_button'),
+              icon: <IconRefreshCw size={15} />,
+              onClick: selectedProxyCooldownClear.onClick,
+              disabled: selectedProxyCooldownClear.disabled || selectedProxyCooldownClear.loading,
+            },
+          ] satisfies DropdownMenuItem[])
         : []),
       { key: 'drawer-danger-divider', type: 'divider' },
       {
