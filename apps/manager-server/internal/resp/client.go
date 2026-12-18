@@ -177,7 +177,7 @@ func (c *Client) Auth(key string) error {
 	if text, ok := value.(string); ok && strings.EqualFold(text, "OK") {
 		return nil
 	}
-	return nil
+	return fmt.Errorf("unexpected RESP AUTH reply: %v", value)
 }
 
 func (c *Client) Pop(queue string, side string, count int) ([]string, error) {

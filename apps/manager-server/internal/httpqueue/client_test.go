@@ -442,3 +442,95 @@ func TestClientPopEnforcesEntryAndResponseByteBudgets(t *testing.T) {
 		})
 	}
 }
+
+func TestClientRefusesRedirectsAndNeverForwardsAuthorization(t *testing.T) {
+	for _, code := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			var targetHits atomic.Int32
+			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				targetHits.Add(1)
+				if r.Header.Get("Authorization") != "" {
+					t.Errorf("Authorization reached redirect target: %q", r.Header.Get("Authorization"))
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
+			t.Cleanup(target.Close)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, target.URL+"/redirected", code)
+			}))
+			t.Cleanup(upstream.Close)
+
+			_, err := New(upstream.URL, "management-key").Pop(context.Background(), 1)
+			if err == nil {
+				t.Fatal("redirect was followed instead of refused")
+			}
+			if targetHits.Load() != 0 {
+				t.Fatalf("redirect target received %d requests, want 0", targetHits.Load())
+			}
+		})
+	}
+}
+
+func TestClientWithoutHTTPClientUsesRedirectRefusingDefault(t *testing.T) {
+	var targetHits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+	}))
+	t.Cleanup(target.Close)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	t.Cleanup(upstream.Close)
+
+	client := New(upstream.URL, "management-key")
+	client.HTTPClient = nil
+	if _, err := client.Pop(context.Background(), 1); err == nil {
+		t.Fatal("redirect with nil HTTPClient was followed")
+	}
+	if targetHits.Load() != 0 {
+		t.Fatalf("redirect target received %d requests, want 0", targetHits.Load())
+	}
+}
+
+func TestStatusErrorNeverExposesRawUpstreamBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "secret upstream detail", http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv.Close)
+
+	_, err := New(srv.URL, "management-key").Pop(context.Background(), 1)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	var statusErr *StatusError
+	if !errors.As(err, &statusErr) {
+		t.Fatalf("err = %T %v, want StatusError", err, err)
+	}
+	if strings.Contains(err.Error(), "secret upstream detail") {
+		t.Fatalf("StatusError.Error() leaked upstream body: %q", err.Error())
+	}
+	if statusErr.Body == "" {
+		t.Fatal("Body should still be captured for local diagnostics")
+	}
+}
+
+func TestEndpointAtRejectsStructurallyUnsafeBaseURL(t *testing.T) {
+	for _, base := range []string{
+		"http://user:pass@127.0.0.1:8317",
+		"http://127.0.0.1:8317/a?x=1",
+		"http://127.0.0.1:8317/a#frag",
+		"ftp://127.0.0.1:8317",
+	} {
+		c := &Client{BaseURL: base, ManagementKey: "k"}
+		if _, err := c.endpoint(1); err == nil {
+			t.Fatalf("endpoint(%q) accepted unsafe base URL", base)
+		}
+		if _, err := c.endpointAt(usageQueueV8Path, 1); err == nil {
+			t.Fatalf("endpointAt accepted unsafe base URL %q", base)
+		}
+	}
+	ok := &Client{BaseURL: "http://127.0.0.1:8317", ManagementKey: "k"}
+	if got, err := ok.endpoint(1); err != nil || !strings.HasPrefix(got, "http://127.0.0.1:8317/v8/management/observability/usage/queue?count=1") {
+		t.Fatalf("endpoint() = %q, %v", got, err)
+	}
+}

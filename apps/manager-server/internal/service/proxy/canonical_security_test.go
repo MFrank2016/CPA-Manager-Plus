@@ -135,7 +135,6 @@ func TestV2ProxyEntrypointsRejectNonCanonicalPathsWithoutKeyInjectionOrSideEffec
 		{"ProxyModelList", func(w http.ResponseWriter, r *http.Request) { svc.ProxyModelList(w, r, writeErr, methodNotAllowed) }},
 		{"ProxyV8APIKeysConfig", func(w http.ResponseWriter, r *http.Request) { svc.ProxyV8APIKeysConfig(w, r, writeErr, methodNotAllowed) }},
 		{"ProxyV8ModelsRefresh", func(w http.ResponseWriter, r *http.Request) { svc.ProxyV8ModelsRefresh(w, r, writeErr, methodNotAllowed) }},
-		{"ProxyV8Credentials", func(w http.ResponseWriter, r *http.Request) { svc.ProxyV8Credentials(w, r, writeErr, methodNotAllowed) }},
 		{"ProxyV8OAuth", func(w http.ResponseWriter, r *http.Request) { svc.ProxyV8OAuth(w, r, writeErr, methodNotAllowed) }},
 		{"ProxyV8PluginQuota", func(w http.ResponseWriter, r *http.Request) { svc.ProxyV8PluginQuota(w, r, writeErr, methodNotAllowed) }},
 	}

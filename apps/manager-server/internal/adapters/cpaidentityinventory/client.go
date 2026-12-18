@@ -49,10 +49,22 @@ type client struct {
 	maxResponseBytes int64
 }
 
+// newDefaultHTTPClient returns a bounded, redirect-refusing HTTP client for
+// outbound CPA management requests. Redirects are never followed because the
+// Authorization header carries the CPA management key.
+func newDefaultHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: defaultTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
 // New creates a new CPA identity inventory client.
 func New(httpClient *http.Client, authFilesClient *cpaauthfiles.Client) identityinventory.Client {
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: defaultTimeout}
+		httpClient = newDefaultHTTPClient()
 	}
 	if authFilesClient == nil {
 		authFilesClient = cpaauthfiles.New(httpClient)
@@ -99,7 +111,7 @@ func normalizedHash(raw string) string {
 // FetchMutationEvidence is the only secret-bearing exact-match evidence
 // boundary for explicit API-key mutation. It returns counts and hashes only.
 func FetchMutationEvidence(ctx context.Context, baseURL, managementKey, oldRaw, newRaw string) (identitystore.APIKeyMutationEvidence, error) {
-	c := &client{httpClient: &http.Client{Timeout: defaultTimeout}, timeout: defaultTimeout, maxResponseBytes: maxAPIKeysBytes}
+	c := &client{httpClient: newDefaultHTTPClient(), timeout: defaultTimeout, maxResponseBytes: maxAPIKeysBytes}
 	rawKeys, err := c.fetchRawAPIKeys(ctx, baseURL, managementKey)
 	if err != nil {
 		return identitystore.APIKeyMutationEvidence{}, err

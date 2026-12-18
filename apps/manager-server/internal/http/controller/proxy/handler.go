@@ -94,25 +94,6 @@ func (h *Handler) V8ModelsRefresh(w http.ResponseWriter, r *http.Request) {
 	h.App.ProxyService.ProxyV8ModelsRefresh(w, r, response.Error, response.MethodNotAllowed)
 }
 
-// V8Credentials forwards CPA v8 credential inventory reads for verified admins
-// only, substituting the saved CPA management key upstream.
-func (h *Handler) V8Credentials(w http.ResponseWriter, r *http.Request) {
-	if !proxysvc.IsCanonicalV8CredentialsRequest(r) {
-		rejectNonCanonical(w)
-		return
-	}
-	ok, err := h.App.AdminAuthService.VerifyHeader(r.Context(), r.Header.Get("Authorization"))
-	if err != nil {
-		response.Error(w, http.StatusInternalServerError, err)
-		return
-	}
-	if !ok {
-		response.Error(w, http.StatusUnauthorized, errors.New("invalid admin key"))
-		return
-	}
-	h.App.ProxyService.ProxyV8Credentials(w, r, response.Error, response.MethodNotAllowed)
-}
-
 // V8OAuth forwards the four whitelisted CPA v8 OAuth SIWC management routes for
 // verified admins only, substituting the saved CPA management key upstream.
 func (h *Handler) V8OAuth(w http.ResponseWriter, r *http.Request) {

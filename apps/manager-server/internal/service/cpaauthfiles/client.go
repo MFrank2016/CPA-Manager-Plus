@@ -144,9 +144,21 @@ type Identity struct {
 	AccountIDSnapshot string
 }
 
+// newDefaultHTTPClient returns a bounded, redirect-refusing HTTP client for
+// outbound CPA management requests. Redirects are never followed because the
+// Authorization header carries the CPA management key.
+func newDefaultHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: DefaultTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
 func New(client *http.Client, timeout ...time.Duration) *Client {
 	if client == nil {
-		client = http.DefaultClient
+		client = newDefaultHTTPClient()
 	}
 	d := DefaultTimeout
 	if len(timeout) > 0 && timeout[0] > 0 {

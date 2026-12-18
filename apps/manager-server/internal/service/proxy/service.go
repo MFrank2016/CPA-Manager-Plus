@@ -141,64 +141,64 @@ var errPluginManifestTooLarge = errors.New("plugin extension manifest response e
 var errPluginManifestUnsupportedContentEncoding = errors.New("plugin extension manifest returned unsupported content encoding")
 
 var cpaBuiltinManagementPathHeads = map[string]struct{}{
-	"account-action-candidates":  {},
-	"accounts":                   {},
-	"ampcode":                    {},
-	"api-call":                   {},
-	"api-key-aliases":            {},
-	"api-key-usage":              {},
-	"api-keys":                   {},
-	"auth-files":                 {},
-	"claude-api-key":             {},
-	"codex-api-key":              {},
-	"codex-inspection":           {},
-	"collector":                  {},
-	"config":                     {},
-	"config.yaml":                {},
-	"cpa-connection":             {},
-	"dashboard":                  {},
-	"debug":                      {},
-	"error-logs-max-files":       {},
-	"force-model-prefix":         {},
-	"gemini-api-key":             {},
-	"get-auth-status":            {},
-	"interactions-api-key":       {},
-	"latest-version":             {},
-	"logging-to-file":            {},
-	"logs":                       {},
-	"logs-max-total-size-mb":     {},
-	"max-retry-credentials":      {},
-	"max-retry-interval":         {},
-	"meta-api-key":               {},
-	"model-definitions":          {},
-	"model-prices":               {},
-	"monitoring":                 {},
-	"oauth-callback":             {},
-	"oauth-excluded-models":      {},
-	"oauth-model-alias":          {},
+	"account-action-candidates":   {},
+	"accounts":                    {},
+	"ampcode":                     {},
+	"api-call":                    {},
+	"api-key-aliases":             {},
+	"api-key-usage":               {},
+	"api-keys":                    {},
+	"auth-files":                  {},
+	"claude-api-key":              {},
+	"codex-api-key":               {},
+	"codex-inspection":            {},
+	"collector":                   {},
+	"config":                      {},
+	"config.yaml":                 {},
+	"cpa-connection":              {},
+	"dashboard":                   {},
+	"debug":                       {},
+	"error-logs-max-files":        {},
+	"force-model-prefix":          {},
+	"gemini-api-key":              {},
+	"get-auth-status":             {},
+	"interactions-api-key":        {},
+	"latest-version":              {},
+	"logging-to-file":             {},
+	"logs":                        {},
+	"logs-max-total-size-mb":      {},
+	"max-retry-credentials":       {},
+	"max-retry-interval":          {},
+	"meta-api-key":                {},
+	"model-definitions":           {},
+	"model-prices":                {},
+	"monitoring":                  {},
+	"oauth-callback":              {},
+	"oauth-excluded-models":       {},
+	"oauth-model-alias":           {},
 	"oauth-request-scoped-errors": {},
-	"oauth-session":              {},
-	"openai-compatibility":       {},
-	"plugin-store":               {},
-	"plugins":                    {},
-	"proxy-url":                  {},
-	"quota":                      {},
-	"quota-exceeded":             {},
-	"quota-snapshots":            {},
-	"reload":                     {},
-	"request-error-logs":         {},
-	"request-log":                {},
-	"request-log-by-id":          {},
-	"request-retry":              {},
-	"reset-quota":                {},
-	"routing":                    {},
-	"usage":                      {},
-	"usage-queue":                {},
-	"usage-statistics-enabled":   {},
-	"vertex":                     {},
-	"vertex-api-key":             {},
-	"ws-auth":                    {},
-	"xai-api-key":                {},
+	"oauth-session":               {},
+	"openai-compatibility":        {},
+	"plugin-store":                {},
+	"plugins":                     {},
+	"proxy-url":                   {},
+	"quota":                       {},
+	"quota-exceeded":              {},
+	"quota-snapshots":             {},
+	"reload":                      {},
+	"request-error-logs":          {},
+	"request-log":                 {},
+	"request-log-by-id":           {},
+	"request-retry":               {},
+	"reset-quota":                 {},
+	"routing":                     {},
+	"usage":                       {},
+	"usage-queue":                 {},
+	"usage-statistics-enabled":    {},
+	"vertex":                      {},
+	"vertex-api-key":              {},
+	"ws-auth":                     {},
+	"xai-api-key":                 {},
 }
 
 func New(managerConfigService *managerconfig.Service, stores ...*store.Store) *Service {
@@ -298,6 +298,10 @@ func (s *Service) ProxyPluginManagement(w http.ResponseWriter, r *http.Request, 
 func (s *Service) ProxyPluginManagementWithCallerAuth(w http.ResponseWriter, r *http.Request, writeError func(http.ResponseWriter, int, error)) {
 	if !IsCanonicalProxyRequest(r) || !IsCPAPluginManagementPath(r.URL.Path) {
 		rejectNonCanonicalRequest(w, writeError, errors.New("proxy path must be a CPA plugin management path"))
+		return
+	}
+	if !pluginManagementMethodAllowed(r.Method) {
+		writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
 		return
 	}
 	s.proxyToSavedSetup(w, r, writeError, false, true)
@@ -414,22 +418,6 @@ func (s *Service) ProxyV8ModelsRefresh(w http.ResponseWriter, r *http.Request, w
 		return
 	}
 	if r.Method != http.MethodPost {
-		methodNotAllowed(w)
-		return
-	}
-	s.proxyToSavedSetup(w, r, writeError, true, false)
-}
-
-// ProxyV8Credentials forwards CPA v8 credential inventory reads
-// (`GET /v8/management/credentials`) for verified admins only, substituting the
-// saved CPA management key upstream without exposing sibling v8 credential
-// mutation routes.
-func (s *Service) ProxyV8Credentials(w http.ResponseWriter, r *http.Request, writeError func(http.ResponseWriter, int, error), methodNotAllowed func(http.ResponseWriter)) {
-	if !IsCanonicalProxyRequest(r) || !IsCPAV8CredentialsPath(r.URL.Path) {
-		rejectNonCanonicalRequest(w, writeError, errors.New("proxy path must be "+cpaV8CredentialsPath))
-		return
-	}
-	if r.Method != http.MethodGet {
 		methodNotAllowed(w)
 		return
 	}
@@ -796,7 +784,11 @@ func (s *Service) proxyWithResponseHook(w http.ResponseWriter, r *http.Request, 
 		req.Header.Del(authFileWriteIdentitiesHeader)
 		req.Header.Del(authFileWriteContentSHA256Header)
 		if (r.Method == http.MethodGet && IsCPAV8PluginExtensionManifestPath(originalRequestPath)) ||
-			IsCPAV8APIKeysConfigPath(originalRequestPath) || ownershipMutation.clearAll || len(ownershipMutation.fileNames) > 0 || len(ownershipMutation.ownershipTargets) > 0 {
+			IsCPAV8APIKeysConfigPath(originalRequestPath) || isUncompressedV8ConfigReadPath(originalRequestPath) ||
+			ownershipMutation.clearAll || len(ownershipMutation.fileNames) > 0 || len(ownershipMutation.ownershipTargets) > 0 {
+			// Re-assert the identity encoding after sanitizeUpstreamProxyHeaders so
+			// a caller cannot smuggle `Connection: Accept-Encoding` and strip it,
+			// letting an upstream gzip response reach a manifest/body decoder.
 			deleteProxyHeaderCaseInsensitive(req.Header, "Accept-Encoding")
 			req.Header.Set("Accept-Encoding", "identity")
 		}
@@ -835,6 +827,9 @@ func (s *Service) proxyWithResponseHook(w http.ResponseWriter, r *http.Request, 
 				return err
 			}
 		}
+		// Every proxied management or plugin response drops upstream credential
+		// cookies before it reaches the browser, whichever entry point forwarded it.
+		stripUpstreamSetCookieHeaders(response.Header)
 		if !isPluginResource {
 			stripUpstreamCORSHeaders(response.Header)
 		}
@@ -2736,6 +2731,7 @@ func (s *Service) ProxyModelList(w http.ResponseWriter, r *http.Request, writeEr
 			return errUpstreamInformationalStatus
 		}
 		clearResponseTrailers(response)
+		stripUpstreamSetCookieHeaders(response.Header)
 		stripUpstreamCORSHeaders(response.Header)
 		return nil
 	}
@@ -2985,6 +2981,7 @@ func isCPAV8PluginRoutesSubtree(requestPath string) bool {
 func IsUnexposedCPAV8ManagementSubtreePath(requestPath string) bool {
 	return isCPAV8ManagementSubtree(requestPath) && !IsCPAV8ManagementPath(requestPath)
 }
+
 // IsCanonicalV8APIKeysConfigRequest reports whether r is the one shape of the v8
 // API-key subtree this proxy forwards.
 func IsCanonicalV8APIKeysConfigRequest(r *http.Request) bool {
@@ -3143,6 +3140,7 @@ func IsNonCanonicalV8PluginRouteRequest(r *http.Request) bool {
 	cleaned := cleanRequestPath(r.URL.Path)
 	return isCPAV8PluginRoutesSubtree(cleaned) || isCPAV8PluginRoutesSubtree(strings.TrimSuffix(cleaned, "/"))
 }
+
 // cleanRequestPath mirrors the cleaning http.ServeMux performs before dispatch:
 // duplicate slashes collapse, dot segments resolve, and a trailing slash survives.
 func cleanRequestPath(requestPath string) string {

@@ -125,7 +125,7 @@ func runAccess(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		if controlURL == "" {
 			controlURL = "http://127.0.0.1:9082"
 		}
-		if driver, err := freshrouting.NewHTTPDriver(freshrouting.HTTPConfig{IngressControlURL: controlURL}); err == nil {
+		if driver, err := freshrouting.NewHTTPDriver(freshrouting.HTTPConfig{IngressControlURL: controlURL, ControlToken: freshrouting.IngressControlTokenFromEnv()}); err == nil {
 			// A DB override may name an offline copy; equality includes owner and revision,
 			// so a route from another installation cannot confirm this snapshot.
 			liveCtx, cancel := context.WithTimeout(ctx, 2*time.Second)

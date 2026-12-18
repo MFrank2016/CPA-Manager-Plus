@@ -303,7 +303,12 @@ func New(st *store.Store, managerConfigService *managerconfig.Service, clients .
 }
 
 func NewWithOptions(st *store.Store, managerConfigService *managerconfig.Service, options ServiceOptions, clients ...*http.Client) *Service {
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := &http.Client{
+		Timeout: 30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	if len(clients) > 0 && clients[0] != nil {
 		client = clients[0]
 	}

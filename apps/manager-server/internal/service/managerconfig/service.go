@@ -213,6 +213,11 @@ func (s *Service) Update(ctx context.Context, submitted store.ManagerConfig) (Re
 	if err := model.ValidateCodexInspectionConfig(submitted.CodexInspection); err != nil {
 		return Response{}, err
 	}
+	if strings.TrimSpace(submitted.CPAConnection.CPABaseURL) != "" {
+		if _, err := cpa.ValidateBaseURL(submitted.CPAConnection.CPABaseURL); err != nil {
+			return Response{}, err
+		}
+	}
 	envDays := PositiveOrDefault(s.cfg.UsageArchiveRetentionDays, 30, 30)
 	retentionDaysSubmitted := submitted.Retention.RetentionDaysExplicit || submitted.Retention.RetentionDays != 0
 	if submitted.Retention.Enabled != nil && s.retentionEnabledEnvLocked() &&

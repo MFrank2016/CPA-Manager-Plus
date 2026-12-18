@@ -44,13 +44,22 @@ const (
 	cpaV8ObservabilityLogsRequestsPrefix = "/v8/management/observability/logs/requests"
 	cpaV8ObservabilityUsageAPIKeysPath   = "/v8/management/observability/usage/api-keys"
 
-	cpaV8PluginsStorePath       = "/v8/management/plugins/store"
+	cpaV8PluginsStorePath        = "/v8/management/plugins/store"
 	cpaV8ServerLatestVersionPath = "/v8/management/server/latest-version"
 	cpaV8RequestsAPICallPath     = "/v8/management/requests/api-call"
 )
 
 func isCPAV8ManagementSubtree(requestPath string) bool {
 	return requestPath == cpaV8ManagementPrefix || strings.HasPrefix(requestPath, cpaV8ManagementPrefix+"/")
+}
+
+// isUncompressedV8ConfigReadPath reports whether requestPath is one of the three
+// raw config document routes whose response body CPAMP parses directly, so the
+// outbound request must forbid upstream compression.
+func isUncompressedV8ConfigReadPath(requestPath string) bool {
+	return requestPath == cpaV8ConfigPath ||
+		requestPath == cpaV8ConfigYAMLPath ||
+		requestPath == cpaV8ConfigAccessAPIKeysPath
 }
 
 // isCanonicalV8DynamicSegment mirrors apps/web/src/panel/managementTarget.ts

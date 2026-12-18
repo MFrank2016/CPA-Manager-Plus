@@ -321,8 +321,9 @@ func hasIngressControlByte(s string) bool {
 // ControlHandlerOptions configures optional authenticated control endpoints
 // mounted on the private loopback control listener.
 type ControlHandlerOptions struct {
-	DrainToken string
-	OnDrain    func()
+	DrainToken   string
+	RoutingToken string
+	OnDrain      func()
 }
 
 // ControlHandler is mounted only on a separate private listener. It holds no
@@ -336,6 +337,7 @@ func (f *FreshRoutes) ControlHandler(authority func(context.Context) (FreshRoute
 // authenticated drain support.
 func (f *FreshRoutes) ControlHandlerWithOptions(authority func(context.Context) (FreshRouteState, error), opts ControlHandlerOptions) http.Handler {
 	drainToken := strings.TrimSpace(opts.DrainToken)
+	routingToken := strings.TrimSpace(opts.RoutingToken)
 	var drainOnce sync.Once
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -369,6 +371,20 @@ func (f *FreshRoutes) ControlHandlerWithOptions(authority func(context.Context) 
 		if r.URL.Path != FreshRoutingControlPath {
 			http.NotFound(w, r)
 			return
+		}
+		// Loopback peers keep the historical local probe contract (native
+		// launcher and upgrade scripts). Any other peer must present the shared
+		// control token: an unset token refuses the peer outright instead of
+		// admitting an unauthenticated remote read or projection.
+		if !isLoopbackRemoteAddr(r.RemoteAddr) {
+			if routingToken == "" {
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
+			if !authorizedBearerToken(r.Header.Get("Authorization"), routingToken) {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
 		}
 		switch r.Method {
 		case http.MethodGet:

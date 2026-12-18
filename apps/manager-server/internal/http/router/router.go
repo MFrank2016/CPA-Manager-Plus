@@ -180,27 +180,25 @@ func rootHandler(
 			middleware.WithCORS(appCtx.Config, codexInspectionHandler.Handle)(w, r)
 			return
 		}
-		if strings.HasPrefix(r.URL.Path, "/v0/management/dashboard/") {
+		if hasManagementFamilyPrefix(r.URL.Path, "/v0/management/dashboard") {
 			middleware.WithCORS(appCtx.Config, dashboardHandler.Handle)(w, r)
 			return
 		}
-		if strings.HasPrefix(r.URL.Path, "/v0/management/monitoring/") {
+		if hasManagementFamilyPrefix(r.URL.Path, "/v0/management/monitoring") {
 			middleware.WithCORS(appCtx.Config, monitoringHandler.Handle)(w, r)
 			return
 		}
-		cleanQuotaSnapshotPath := strings.TrimRight(r.URL.Path, "/")
-		if cleanQuotaSnapshotPath == "/v0/management/quota-snapshots" ||
-			cleanQuotaSnapshotPath == "/v0/management/quota-snapshots/query" {
+		if hasManagementFamilyPrefix(r.URL.Path, "/v0/management/quota-snapshots") {
 			middleware.WithCORS(appCtx.Config, quotaSnapshotHandler.Handle)(w, r)
+			return
+		}
+		if hasManagementFamilyPrefix(r.URL.Path, "/v0/management/cpa-connection") {
+			middleware.WithCORS(appCtx.Config, managerConfigHandler.CPAConnection)(w, r)
 			return
 		}
 		cleanUsagePath := strings.TrimRight(r.URL.Path, "/")
 		if cleanUsagePath == "/v0/management/usage" || strings.HasPrefix(cleanUsagePath, "/v0/management/usage/") {
 			middleware.WithCORS(appCtx.Config, usageHandler.Handle)(w, r)
-			return
-		}
-		if strings.TrimRight(r.URL.Path, "/") == "/v0/management/cpa-connection/validate" {
-			middleware.WithCORS(appCtx.Config, managerConfigHandler.ValidateCPAConnection)(w, r)
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/v0/management/") {
@@ -252,4 +250,3 @@ func rootHandler(
 func hasManagementFamilyPrefix(requestPath, family string) bool {
 	return requestPath == family || strings.HasPrefix(requestPath, family+"/")
 }
-

@@ -10,10 +10,12 @@ import (
 	"math"
 	"math/big"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 type UsageConfig struct {
@@ -377,6 +379,69 @@ func NormalizeBaseURL(raw string) string {
 	value = strings.TrimSuffix(value, "/v0/management")
 	value = strings.TrimSuffix(value, "/v0")
 	return value
+}
+
+// ErrInvalidBaseURL reports a CPA BaseURL that is structurally unsafe: it must
+// be an http(s) URL with a clean path prefix, without embedded credentials,
+// query string, fragment or a scheme CPAMP never speaks. Loopback and RFC1918
+// addresses stay allowed because local and Docker CPA deployments legitimately
+// use them.
+var ErrInvalidBaseURL = errors.New("cpaBaseUrl must be an http(s) URL without credentials, query, fragment or path traversal")
+
+// ValidateBaseURL returns the canonical, normalized CPA BaseURL or
+// ErrInvalidBaseURL. NormalizeBaseURL stays permissive for display and legacy
+// comparison; every write path and outbound request builder calls this strict
+// validator first so a URL carrying credentials, a query, a fragment or a
+// traversal segment can never be persisted or concatenated into an outbound
+// request. Clean reverse-proxied subpath prefixes (for example
+// https://example.com/cpa or https://example.com/cpa/v0/management) are
+// allowed and normalized to their prefix (https://example.com/cpa).
+func ValidateBaseURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", ErrInvalidBaseURL
+	}
+	normalized := NormalizeBaseURL(trimmed)
+	if normalized == "" {
+		return "", ErrInvalidBaseURL
+	}
+	if strings.ContainsAny(trimmed, "?#\\%") || strings.IndexFunc(trimmed, func(r rune) bool {
+		return r <= 0x20 || r == 0x7f || unicode.IsSpace(r) || unicode.IsControl(r)
+	}) >= 0 {
+		return "", ErrInvalidBaseURL
+	}
+	parsed, err := url.Parse(normalized)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" || parsed.Hostname() == "" {
+		return "", ErrInvalidBaseURL
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", ErrInvalidBaseURL
+	}
+	if parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" || parsed.Opaque != "" {
+		return "", ErrInvalidBaseURL
+	}
+	// A percent-encoded path or a raw-path mismatch (for example /cpa%2fadmin)
+	// is refused outright: only plain, already-canonical path prefixes are
+	// accepted.
+	if parsed.RawPath != "" {
+		return "", ErrInvalidBaseURL
+	}
+	path := parsed.Path
+	if strings.Contains(path, "\\") {
+		return "", ErrInvalidBaseURL
+	}
+	if path != "" {
+		if !strings.HasPrefix(path, "/") {
+			return "", ErrInvalidBaseURL
+		}
+		for _, segment := range strings.Split(strings.TrimPrefix(path, "/"), "/") {
+			if segment == "" || segment == "." || segment == ".." {
+				return "", ErrInvalidBaseURL
+			}
+		}
+	}
+	return normalized, nil
 }
 
 func decodeJSONObject(data []byte) (map[string]any, error) {
