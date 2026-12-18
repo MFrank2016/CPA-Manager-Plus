@@ -195,6 +195,14 @@ interface AccountQuotaTabProps {
     disabled: boolean;
     disabledReason?: string;
   };
+  proxyCooldown?: {
+    recoverAtMs?: number;
+  };
+  clearProxyCooldown?: {
+    onClick: () => void;
+    loading: boolean;
+    disabled: boolean;
+  };
   claudeResetControl?: ReactNode;
   claudeResetStatus?: ClaudeResetStatus | null;
 }
@@ -210,6 +218,8 @@ export function AccountQuotaTab({
   hasPendingResetIntent,
   gatewayCooldown,
   clearCooldown,
+  proxyCooldown,
+  clearProxyCooldown,
   claudeResetControl,
   claudeResetStatus,
 }: AccountQuotaTabProps) {
@@ -255,6 +265,7 @@ export function AccountQuotaTab({
   const shouldShowCooldownSection = Boolean(
     detailView.quota.cooldown || gatewayCooldown || clearCooldown
   );
+  const shouldShowProxyCooldownSection = Boolean(proxyCooldown);
   const isTruncatedResetCreditList =
     detailView.quota.resetCreditsAvailableCount !== null &&
     detailView.quota.resetCreditsAvailableCount > detailView.quota.resetCreditExpiries.length;
@@ -602,6 +613,47 @@ export function AccountQuotaTab({
                 ) : null}
               </div>
             ) : null}
+          </div>
+        </DrawerSectionCard>
+      ) : null}
+
+      {shouldShowProxyCooldownSection ? (
+        <DrawerSectionCard
+          id="proxy-cooldown"
+          icon={<IconRefreshCw size={15} />}
+          title={t('accounts.proxy_cooldown_title')}
+          headingLevel="h3"
+          hint={t('accounts.proxy_cooldown_description')}
+          metaActions={
+            clearProxyCooldown ? (
+              <Button
+                variant="secondary"
+                size="xs"
+                className={styles.quotaResetAction}
+                data-quota-clear-proxy-cooldown="true"
+                onClick={clearProxyCooldown.onClick}
+                loading={clearProxyCooldown.loading}
+                disabled={clearProxyCooldown.disabled}
+              >
+                <IconRefreshCw size={13} />
+                {t('accounts.proxy_cooldown_clear_button')}
+              </Button>
+            ) : undefined
+          }
+          dataAttributes={{
+            'data-account-proxy-cooldown': 'true',
+            'data-account-detail-anchor': 'proxy-cooldown',
+          }}
+        >
+          <div className={styles.quotaResetCard} data-quota-evidence-panel="proxy-cooldown">
+            <div className={styles.quotaResetCooldown} data-proxy-cooldown-source="gateway">
+              <span>{t('accounts.proxy_cooldown_reason_gateway_retry')}</span>
+              {proxyCooldown?.recoverAtMs ? (
+                <strong>
+                  {formatQuotaResetTimestamp(proxyCooldown.recoverAtMs, i18n.language)}
+                </strong>
+              ) : null}
+            </div>
           </div>
         </DrawerSectionCard>
       ) : null}
