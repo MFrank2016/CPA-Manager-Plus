@@ -4,9 +4,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
-
 )
 
 type v8RouteMatrixCase struct {
@@ -361,4 +362,278 @@ func TestProxyV8ManagementForwardingAndSanitization(t *testing.T) {
 	if unexposedRR.Code != http.StatusNotFound || len(seen) != 0 {
 		t.Fatalf("ProxyManagement unexposed v8 status=%d hits=%d, want 404 and 0 hits", unexposedRR.Code, len(seen))
 	}
+}
+
+func TestProxyV8PluginConfigETagAndConditionalPatch(t *testing.T) {
+	const (
+		savedKey     = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		configPath   = "/v8/management/config/plugins/configs/model-router"
+		strongETagV1 = "\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\""
+		strongETagV2 = "\"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\""
+		strongETagV3 = "\"111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0000\""
+	)
+
+	type upstreamState struct {
+		mu           sync.Mutex
+		currentETag  string
+		currentBody  string
+		nextETag     string
+		deleteStatus int
+		lastMethod   string
+		lastPath     string
+		lastIfMatch  string
+		lastBody     string
+	}
+	state := &upstreamState{
+		currentETag:  strongETagV1,
+		currentBody:  `{"enabled":true,"version":1}`,
+		nextETag:     strongETagV2,
+		deleteStatus: http.StatusOK,
+	}
+	resetState := func(etag, body, next string, deleteStatus int) {
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		state.currentETag = etag
+		state.currentBody = body
+		state.nextETag = next
+		state.deleteStatus = deleteStatus
+		state.lastMethod = ""
+		state.lastPath = ""
+		state.lastIfMatch = ""
+		state.lastBody = ""
+	}
+
+	fixture := newPluginProxyFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != configPath {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		bodyBytes, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("upstream read body: %v", err)
+		}
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		state.lastMethod = r.Method
+		state.lastPath = r.URL.Path
+		state.lastIfMatch = r.Header.Get("If-Match")
+		state.lastBody = string(bodyBytes)
+
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method {
+		case http.MethodGet:
+			w.Header().Set("ETag", state.currentETag)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(state.currentBody))
+		case http.MethodPut:
+			ifMatch := r.Header.Get("If-Match")
+			if ifMatch != "" && ifMatch != state.currentETag {
+				w.Header().Set("ETag", state.currentETag)
+				w.WriteHeader(http.StatusPreconditionFailed)
+				_, _ = w.Write([]byte(`{"error":"etag_mismatch","if_match":` + strconv.Quote(ifMatch) + `}`))
+				return
+			}
+			state.currentBody = string(bodyBytes)
+			state.currentETag = state.nextETag
+			w.Header().Set("ETag", state.currentETag)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(state.currentBody))
+		case http.MethodPatch:
+			ifMatch := r.Header.Get("If-Match")
+			if ifMatch != state.currentETag {
+				w.Header().Set("ETag", state.currentETag)
+				w.WriteHeader(http.StatusPreconditionFailed)
+				_, _ = w.Write([]byte(`{"error":"etag_mismatch","if_match":` + strconv.Quote(ifMatch) + `}`))
+				return
+			}
+			state.currentBody = string(bodyBytes)
+			state.currentETag = state.nextETag
+			w.Header().Set("ETag", state.currentETag)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(state.currentBody))
+		case http.MethodDelete:
+			ifMatch := r.Header.Get("If-Match")
+			if ifMatch != "" && ifMatch != state.currentETag {
+				w.Header().Set("ETag", state.currentETag)
+				w.WriteHeader(http.StatusPreconditionFailed)
+				_, _ = w.Write([]byte(`{"error":"etag_mismatch","if_match":` + strconv.Quote(ifMatch) + `}`))
+				return
+			}
+			state.currentBody = ""
+			state.currentETag = ""
+			if state.deleteStatus == http.StatusNoContent {
+				w.Header().Del("Content-Type")
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"deleted":true}`))
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	})
+	svc := fixture.service
+	methodNotAllowed := func(w http.ResponseWriter) {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+
+	t.Run("get_returns_200_with_strong_quoted_etag", func(t *testing.T) {
+		resetState(strongETagV1, `{"enabled":true,"version":1}`, strongETagV2, http.StatusOK)
+		before := len(*fixture.upstreamAuthorizations)
+		getRec := httptest.NewRecorder()
+		svc.ProxyV8Management(getRec, httptest.NewRequest(http.MethodGet, configPath, nil), writeProxyError, methodNotAllowed)
+		if getRec.Code != http.StatusOK || getRec.Header().Get("ETag") != strongETagV1 || getRec.Body.String() != `{"enabled":true,"version":1}` {
+			t.Fatalf("GET config = (status=%d, etag=%q, body=%q)", getRec.Code, getRec.Header().Get("ETag"), getRec.Body.String())
+		}
+		if len(*fixture.upstreamAuthorizations) != before+1 || (*fixture.upstreamAuthorizations)[before] != "Bearer "+savedKey {
+			t.Fatalf("GET authorization = %v, want saved management key", (*fixture.upstreamAuthorizations)[before:])
+		}
+	})
+
+	t.Run("put_unconditional_updates_config_and_returns_strong_quoted_etag", func(t *testing.T) {
+		resetState(strongETagV1, `{"enabled":true,"version":1}`, strongETagV2, http.StatusOK)
+		putReq := httptest.NewRequest(http.MethodPut, configPath, strings.NewReader(`{"enabled":true,"version":2}`))
+		putReq.Header.Set("Content-Type", "application/json")
+		putRec := httptest.NewRecorder()
+		svc.ProxyV8Management(putRec, putReq, writeProxyError, methodNotAllowed)
+		if putRec.Code != http.StatusOK || putRec.Header().Get("ETag") != strongETagV2 || putRec.Body.String() != `{"enabled":true,"version":2}` {
+			t.Fatalf("PUT config = (status=%d, etag=%q, body=%q)", putRec.Code, putRec.Header().Get("ETag"), putRec.Body.String())
+		}
+	})
+
+	t.Run("put_with_matching_if_match_returns_200_and_updated_etag", func(t *testing.T) {
+		resetState(strongETagV1, `{"enabled":true,"version":1}`, strongETagV2, http.StatusOK)
+		before := len(*fixture.upstreamAuthorizations)
+		putReq := httptest.NewRequest(http.MethodPut, configPath, strings.NewReader(`{"enabled":true,"version":2}`))
+		putReq.Header.Set("Content-Type", "application/json")
+		putReq.Header.Set("Authorization", "Bearer caller-token-must-not-forward")
+		putReq.Header.Set("If-Match", strongETagV1)
+		putRec := httptest.NewRecorder()
+		svc.ProxyV8Management(putRec, putReq, writeProxyError, methodNotAllowed)
+		if putRec.Code != http.StatusOK || putRec.Header().Get("ETag") != strongETagV2 || putRec.Body.String() != `{"enabled":true,"version":2}` {
+			t.Fatalf("conditional PUT config = (status=%d, etag=%q, body=%q), want (200, %q, updated body)", putRec.Code, putRec.Header().Get("ETag"), putRec.Body.String(), strongETagV2)
+		}
+		state.mu.Lock()
+		gotIfMatch := state.lastIfMatch
+		state.mu.Unlock()
+		if gotIfMatch != strongETagV1 {
+			t.Fatalf("upstream PUT If-Match = %q, want %q", gotIfMatch, strongETagV1)
+		}
+		if len(*fixture.upstreamAuthorizations) != before+1 || (*fixture.upstreamAuthorizations)[before] != "Bearer "+savedKey {
+			t.Fatalf("conditional PUT authorization = %v, want saved management key", (*fixture.upstreamAuthorizations)[before:])
+		}
+	})
+
+	t.Run("put_with_stale_if_match_returns_412", func(t *testing.T) {
+		resetState(strongETagV2, `{"enabled":true,"version":2}`, strongETagV3, http.StatusOK)
+		putReq := httptest.NewRequest(http.MethodPut, configPath, strings.NewReader(`{"enabled":false,"version":99}`))
+		putReq.Header.Set("Content-Type", "application/json")
+		putReq.Header.Set("If-Match", strongETagV1)
+		putRec := httptest.NewRecorder()
+		svc.ProxyV8Management(putRec, putReq, writeProxyError, methodNotAllowed)
+		if putRec.Code != http.StatusPreconditionFailed || putRec.Header().Get("ETag") != strongETagV2 {
+			t.Fatalf("stale PUT config = (status=%d, etag=%q, body=%q), want (412, %q)", putRec.Code, putRec.Header().Get("ETag"), putRec.Body.String(), strongETagV2)
+		}
+		if got, want := putRec.Body.String(), `{"error":"etag_mismatch","if_match":`+strconv.Quote(strongETagV1)+`}`; got != want {
+			t.Fatalf("stale PUT upstream body = %q, want %q", got, want)
+		}
+		// Confirm the failed precondition left the stored config untouched.
+		getRec := httptest.NewRecorder()
+		svc.ProxyV8Management(getRec, httptest.NewRequest(http.MethodGet, configPath, nil), writeProxyError, methodNotAllowed)
+		if getRec.Code != http.StatusOK || getRec.Header().Get("ETag") != strongETagV2 || getRec.Body.String() != `{"enabled":true,"version":2}` {
+			t.Fatalf("post-412 GET config = (status=%d, etag=%q, body=%q)", getRec.Code, getRec.Header().Get("ETag"), getRec.Body.String())
+		}
+	})
+
+	t.Run("patch_with_matching_if_match_returns_200_and_advances_etag", func(t *testing.T) {
+		resetState(strongETagV2, `{"enabled":true,"version":2}`, strongETagV3, http.StatusOK)
+		matchPatchReq := httptest.NewRequest(http.MethodPatch, configPath, strings.NewReader(`{"enabled":false,"version":3}`))
+		matchPatchReq.Header.Set("Content-Type", "application/json")
+		matchPatchReq.Header.Set("If-Match", strongETagV2)
+		matchPatchRec := httptest.NewRecorder()
+		svc.ProxyV8Management(matchPatchRec, matchPatchReq, writeProxyError, methodNotAllowed)
+		if matchPatchRec.Code != http.StatusOK || matchPatchRec.Header().Get("ETag") != strongETagV3 || matchPatchRec.Body.String() != `{"enabled":false,"version":3}` {
+			t.Fatalf("matching PATCH config = (status=%d, etag=%q, body=%q)", matchPatchRec.Code, matchPatchRec.Header().Get("ETag"), matchPatchRec.Body.String())
+		}
+	})
+
+	t.Run("patch_with_stale_if_match_returns_412", func(t *testing.T) {
+		resetState(strongETagV3, `{"enabled":false,"version":3}`, "", http.StatusOK)
+		stalePatchReq := httptest.NewRequest(http.MethodPatch, configPath, strings.NewReader(`{"enabled":true}`))
+		stalePatchReq.Header.Set("Content-Type", "application/json")
+		stalePatchReq.Header.Set("If-Match", strongETagV1)
+		stalePatchRec := httptest.NewRecorder()
+		svc.ProxyV8Management(stalePatchRec, stalePatchReq, writeProxyError, methodNotAllowed)
+		if stalePatchRec.Code != http.StatusPreconditionFailed || stalePatchRec.Header().Get("ETag") != strongETagV3 {
+			t.Fatalf("stale PATCH config = (status=%d, etag=%q, body=%q), want 412 and %q", stalePatchRec.Code, stalePatchRec.Header().Get("ETag"), stalePatchRec.Body.String(), strongETagV3)
+		}
+		if got, want := stalePatchRec.Body.String(), `{"error":"etag_mismatch","if_match":`+strconv.Quote(strongETagV1)+`}`; got != want {
+			t.Fatalf("stale PATCH upstream body = %q, expected forwarded stale If-Match", got)
+		}
+	})
+
+	t.Run("delete_forwards_cleanly_for_200_and_204", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			status   int
+			ifMatch  string
+			wantBody string
+		}{
+			{name: "200_ok", status: http.StatusOK, wantBody: `{"deleted":true}`},
+			{name: "204_no_content", status: http.StatusNoContent, ifMatch: strongETagV3, wantBody: ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				resetState(strongETagV3, `{"enabled":false,"version":3}`, "", tc.status)
+				before := len(*fixture.upstreamAuthorizations)
+				delReq := httptest.NewRequest(http.MethodDelete, configPath, nil)
+				delReq.Header.Set("Authorization", "Bearer caller-token-must-not-forward")
+				if tc.ifMatch != "" {
+					delReq.Header.Set("If-Match", tc.ifMatch)
+				}
+				delRec := httptest.NewRecorder()
+				svc.ProxyV8Management(delRec, delReq, writeProxyError, methodNotAllowed)
+				if delRec.Code != tc.status || delRec.Body.String() != tc.wantBody {
+					t.Fatalf("DELETE %s = (status=%d, body=%q), want (%d, %q)", tc.name, delRec.Code, delRec.Body.String(), tc.status, tc.wantBody)
+				}
+				if tc.status == http.StatusNoContent {
+					if got := delRec.Header().Get("Content-Length"); got != "" {
+						t.Fatalf("DELETE 204 Content-Length = %q, want empty", got)
+					}
+				}
+				state.mu.Lock()
+				gotMethod := state.lastMethod
+				gotPath := state.lastPath
+				gotIfMatch := state.lastIfMatch
+				gotBody := state.lastBody
+				state.mu.Unlock()
+				if gotMethod != http.MethodDelete || gotPath != configPath || gotIfMatch != tc.ifMatch || gotBody != "" {
+					t.Fatalf("upstream DELETE = (method=%q, path=%q, if_match=%q, body=%q), want (DELETE, %q, %q, \"\")", gotMethod, gotPath, gotIfMatch, gotBody, configPath, tc.ifMatch)
+				}
+				if len(*fixture.upstreamAuthorizations) != before+1 || (*fixture.upstreamAuthorizations)[before] != "Bearer "+savedKey {
+					t.Fatalf("DELETE authorization = %v, want saved management key", (*fixture.upstreamAuthorizations)[before:])
+				}
+			})
+		}
+	})
+
+	t.Run("delete_with_stale_if_match_returns_412", func(t *testing.T) {
+		resetState(strongETagV3, `{"enabled":false,"version":3}`, "", http.StatusOK)
+		delReq := httptest.NewRequest(http.MethodDelete, configPath, nil)
+		delReq.Header.Set("If-Match", strongETagV1)
+		delRec := httptest.NewRecorder()
+		svc.ProxyV8Management(delRec, delReq, writeProxyError, methodNotAllowed)
+		if delRec.Code != http.StatusPreconditionFailed || delRec.Header().Get("ETag") != strongETagV3 {
+			t.Fatalf("stale DELETE = (status=%d, etag=%q), want (412, %q)", delRec.Code, delRec.Header().Get("ETag"), strongETagV3)
+		}
+		if got, want := delRec.Body.String(), `{"error":"etag_mismatch","if_match":`+strconv.Quote(strongETagV1)+`}`; got != want {
+			t.Fatalf("stale DELETE upstream body = %q, want %q", got, want)
+		}
+		state.mu.Lock()
+		unchangedBody := state.currentBody
+		unchangedETag := state.currentETag
+		state.mu.Unlock()
+		if unchangedBody != `{"enabled":false,"version":3}` || unchangedETag != strongETagV3 {
+			t.Fatalf("stale DELETE mutated upstream state: body=%q etag=%q", unchangedBody, unchangedETag)
+		}
+	})
 }

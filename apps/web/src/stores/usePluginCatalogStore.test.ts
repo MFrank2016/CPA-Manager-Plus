@@ -40,7 +40,17 @@ const { memoryStorage, windowBus } = vi.hoisted(() => {
 
 import i18n from '@/i18n';
 import { pluginsApi } from '@/services/api/plugins';
-import type { PluginExtensionManifest, PluginListEntry, PluginListResponse } from '@/types';
+import type {
+  PluginExtensionManifest,
+  PluginExtensionManifestFetchResult,
+  PluginListEntry,
+  PluginListResponse,
+} from '@/types';
+import {
+  __resetPluginHostBridgeRegistryForTests,
+  isPluginHostBridgeRegistered,
+  registerPluginHostBridge,
+} from '@/features/plugins/pluginHostBridgeRegistry';
 import { useAuthStore } from './useAuthStore';
 import {
   PLUGIN_CATALOG_STALE_TTL_MS,
@@ -651,6 +661,343 @@ describe('usePluginCatalogStore', () => {
     const revBeforeEvent = usePluginCatalogStore.getState().catalogRevision;
     windowBus.dispatchEvent(new Event('unauthorized'));
     expect(usePluginCatalogStore.getState().catalogRevision).toBe(revBeforeEvent + 1);
+  });
+
+  it('clears all plugin host bridges across all 5 clearing and revocation paths', async () => {
+    __resetPluginHostBridgeRegistryForTests();
+    const registerMockFrame = (apiBase = 'https://panel.example.test/ctrl/api/v2/cpamp') => {
+      const iframe = {
+        isConnected: true,
+        contentWindow: {},
+      } as unknown as HTMLIFrameElement;
+      const epoch = registerPluginHostBridge(iframe, { pluginId: 'workbuddy', apiBase });
+      expect(epoch).not.toBeNull();
+      return iframe;
+    };
+
+    // 1. clearCatalog() & reset()
+    const apiBase = 'https://panel.example.test/ctrl/api/v2/cpamp';
+    connectAuth({ apiBase });
+    const frameClear = registerMockFrame(apiBase);
+    usePluginCatalogStore.getState().clearCatalog();
+    expect(isPluginHostBridgeRegistered(frameClear)).toBe(false);
+
+    const frameReset = registerMockFrame(apiBase);
+    usePluginCatalogStore.getState().reset();
+    expect(isPluginHostBridgeRegistered(frameReset)).toBe(false);
+
+    // 2. ensureLoaded catch on 401/403/404
+    for (const status of [401, 403, 404]) {
+      connectAuth({ apiBase, managementKey: `key-${status}` });
+      const frameErr = registerMockFrame(apiBase);
+      vi.spyOn(pluginsApi, 'list').mockRejectedValueOnce({ status, message: `HTTP ${status}` });
+      await usePluginCatalogStore.getState().ensureLoaded({ force: true });
+      expect(usePluginCatalogStore.getState().status).toBe('revoked');
+      expect(isPluginHostBridgeRegistered(frameErr)).toBe(false);
+    }
+
+    // 3. revokeImmediately on manifest 401/403
+    connectAuth({ apiBase, managementKey: 'key-manifest-401' });
+    const frameManifestRevoke = registerMockFrame(apiBase);
+    vi.spyOn(pluginsApi, 'list').mockResolvedValueOnce({
+      pluginsEnabled: true,
+      pluginsDir: 'plugins',
+      plugins: [makePlugin({ id: 'workbuddy' })],
+    });
+    vi.spyOn(pluginsApi, 'getExtensionManifest').mockResolvedValueOnce({
+      status: 'unauthorized',
+      httpStatus: 403,
+    });
+    await usePluginCatalogStore.getState().ensureLoaded({ force: true });
+    expect(usePluginCatalogStore.getState().status).toBe('revoked');
+    expect(isPluginHostBridgeRegistered(frameManifestRevoke)).toBe(false);
+
+    // 4. useAuthStore.subscribe direct scope transition
+    connectAuth({ apiBase, managementKey: 'key-scope-1' });
+    const frameScope = registerMockFrame(apiBase);
+    expect(isPluginHostBridgeRegistered(frameScope)).toBe(true);
+    connectAuth({ apiBase, managementKey: 'key-scope-2' });
+    expect(isPluginHostBridgeRegistered(frameScope)).toBe(false);
+
+    // 5. window 'unauthorized' event
+    connectAuth({ apiBase, managementKey: 'key-unauth-evt' });
+    const frameUnauth = registerMockFrame(apiBase);
+    expect(isPluginHostBridgeRegistered(frameUnauth)).toBe(true);
+    windowBus.dispatchEvent(new Event('unauthorized'));
+    expect(usePluginCatalogStore.getState().status).toBe('revoked');
+    expect(isPluginHostBridgeRegistered(frameUnauth)).toBe(false);
+    __resetPluginHostBridgeRegistryForTests();
+  });
+
+  it('coalesces concurrent same-scope refreshCatalogCoalesced calls and classifies terminal outcomes accurately', async () => {
+    // Disconnected -> unavailable without network call
+    const listSpy = vi.spyOn(pluginsApi, 'list');
+    expect(await usePluginCatalogStore.getState().refreshCatalogCoalesced()).toBe('unavailable');
+    expect(listSpy).not.toHaveBeenCalled();
+
+    // Concurrent calls in same scope share one forced refresh without aborting each other
+    connectAuth({ apiBase: 'https://panel.example.test', managementKey: 'k-coalesce' });
+    let resolveFirst!: (resp: PluginListResponse) => void;
+    listSpy.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveFirst = resolve;
+        })
+    );
+    const p1 = usePluginCatalogStore.getState().refreshCatalogCoalesced();
+    const p2 = usePluginCatalogStore.getState().refreshCatalogCoalesced();
+    expect(listSpy).toHaveBeenCalledTimes(1);
+    resolveFirst({
+      pluginsEnabled: true,
+      pluginsDir: 'plugins',
+      plugins: [makePlugin({ id: 'plain', managementRoutes: [] })],
+    });
+    expect(await Promise.all([p1, p2])).toEqual(['ok', 'ok']);
+
+    // pluginsEnabled: false -> unavailable
+    listSpy.mockResolvedValueOnce({
+      pluginsEnabled: false,
+      pluginsDir: 'plugins',
+      plugins: [],
+    });
+    expect(await usePluginCatalogStore.getState().refreshCatalogCoalesced()).toBe('unavailable');
+
+    // 500 error -> failed
+    listSpy.mockRejectedValueOnce({ status: 500, message: 'Server error' });
+    expect(await usePluginCatalogStore.getState().refreshCatalogCoalesced()).toBe('failed');
+
+    // Scope change mid-refresh -> superseded
+    let resolveSupersede!: (resp: PluginListResponse) => void;
+    listSpy.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSupersede = resolve;
+        })
+    );
+    const pSuperseded = usePluginCatalogStore.getState().refreshCatalogCoalesced();
+    connectAuth({ apiBase: 'https://panel.example.test', managementKey: 'k-next-scope' });
+    resolveSupersede({
+      pluginsEnabled: true,
+      pluginsDir: 'plugins',
+      plugins: [],
+    });
+    expect(await pSuperseded).toBe('superseded');
+
+    // 401 failure -> revoked, and subsequent refreshCatalogCoalesced short-circuits to revoked without network retry
+    listSpy.mockRejectedValueOnce({ status: 401, message: 'Unauthorized' });
+    expect(await usePluginCatalogStore.getState().refreshCatalogCoalesced()).toBe('revoked');
+    const callCountAfterRevoke = listSpy.mock.calls.length;
+    expect(await usePluginCatalogStore.getState().refreshCatalogCoalesced()).toBe('revoked');
+    expect(listSpy).toHaveBeenCalledTimes(callCountAfterRevoke);
+  });
+
+  it('aborts pluginsApi.list signal and prevents callers from joining a superseded epoch after invalidate() or concurrent ensureLoaded({ force: true })', async () => {
+    connectAuth({ apiBase: 'https://panel.example.test', managementKey: 'k-epoch' });
+
+    const signals: Array<AbortSignal | undefined> = [];
+    const resolvers: Array<(resp: PluginListResponse) => void> = [];
+    const listSpy = vi.spyOn(pluginsApi, 'list').mockImplementation((_scope, options) => {
+      signals.push(options?.signal);
+      return new Promise<PluginListResponse>((resolve) => {
+        resolvers.push(resolve);
+      });
+    });
+
+    // 1. invalidate() supersedes in-flight refreshCatalogCoalesced and aborts its signal
+    const p1 = usePluginCatalogStore.getState().refreshCatalogCoalesced();
+    expect(listSpy).toHaveBeenCalledTimes(1);
+    expect(signals[0]?.aborted).toBe(false);
+
+    usePluginCatalogStore.getState().invalidate();
+    expect(signals[0]?.aborted).toBe(true);
+
+    // New caller BEFORE p1 resolves must NOT join superseded p1
+    const p2 = usePluginCatalogStore.getState().refreshCatalogCoalesced();
+    expect(listSpy).toHaveBeenCalledTimes(2);
+    expect(signals[1]?.aborted).toBe(false);
+
+    resolvers[0]({ pluginsEnabled: true, pluginsDir: 'plugins', plugins: [makePlugin({ id: 'stale', managementRoutes: [] })] });
+    resolvers[1]({ pluginsEnabled: true, pluginsDir: 'plugins', plugins: [makePlugin({ id: 'fresh', managementRoutes: [] })] });
+    expect(await p1).toBe('superseded');
+    expect(await p2).toBe('ok');
+    expect(usePluginCatalogStore.getState().plugins.map((p) => p.id)).toEqual(['fresh']);
+
+    // 2. Concurrent ensureLoaded({ force: true }) supersedes in-flight refreshCatalogCoalesced
+    const p3 = usePluginCatalogStore.getState().refreshCatalogCoalesced();
+    expect(listSpy).toHaveBeenCalledTimes(3);
+    expect(signals[2]?.aborted).toBe(false);
+
+    const pForce = usePluginCatalogStore.getState().ensureLoaded({ force: true });
+    expect(listSpy).toHaveBeenCalledTimes(4);
+    expect(signals[2]?.aborted).toBe(true);
+    expect(signals[3]?.aborted).toBe(false);
+
+    // Subsequent refreshCatalogCoalesced must NOT join superseded p3
+    const p4 = usePluginCatalogStore.getState().refreshCatalogCoalesced();
+    expect(listSpy).toHaveBeenCalledTimes(5);
+    expect(signals[3]?.aborted).toBe(true);
+    expect(signals[4]?.aborted).toBe(false);
+
+    resolvers[2]({ pluginsEnabled: true, pluginsDir: 'plugins', plugins: [] });
+    resolvers[3]({ pluginsEnabled: true, pluginsDir: 'plugins', plugins: [] });
+    resolvers[4]({ pluginsEnabled: true, pluginsDir: 'plugins', plugins: [makePlugin({ id: 'latest', managementRoutes: [] })] });
+
+    await pForce;
+    expect(await p3).toBe('superseded');
+    expect(await p4).toBe('ok');
+    expect(usePluginCatalogStore.getState().plugins.map((p) => p.id)).toEqual(['latest']);
+  });
+
+  it('retains valid cached manifest during same-artifact generation refresh and drops immediately on changed artifactSha256 or disabled/fused/removed manifest route', async () => {
+    connectAuth({ apiBase: 'https://panel.example.test', managementKey: 'k-manifest-retain' });
+    const shaA = 'a'.repeat(64);
+    const shaB = 'b'.repeat(64);
+    const m1: PluginExtensionManifest = {
+      schemaVersion: 1,
+      drawerTabs: [
+        {
+          id: 'quota',
+          target: 'account-detail',
+          providers: ['wb'],
+          label: { en: 'Quota v1' },
+          entry: '/v0/resource/plugins/wb/quota.html',
+          order: 0,
+        },
+      ],
+    };
+    const m2: PluginExtensionManifest = {
+      schemaVersion: 1,
+      drawerTabs: [
+        {
+          id: 'quota',
+          target: 'account-detail',
+          providers: ['wb'],
+          label: { en: 'Quota v2' },
+          entry: '/v0/resource/plugins/wb/quota.html',
+          order: 0,
+        },
+      ],
+    };
+
+    const listSpy = vi.spyOn(pluginsApi, 'list');
+    const manifestSpy = vi.spyOn(pluginsApi, 'getExtensionManifest');
+
+    // Initial load: gen 1, shaA
+    listSpy.mockResolvedValueOnce({
+      pluginsEnabled: true,
+      pluginsDir: 'plugins',
+      plugins: [makePlugin({ id: 'wb', runtimeGeneration: 1, artifactSha256: shaA })],
+    });
+    manifestSpy.mockResolvedValueOnce({ status: 'ok', manifest: m1 });
+    await usePluginCatalogStore.getState().ensureLoaded({ force: true });
+    expect(usePluginCatalogStore.getState().manifestsByPluginId).toEqual({ wb: m1 });
+
+    // Same-artifact generation bump (gen 1 -> gen 2, SAME shaA) -> retains m1 while manifest fetch is pending
+    let resolveSameSha!: (res: PluginExtensionManifestFetchResult) => void;
+    listSpy.mockResolvedValueOnce({
+      pluginsEnabled: true,
+      pluginsDir: 'plugins',
+      plugins: [makePlugin({ id: 'wb', runtimeGeneration: 2, artifactSha256: shaA })],
+    });
+    manifestSpy.mockImplementationOnce(
+      () =>
+        new Promise<PluginExtensionManifestFetchResult>((resolve) => {
+          resolveSameSha = resolve;
+        })
+    );
+    const sameShaPromise = usePluginCatalogStore.getState().ensureLoaded({ force: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(usePluginCatalogStore.getState().manifestStatesByPluginId.wb).toBe('loading');
+    expect(usePluginCatalogStore.getState().manifestsByPluginId).toEqual({ wb: m1 });
+    resolveSameSha({ status: 'ok', manifest: m2 });
+    await sameShaPromise;
+    expect(usePluginCatalogStore.getState().manifestsByPluginId).toEqual({ wb: m2 });
+
+    // Changed artifactSha256 (shaA -> shaB) -> drops cached manifest IMMEDIATELY while loading
+    let resolveNewSha!: (res: PluginExtensionManifestFetchResult) => void;
+    listSpy.mockResolvedValueOnce({
+      pluginsEnabled: true,
+      pluginsDir: 'plugins',
+      plugins: [makePlugin({ id: 'wb', runtimeGeneration: 3, artifactSha256: shaB })],
+    });
+    manifestSpy.mockImplementationOnce(
+      () =>
+        new Promise<PluginExtensionManifestFetchResult>((resolve) => {
+          resolveNewSha = resolve;
+        })
+    );
+    const newShaPromise = usePluginCatalogStore.getState().ensureLoaded({ force: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(usePluginCatalogStore.getState().manifestStatesByPluginId.wb).toBe('loading');
+    expect(usePluginCatalogStore.getState().manifestsByPluginId).toEqual({});
+    resolveNewSha({ status: 'ok', manifest: m2 });
+    await newShaPromise;
+    expect(usePluginCatalogStore.getState().manifestsByPluginId).toEqual({ wb: m2 });
+
+    // Fused -> drops immediately
+    listSpy.mockResolvedValueOnce({
+      pluginsEnabled: true,
+      pluginsDir: 'plugins',
+      plugins: [makePlugin({ id: 'wb', runtimeGeneration: 3, artifactSha256: shaB, fused: true })],
+    });
+    await usePluginCatalogStore.getState().ensureLoaded({ force: true });
+    expect(usePluginCatalogStore.getState().manifestsByPluginId).toEqual({});
+    expect(usePluginCatalogStore.getState().manifestStatesByPluginId.wb).toBe('absent');
+
+    // Re-enable to verify disabled drops immediately
+    listSpy.mockResolvedValueOnce({
+      pluginsEnabled: true,
+      pluginsDir: 'plugins',
+      plugins: [makePlugin({ id: 'wb', runtimeGeneration: 4, artifactSha256: shaB })],
+    });
+    manifestSpy.mockResolvedValueOnce({ status: 'ok', manifest: m2 });
+    await usePluginCatalogStore.getState().ensureLoaded({ force: true });
+    expect(usePluginCatalogStore.getState().manifestsByPluginId).toEqual({ wb: m2 });
+
+    listSpy.mockResolvedValueOnce({
+      pluginsEnabled: true,
+      pluginsDir: 'plugins',
+      plugins: [
+        makePlugin({
+          id: 'wb',
+          runtimeGeneration: 4,
+          artifactSha256: shaB,
+          enabled: false,
+          effectiveEnabled: false,
+        }),
+      ],
+    });
+    await usePluginCatalogStore.getState().ensureLoaded({ force: true });
+    expect(usePluginCatalogStore.getState().manifestsByPluginId).toEqual({});
+    expect(usePluginCatalogStore.getState().manifestStatesByPluginId.wb).toBe('absent');
+
+    // Re-enable to verify manifest route removal drops immediately
+    listSpy.mockResolvedValueOnce({
+      pluginsEnabled: true,
+      pluginsDir: 'plugins',
+      plugins: [makePlugin({ id: 'wb', runtimeGeneration: 5, artifactSha256: shaB })],
+    });
+    manifestSpy.mockResolvedValueOnce({ status: 'ok', manifest: m2 });
+    await usePluginCatalogStore.getState().ensureLoaded({ force: true });
+    expect(usePluginCatalogStore.getState().manifestsByPluginId).toEqual({ wb: m2 });
+
+    listSpy.mockResolvedValueOnce({
+      pluginsEnabled: true,
+      pluginsDir: 'plugins',
+      plugins: [
+        makePlugin({
+          id: 'wb',
+          runtimeGeneration: 5,
+          artifactSha256: shaB,
+          managementRoutes: [],
+        }),
+      ],
+    });
+    await usePluginCatalogStore.getState().ensureLoaded({ force: true });
+    expect(usePluginCatalogStore.getState().manifestsByPluginId).toEqual({});
+    expect(usePluginCatalogStore.getState().manifestStatesByPluginId.wb).toBe('absent');
   });
 });
 
