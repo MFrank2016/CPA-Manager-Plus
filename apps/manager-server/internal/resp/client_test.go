@@ -659,3 +659,35 @@ func TestClientIdleCloseAtFrameBoundaryVsMidFrameAndBufferedState(t *testing.T) 
 		}
 	})
 }
+
+func TestAuthFailsClosedOnNonOKReply(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		response string
+		ok       bool
+	}{
+		{"ok", "+OK\r\n", true},
+		{"lowercase ok", "+ok\r\n", true},
+		{"generic string", "+PONG\r\n", false},
+		{"integer", ":1\r\n", false},
+		{"null", "$-1\r\n", false},
+		{"array", "*0\r\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, server := newPipeClient(t)
+			done := make(chan error, 1)
+			go func() {
+				done <- client.Auth("secret")
+			}()
+			readRequest(t, server, "*2\r\n$4\r\nAUTH\r\n$6\r\nsecret\r\n")
+			writeResponse(t, server, tc.response)
+			err := <-done
+			if tc.ok && err != nil {
+				t.Fatalf("Auth(%s) returned error: %v", tc.response, err)
+			}
+			if !tc.ok && err == nil {
+				t.Fatalf("Auth(%s) accepted non-OK reply", tc.response)
+			}
+		})
+	}
+}

@@ -512,3 +512,56 @@ func TestDrainServersWaitsForHijackedStreamAndEnforcesTimeout(t *testing.T) {
 		t.Fatalf("drainServers timeout error = %v, want DeadlineExceeded", err)
 	}
 }
+
+func TestLoadConfigDefaultsControlAddrToLoopback(t *testing.T) {
+	t.Parallel()
+	cfg, err := loadConfig(func(string) string { return "" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.controlAddr != "127.0.0.1:9082" {
+		t.Fatalf("default controlAddr = %q, want 127.0.0.1:9082", cfg.controlAddr)
+	}
+}
+
+func TestLoadConfigRefusesNonLoopbackControlWithoutToken(t *testing.T) {
+	t.Parallel()
+	for _, addr := range []string{"0.0.0.0:9082", ":9082", "[::]:9082", "192.168.1.5:9082"} {
+		_, err := loadConfig(func(key string) string {
+			if key == "CPAMP_INGRESS_CONTROL_ADDR" {
+				return addr
+			}
+			return ""
+		})
+		if err == nil {
+			t.Fatalf("loadConfig accepted non-loopback %q with no token", addr)
+		}
+	}
+	// A loopback bind stays token-optional for the native launcher probes.
+	for _, addr := range []string{"127.0.0.1:9082", "localhost:9082", "[::1]:9082"} {
+		if _, err := loadConfig(func(key string) string {
+			if key == "CPAMP_INGRESS_CONTROL_ADDR" {
+				return addr
+			}
+			return ""
+		}); err != nil {
+			t.Fatalf("loadConfig rejected loopback %q: %v", addr, err)
+		}
+	}
+	// A non-loopback bind with an explicit token is accepted.
+	cfg, err := loadConfig(func(key string) string {
+		switch key {
+		case "CPAMP_INGRESS_CONTROL_ADDR":
+			return "0.0.0.0:9082"
+		case "CPAMP_INGRESS_CONTROL_TOKEN":
+			return "shared-secret"
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatalf("loadConfig with token: %v", err)
+	}
+	if cfg.controlToken != "shared-secret" {
+		t.Fatalf("controlToken = %q", cfg.controlToken)
+	}
+}

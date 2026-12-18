@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaauthfiles"
@@ -820,4 +821,57 @@ func TestFetchAPIKeysOmittedV8LeafCorroborationRequiresExactConfigVersion(t *tes
 			t.Fatalf("v0Hits = %d, want 0", *v0Hits)
 		}
 	})
+}
+
+func TestDefaultClientNeverFollowsRedirectsOrForwardsAuthorization(t *testing.T) {
+	for _, code := range []int{
+		http.StatusMovedPermanently,
+		http.StatusFound,
+		http.StatusTemporaryRedirect,
+		http.StatusPermanentRedirect,
+	} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			var targetHits atomic.Int32
+			var forwarded atomic.Value
+			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				targetHits.Add(1)
+				forwarded.Store(r.Header.Get("Authorization"))
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `["secret-key"]`)
+			}))
+			defer target.Close()
+
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, target.URL+r.URL.Path, code)
+			}))
+			defer upstream.Close()
+
+			c := New(nil, nil)
+			if _, err := c.FetchAPIKeys(context.Background(), upstream.URL, "management-key"); err == nil {
+				t.Fatalf("FetchAPIKeys() error = nil, want redirect refusal for HTTP %d", code)
+			}
+			if _, err := FetchMutationEvidence(context.Background(), upstream.URL, "management-key", "old", "new"); err == nil {
+				t.Fatalf("FetchMutationEvidence() error = nil, want redirect refusal for HTTP %d", code)
+			}
+			if targetHits.Load() != 0 {
+				t.Fatalf("redirect target received %d requests for HTTP %d", targetHits.Load(), code)
+			}
+			if got, _ := forwarded.Load().(string); got != "" {
+				t.Fatalf("Authorization reached redirect target: %q", got)
+			}
+		})
+	}
+}
+
+func TestNewNilClientsUseBoundedRedirectRefusingHTTPClient(t *testing.T) {
+	c := New(nil, nil).(*client)
+	if c.httpClient == http.DefaultClient || c.httpClient.Timeout <= 0 {
+		t.Fatalf("unexpected default client: %+v", c.httpClient)
+	}
+	if c.httpClient.CheckRedirect == nil {
+		t.Fatal("CheckRedirect = nil, want refusal")
+	}
+	if err := c.httpClient.CheckRedirect(nil, nil); !errors.Is(err, http.ErrUseLastResponse) {
+		t.Fatalf("CheckRedirect() = %v, want ErrUseLastResponse", err)
+	}
 }

@@ -438,11 +438,12 @@ func stripMatrixParameters(p string) string {
 }
 
 func matchesProxiedNamespacePrefix(p string) bool {
-	return hasBoundaryPrefix(p, "/v0/management") ||
-		hasBoundaryPrefix(p, "/v0/resource") ||
-		hasBoundaryPrefix(p, "/v8/management") ||
-		hasBoundaryPrefix(p, "/v1/models") ||
-		hasBoundaryPrefix(p, "/models")
+	lowered := strings.ToLower(p)
+	return hasBoundaryPrefix(lowered, "/v0/management") ||
+		hasBoundaryPrefix(lowered, "/v0/resource") ||
+		hasBoundaryPrefix(lowered, "/v8/management") ||
+		hasBoundaryPrefix(lowered, "/v1/models") ||
+		hasBoundaryPrefix(lowered, "/models")
 }
 
 func hasBoundaryPrefix(p, prefix string) bool {

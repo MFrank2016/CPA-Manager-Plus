@@ -9,7 +9,9 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type physicalProbeTransport func(*http.Request) (*http.Response, error)
@@ -1853,5 +1855,70 @@ func TestActionErrorProvesNoMutationTreatsPreflightRejectionAsUnsent(t *testing.
 	}
 	if ActionErrorProvesNoMutation(nil) {
 		t.Fatal("ActionErrorProvesNoMutation(nil) = true, want false")
+	}
+}
+
+func TestNewNilClientUsesBoundedRedirectRefusingHTTPClient(t *testing.T) {
+	c := New(nil)
+	if c.httpClient == http.DefaultClient {
+		t.Fatal("New(nil) reused http.DefaultClient")
+	}
+	if c.httpClient.Timeout != DefaultTimeout {
+		t.Fatalf("Timeout = %v, want %v", c.httpClient.Timeout, DefaultTimeout)
+	}
+	if c.httpClient.CheckRedirect == nil {
+		t.Fatal("CheckRedirect = nil, want refusal")
+	}
+	if err := c.httpClient.CheckRedirect(nil, nil); !errors.Is(err, http.ErrUseLastResponse) {
+		t.Fatalf("CheckRedirect() = %v, want ErrUseLastResponse", err)
+	}
+}
+
+func TestDefaultClientNeverFollowsRedirectsOrForwardsAuthorization(t *testing.T) {
+	for _, code := range []int{
+		http.StatusMovedPermanently,
+		http.StatusFound,
+		http.StatusTemporaryRedirect,
+		http.StatusPermanentRedirect,
+	} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			var targetHits atomic.Int32
+			var forwarded atomic.Value
+			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				targetHits.Add(1)
+				forwarded.Store(r.Header.Get("Authorization"))
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"files":[]}`)
+			}))
+			defer target.Close()
+
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, target.URL+r.URL.Path, code)
+			}))
+			defer upstream.Close()
+
+			client := New(nil)
+			_, err := client.FetchStrictInventory(context.Background(), upstream.URL, "management-key")
+			if err == nil {
+				t.Fatalf("FetchStrictInventory() error = nil, want redirect failure for HTTP %d", code)
+			}
+			exists, probeErr := client.PhysicalFileExists(context.Background(), upstream.URL, "management-key", "shared.json")
+			if exists || probeErr == nil {
+				t.Fatalf("PhysicalFileExists() = (%v, %v), want refusal for HTTP %d", exists, probeErr, code)
+			}
+			if targetHits.Load() != 0 {
+				t.Fatalf("redirect target received %d requests for HTTP %d", targetHits.Load(), code)
+			}
+			if got, _ := forwarded.Load().(string); got != "" {
+				t.Fatalf("Authorization reached redirect target: %q", got)
+			}
+		})
+	}
+}
+
+func TestDefaultClientTimeoutIsBounded(t *testing.T) {
+	c := New(nil)
+	if c.httpClient.Timeout <= 0 || c.httpClient.Timeout > 30*time.Second {
+		t.Fatalf("default client Timeout = %v, want bounded <= 30s", c.httpClient.Timeout)
 	}
 }

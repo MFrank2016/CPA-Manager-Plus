@@ -167,8 +167,8 @@ export const isOfficialPlugin = (entry: PluginStoreEntry): boolean =>
 export const isDefaultPluginStoreSource = (
   entry: Pick<PluginStoreEntry, 'sourceId' | 'sourceName'>
 ): boolean =>
-  entry.sourceId.trim().toLowerCase() === DEFAULT_PLUGIN_STORE_SOURCE_ID ||
-  entry.sourceName.trim().toLowerCase() === DEFAULT_PLUGIN_STORE_SOURCE_NAME;
+  (entry.sourceId ?? '').trim().toLowerCase() === DEFAULT_PLUGIN_STORE_SOURCE_ID ||
+  (entry.sourceName ?? '').trim().toLowerCase() === DEFAULT_PLUGIN_STORE_SOURCE_NAME;
 
 export const getPluginConfirmToken = (entry: PluginStoreEntry): string =>
   getPluginRepositorySlug(entry.repository) || entry.id;

@@ -1889,6 +1889,7 @@ func freshDriver(cfg config.Config) freshrouting.Driver {
 	driver, err := freshrouting.NewHTTPDriver(freshrouting.HTTPConfig{
 		IngressControlURL: strings.TrimSpace(os.Getenv("CPAMP_INGRESS_CONTROL_URL")),
 		PublicOrigin:      freshPublicOriginFromEnv(),
+		ControlToken:      freshrouting.IngressControlTokenFromEnv(),
 	})
 	if err != nil {
 		return nil

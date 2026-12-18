@@ -548,12 +548,27 @@ func TestHandlerGetAndValidateAbortStalledChunkedBodyWhenReadTimeoutZero(t *test
 			wantStatus: http.StatusInternalServerError,
 		},
 		{
-			name:      "wrong_method_validate_with_stalled_chunked_body",
+			// Unauthenticated wrong-method requests get the same 401 as unknown
+			// subpaths; the caller cannot probe supported methods before auth.
+			name:      "unauthenticated_wrong_method_validate_with_stalled_chunked_body",
 			withSetup: false,
 			withAdmin: true,
 			rawHeaders: func(addr string) string {
 				return "GET /v0/management/cpa-connection/validate HTTP/1.1\r\n" +
 					"Host: " + addr + "\r\n" +
+					"Transfer-Encoding: chunked\r\n\r\n" +
+					"10\r\npartial"
+			},
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name:      "authenticated_wrong_method_validate_with_stalled_chunked_body",
+			withSetup: false,
+			withAdmin: true,
+			rawHeaders: func(addr string) string {
+				return "GET /v0/management/cpa-connection/validate HTTP/1.1\r\n" +
+					"Host: " + addr + "\r\n" +
+					"Authorization: Bearer " + testutil.AdminKey + "\r\n" +
 					"Transfer-Encoding: chunked\r\n\r\n" +
 					"10\r\npartial"
 			},

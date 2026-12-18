@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
 )
 
 var ErrUnsupported = errors.New("http usage queue is unsupported")
@@ -40,11 +42,11 @@ type StatusError struct {
 	Uncertain  bool
 }
 
+// Error reports only the upstream status line. It never includes Body so raw
+// upstream error bodies cannot reach collector status or operator-facing error
+// surfaces; Body stays available for local diagnostics only.
 func (e *StatusError) Error() string {
-	if e.Body == "" {
-		return "usage queue request failed: " + e.Status
-	}
-	return "usage queue request failed: " + e.Status + ": " + e.Body
+	return "usage queue request failed: " + e.Status
 }
 
 // Unwrap makes a refused credential recognizable without matching on the status
@@ -90,7 +92,20 @@ func New(baseURL string, managementKey string) *Client {
 	return &Client{
 		BaseURL:       strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		ManagementKey: strings.TrimSpace(managementKey),
-		HTTPClient:    &http.Client{Timeout: 30 * time.Second},
+		HTTPClient: &http.Client{
+			Timeout:       30 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+	}
+}
+
+// defaultHTTPClient is the bounded-timeout, redirect-refusing client used when a
+// Client has no explicit HTTPClient so an upstream 3xx can never replay the
+// Bearer management credential against a redirect target.
+func defaultHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout:       30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 }
 
@@ -151,7 +166,7 @@ func (c *Client) popAt(ctx context.Context, count int, endpointFor func(int) (st
 
 	client := c.HTTPClient
 	if client == nil {
-		client = http.DefaultClient
+		client = defaultHTTPClient()
 	}
 	res, err := client.Do(req)
 	if err != nil {
@@ -267,12 +282,12 @@ func (c *Client) legacyEndpoint(count int) (string, error) {
 }
 
 func (c *Client) endpointAt(path string, count int) (string, error) {
-	base := strings.TrimRight(strings.TrimSpace(c.BaseURL), "/")
-	if base == "" {
-		return "", errors.New("upstream URL is empty")
-	}
-	if !strings.Contains(base, "://") {
-		base = "http://" + base
+	// The strict validator refuses credentials, query strings, fragments and
+	// non-http(s) schemes before the path is concatenated into an outbound
+	// request line. Loopback and RFC1918 hosts stay allowed for local/Docker CPA.
+	base, err := cpa.ValidateBaseURL(c.BaseURL)
+	if err != nil {
+		return "", err
 	}
 	parsed, err := url.Parse(base + path)
 	if err != nil {

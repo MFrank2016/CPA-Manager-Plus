@@ -34,6 +34,7 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import i18n from '@/i18n';
 import { DropdownMenu } from '@/components/ui/DropdownMenu';
+import { PluginInstallGateModal } from './components/PluginInstallGateModal';
 import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import { PluginsPage } from './PluginsPage';
 
@@ -49,7 +50,7 @@ const mocks = vi.hoisted(() => ({
   patchConfig: vi.fn(async () => ({})),
   updateEnabled: vi.fn(async () => ({})),
   deletePlugin: vi.fn(async () => ({ status: 'ok', restartRequired: false })),
-  storeList: vi.fn(async () => ({ plugins: [] })),
+  storeList: vi.fn(async (): Promise<{ plugins: unknown[] }> => ({ plugins: [] })),
   storeInstall: vi.fn(async () => ({ status: 'ok', restartRequired: false })),
   noop: vi.fn(),
   showConfirmation: vi.fn(),
@@ -601,6 +602,78 @@ describe('PluginsPage installed view features', () => {
     expect(mocks.showConfirmation).toHaveBeenCalledTimes(2);
     expect(mocks.showConfirmation.mock.calls[0]?.[0]?.message).toContain('OAuth & Plugin');
     expect(mocks.showConfirmation.mock.calls[1]?.[0]?.message).toContain('OAuth & Plugin');
+
+    // A non-official store entry must open the install gate BEFORE deleting the
+    // installed plugin, so a gate decline leaves the plugin in place.
+    mocks.showConfirmation.mockClear();
+    mocks.deletePlugin.mockClear();
+    mocks.storeInstall.mockClear();
+    const nonOfficialStoreEntries: Array<Record<string, unknown>> = [
+      {
+        storeId: 'thirdparty/oauth-plugin',
+        sourceId: 'third-party',
+        sourceName: 'Third Party',
+        sourceUrl: 'https://example.com/source',
+        id: 'oauth-plugin',
+        installed: true,
+        installedVersion: '1.0.0',
+        repository: 'thirdparty/oauth-plugin',
+        name: 'OAuth &amp; Plugin',
+        version: '1.0.0',
+        description: '',
+        author: 'Third Party',
+        installType: 'registry',
+        authRequired: false,
+        authConfigured: false,
+        platforms: [],
+        logo: '',
+        homepage: '',
+        license: '',
+        tags: [],
+        path: '',
+        configured: true,
+        registered: true,
+        enabled: true,
+        effectiveEnabled: true,
+        updateAvailable: false,
+      },
+    ];
+    mocks.storeList.mockResolvedValue({ plugins: nonOfficialStoreEntries });
+
+    const reinstallMenu = renderer!.root
+      .findByType(DropdownMenu)
+      .props.items.find((item: { key: string }) => item.key === 'reinstall');
+    act(() => {
+      reinstallMenu?.onClick?.();
+    });
+    const confirmCalls = mocks.showConfirmation.mock.calls;
+    const confirmCall = confirmCalls[confirmCalls.length - 1]?.[0];
+    expect(confirmCall).toBeTruthy();
+    await act(async () => {
+      await confirmCall?.onConfirm?.();
+      await flushPromises();
+    });
+    // The gate modal opened and the installed plugin was NOT deleted yet.
+    expect(mocks.deletePlugin).not.toHaveBeenCalled();
+    expect(mocks.storeInstall).not.toHaveBeenCalled();
+    expect(renderer!.root.findByType(PluginInstallGateModal).props.open).toBe(true);
+    // Gate confirmation hands off to executeReinstallPlugin, which deletes and
+    // reinstalls the non-official entry.
+    await act(async () => {
+      await renderer!.root.findByType(PluginInstallGateModal).props.onConfirm();
+      await flushPromises();
+    });
+    expect(mocks.deletePlugin).toHaveBeenCalledWith(
+      'oauth-plugin',
+      expect.objectContaining({ apiBase: 'https://cpa.test', managementKey: 'secret' })
+    );
+    expect(mocks.storeInstall).toHaveBeenCalledWith(
+      'oauth-plugin',
+      expect.objectContaining({
+        sourceId: 'third-party',
+        requestScope: expect.objectContaining({ managementKey: 'secret' }),
+      })
+    );
 
     // Revocation mid-poll aborts waitForPluginState without throwing or emitting success toast.
     vi.useFakeTimers();

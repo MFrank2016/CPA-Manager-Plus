@@ -184,6 +184,7 @@ func attachCompletedUpgradeRouting(
 		d, driverErr := freshrouting.NewHTTPDriver(freshrouting.HTTPConfig{
 			IngressControlURL: controlURL,
 			PublicOrigin:      publicOrigin,
+			ControlToken:      freshrouting.IngressControlTokenFromEnv(),
 		})
 		if driverErr != nil {
 			return failClosed("upgrade_authority_unavailable", driverErr)
