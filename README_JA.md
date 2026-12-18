@@ -2,55 +2,116 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="logo-white.svg">
-  <img src="logo.svg" alt="CPAMP" width="480">
+  <img src="logo.svg" alt="CPAMP (CPA Manager Plus) ロゴ" width="260">
 </picture>
 
-# CPAMP
+<h1>CPAMP — CPA Manager Plus</h1>
 
-[![Release](https://img.shields.io/github/v/release/cpamp-hq/cpamp?style=flat-square)](https://github.com/cpamp-hq/cpamp/releases/latest)
-[![License](https://img.shields.io/github/license/cpamp-hq/cpamp?style=flat-square&color=blue)](LICENSE)
-[![Docker Pulls](https://img.shields.io/docker/pulls/seakee/cpamp?style=flat-square)](https://hub.docker.com/r/seakee/cpamp)
-[![Stars](https://img.shields.io/github/stars/cpamp-hq/cpamp?style=flat-square&label=stars)](https://github.com/cpamp-hq/cpamp/stargazers)
+<p><strong>CPA / CLIProxyAPI 向けセルフホスト管理・可観測性コントロールプレーン</strong></p>
 
-CPA / CLIProxyAPI 向けのセルフホスト管理パネル兼 AI ゲートウェイ可観測性ダッシュボード。リクエスト、トークンコスト、クォータ、マスク済み障害診断、アカウント健全性を一元可視化します。
+<p>
+  AI ゲートウェイを通過するすべてのリクエストを可視化 — <strong>Codex・Claude・Gemini・Vertex・xAI・Devin・Muse / Meta・OpenAI 互換</strong>プロバイダーの認証情報とクライアントキーを一元管理し、SQLite リクエスト履歴・マスク済み障害診断・<code>models.dev</code> 優先のトークンコスト分析・クォータおよびアカウント健全性の自動化をローカル完結で提供します。
+</p>
 
-プロバイダー、認証情報、OAuth、プラグイン、ゲートウェイ設定を単一のローカルコンソールで運用しつつ、永続的な SQLite リクエスト履歴、コスト分析、アカウント自動化を保持できます。
+<p>
+  <strong><a href="https://cpamp-demo.seakee.dev/v2/">ライブデモ</a></strong> ·
+  <strong><a href="#クイックスタート">クイックスタート</a></strong> ·
+  <strong><a href="https://cpamp-docs.seakee.dev/next/en/">v2 ドキュメント</a></strong> ·
+  <a href="https://cpamp.seakee.dev/">公式サイト</a> ·
+  <a href="https://cpamp-docs.seakee.dev/en/">1.x ドキュメント</a>
+</p>
 
-[公式サイト](https://cpamp.seakee.dev/) ｜ [English](README.md) ｜ [简体中文](README_CN.md) ｜ [v2 ライブデモ](https://cpamp-demo.seakee.dev/v2/) ｜ [v2 ドキュメント](https://cpamp-docs.seakee.dev/next/en/) ｜ [1.x 安定版ドキュメント](https://cpamp-docs.seakee.dev/en/) ｜ [クイックスタート](#クイックスタート)
+<p>
+  <sub>
+    <a href="README.md">English</a> ·
+    <a href="README_CN.md">简体中文</a> ·
+    <strong>日本語</strong>
+  </sub>
+</p>
+
+<p>
+  <a href="https://github.com/cpamp-hq/cpamp/releases/latest"><img src="https://img.shields.io/github/v/release/cpamp-hq/cpamp?style=flat&label=Stable&logo=github&logoColor=white&labelColor=041634&color=0A5EFF" alt="安定版リリース"></a>
+  <a href="https://github.com/cpamp-hq/cpamp/releases"><img src="https://img.shields.io/github/v/release/cpamp-hq/cpamp?include_prereleases&style=flat&label=v2%20Preview&logo=rocket&logoColor=white&labelColor=041634&color=1294FA" alt="v2 プレビュー版"></a>
+  <a href="https://github.com/cpamp-hq/cpamp/stargazers"><img src="https://img.shields.io/github/stars/cpamp-hq/cpamp?style=flat&label=Stars&logo=github&logoColor=white&labelColor=041634&color=2563EB" alt="GitHub Stars"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/cpamp-hq/cpamp?style=flat&label=License&labelColor=041634&color=0891B2" alt="MIT ライセンス"></a>
+  <br>
+  <a href="https://github.com/router-for-me/CLIProxyAPI"><img src="https://img.shields.io/badge/CPA%20Engine-v8%20Native-0A5EFF?style=flat&labelColor=041634" alt="CPA v8 ネイティブ対応"></a>
+  <a href="#クイックスタート"><img src="https://img.shields.io/badge/Platforms-Docker%20%7C%20Linux%20%7C%20macOS%20%7C%20Windows-1294FA?style=flat&logo=docker&logoColor=white&labelColor=041634" alt="Docker・Linux・macOS・Windows 対応"></a>
+  <a href="https://t.me/cpa_mp"><img src="https://img.shields.io/badge/Telegram-%40cpa__mp-06B6D4?style=flat&logo=telegram&logoColor=white&labelColor=041634" alt="Telegram コミュニティ"></a>
+</p>
+
+<br>
+
+<a href="https://cpamp-demo.seakee.dev/v2/">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="img/v2/hero-demo-dark.webp">
+    <img src="img/v2/hero-demo-light.webp" alt="CPAMP v2 CLIProxyAPI コントロールプレーンのデモ：ダッシュボード概要、SQLite リクエスト監視、トークンコスト分析、クォータ健全性、統合 OAuth" width="840">
+  </picture>
+</a>
+
+<sub><a href="https://cpamp-demo.seakee.dev/v2/">v2 ライブデモ</a> および <a href="https://cpamp-demo.seakee.dev/">1.x デモ</a> は架空の合成データのみを使用しており、実際の CPA インスタンスへ接続・監視することはできません。</sub>
 
 </div>
 
-> **スポンサー：** CPAMP のスポンサーにご興味がありますか？ [スポンサーになる](mailto:seakee23@gmail.com?subject=CPAMP%20Sponsorship) · [Telegram](https://t.me/cpa_mp)
+> [!IMPORTANT]
+> CPAMP v2 は現在プレリリース段階（`v2.0.0-beta.7` 公開済み、`v2.0.0-rc.1` へ進行中）です。v2 GA までは Docker `:latest` および GitHub `releases/latest` は **1.x 安定版（`maint/1.14`）** を指します。
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="img/v2/dashboard-dark.webp">
-    <img src="img/v2/dashboard-light.webp" alt="CPAMP v2 ダッシュボード：ゲートウェイ概要、クライアントトラフィック、健全性指標" width="840">
-  </picture>
-</p>
+## CPAMP v2 とは？
 
-## デプロイモードと単一イメージアーキテクチャ
+**モデルのルーティングは CPA が担い、CPAMP はゲートウェイ全体を可視化・運用・自己修復可能にします。** モデル実行と上流認証は常に [CPA / CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) 内で完結し、CPAMP はプロンプト本文を読み取り・保存せず、2 つの明確な導入形態を提供します：
 
-| オプション | 適している用途 | エントリとランタイム構成 |
-| --- | --- | --- |
-| **CPAMP フルモード（v2）** | リクエスト履歴、コスト分析、点検自動化、プラグイン拡張連携 | 単一コンテナ（`:18317`）または 6 環境ネイティブ版；独立プレフィックス |
-| **CPAMP 軽量パネル** | 別サービスや DB を増やさず単一 HTML で CPA UI のみ置換 | CPA `:8317/management.html` から直接配信 |
-| **公式 CPAMC** | 上流 [CLI Proxy API Management Center](https://github.com/router-for-me/Cli-Proxy-API-Management-Center) UI を維持 | CPA `:8317/management.html` から直接配信 |
-| **CPAMP 1.x 安定版（`maint/1.14`）** | 既存 1.x 本番環境の継続運用（保守のみ・新規機能追加なし） | 旧 Manager Server `:18317/management.html` |
+- **CPAMP フルモード（v2 コントロールプレーン）** — 単一スタックのローカルランタイム（`cpamp-launcher`）が Ingress（`:18317` 単一公開ポート）、Manager Server、Runtime Supervisor、ローカル SQLite 可観測性ストレージ、および任意の管理対象 CPA `v8` を独立したランダム管理/推論プレフィックス配下で統括します。**New Managed**・**Adopt**・**External** の CPA `v8` 構成に対応し、マルチアーキテクチャ Docker と 6 環境ネイティブパッケージを配布します。
+- **CPAMP 軽量パネル（Panel Lite）** — CPA 設定に `panel-github-repository: https://github.com/cpamp-hq/cpamp` を指定するだけで、追加コンテナや DB なしに CPA `:8317/management.html` から単一 HTML のモダンな管理 UI を直接配信します。
 
-v2 では `cpamp-launcher` が PID 1 として動作し、CPA `v8`・Manager Server・Ingress を単一公開ポート（`:18317`）および単一 `/data` ボリューム配下で統括します（内部ポート `8317`・`18319`・`9081` は非公開）。`full`（`-full` タグ：`dev` では CPA `v8.1.29`、公開済み `v2.0.0-beta.3`〜`beta.7` では `v8.1.12` を同梱）と `slim`（`-full` なし：既存の外部 CPA `>= v8.0.55` に接続）を選択でき、初回ウィザードでは **New Managed**（同梱 CPA）、**Adopt**（要件を満たす既存 CPA の取り込み）、**External**（独立運用の外部 CPA `>= v8.0.55`）から選択します。
+## コア機能
 
-> **リリース状況：** CPAMP v2 は現在プレリリース段階（`v2.0.0-beta.7` 公開済み、`v2.0.0-rc.1` へ進行中）です。v2 GA までは Docker `:latest` および GitHub `releases/latest` は引き続き `1.x 安定版` を指します。
+- **マルチプロバイダー制御と暗号化クライアントキー** — Codex・Claude・Gemini・Vertex・xAI・Devin・Muse / Meta・OpenAI 互換認証情報、Sub2API OAuth 複数アカウント取り込み、暗号化 Client API Key を独立プレフィックス下で統合管理。
+- **SQLite 永続リクエスト監視とマスク済み診断** — アカウント・キー・トレース・レイテンシ・キャッシュ単位でリアルタイムおよび履歴リクエストを検索し、マスク済み障害診断と JSONL インポート/エクスポートに対応。
+- **トークン内訳とコスト分析** — 入力・出力・推論・キャッシュ・サービスティア・ロングコンテキスト別にコストを集計し、**`models.dev` 優先**で価格同期（LiteLLM・OpenRouter・ローカル上書きに対応）。
+- **クォータウィンドウ・アカウント健全性・自動化** — クォータウィンドウとリセット予測（Codex・Claude・Antigravity・Kimi・xAI）を追跡し、Codex / xAI の定期点検、制御付きクールダウン、異常対応キューを実行。
+- **サードパーティプラグイン生態系と統合ネイティブ OAuth** — 無改変 CPAMC 互換、任意の `schemaVersion: 1` 拡張マニフェスト、**Plugin Host Bridge v1** と `2 MiB` `/v8/management/plugin-routes/*` プロキシ、統合ネイティブ OAuth グリッドを提供。
+- **テレメトリゼロのセルフホスト運用** — 単一 `/data` ボリューム、Ed25519 署名付き Slot 自己更新と 60 秒トライアル自動ロールバック（Docker / Linux ネイティブ）、上流 CPA の `2027-01-01` `/v0/management` 廃止に先駆けた `/v8/management/*` ネイティブ対応。
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <strong><a href="https://cpamp-demo.seakee.dev/v2/monitoring">リクエスト監視とトレース</a></strong><br>
+      <sub>SQLite リクエスト履歴、レイテンシ分布、マスク済み障害診断</sub><br><br>
+      <picture><source media="(prefers-color-scheme: dark)" srcset="img/v2/monitoring-dark.webp"><img src="img/v2/monitoring-light.webp" alt="CPAMP v2 CLIProxyAPI リクエスト監視とマスク済み障害診断" width="420"></picture>
+    </td>
+    <td align="center" width="50%">
+      <strong><a href="https://cpamp-demo.seakee.dev/v2/usage-analytics">トークン・コスト分析</a></strong><br>
+      <sub>詳細なトークン内訳と models.dev 優先のコスト計算</sub><br><br>
+      <picture><source media="(prefers-color-scheme: dark)" srcset="img/v2/usage-analytics-dark.webp"><img src="img/v2/usage-analytics-light.webp" alt="CPAMP v2 AI ゲートウェイのトークン利用量とコスト分析ダッシュボード" width="420"></picture>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <strong><a href="https://cpamp-demo.seakee.dev/v2/accounts">アカウント・クォータ・健全性</a></strong><br>
+      <sub>クォータウィンドウ、リセット予測、定期点検、プラグインドロワー</sub><br><br>
+      <picture><source media="(prefers-color-scheme: dark)" srcset="img/v2/credential-quota-dark.webp"><img src="img/v2/credential-quota-light.webp" alt="CPAMP v2 マルチプロバイダーアカウント健全性とクォータ監視" width="420"></picture>
+    </td>
+    <td align="center" width="50%">
+      <strong><a href="https://cpamp-demo.seakee.dev/v2/plugins">統合 OAuth とプラグインエコシステム</a></strong><br>
+      <sub>ネイティブ OAuth グリッド、Plugin Host Bridge v1、CPAMC 互換</sub><br><br>
+      <picture><source media="(prefers-color-scheme: dark)" srcset="img/v2/oauth-plugins-dark.webp"><img src="img/v2/oauth-plugins-light.webp" alt="CPAMP v2 統合ネイティブ OAuth とサードパーティプラグインエコシステム" width="420"></picture>
+    </td>
+  </tr>
+</table>
 
 ## クイックスタート
 
-> **重要警告：** 1.x の `/data` ボリュームを v2 コンテナへ直接マウントしないでください。UID 所有権（`10002:10002`）と DB スキーマが異なるため、`bin/upgrade-cpamp-v2.sh` によるオフライン事前検証・コピー取込・照合移行を利用してください。
+> [!CAUTION]
+> **1.x の `/data` ボリュームを v2 コンテナへ直接マウントしないでください。** UID 所有権（`10002:10002`）およびスキーマが非互換のため、必ず `bin/upgrade-cpamp-v2.sh` によるオフライン事前検証・コピー移行・突合を使用してください。
 
-### Docker（v2 単一イメージ）
+### Docker（v2 単一イメージ・推奨）
 
-`CPAMP_VERSION` に公開済みの v2 タグ（先頭の `v` を除く、例：`2.0.0-beta.7`）、`CPAMP_PUBLIC_ORIGIN` に外部到達可能な `http(s)://host[:port]` を設定します。マルチアーキテクチャイメージ（`linux/amd64`・`linux/arm64`）は `seakee/cpamp` および `ghcr.io/cpamp-hq/cpamp` で提供しています。
+`CPAMP_PUBLIC_ORIGIN` を外部から到達可能な `http(s)://host[:port]` に置き換えて実行します（`linux/amd64` / `linux/arm64` マルチアーキテクチャイメージを `seakee/cpamp` および `ghcr.io/cpamp-hq/cpamp` にて公開）：
 
 ```bash
+export CPAMP_VERSION=2.0.0-beta.7
+export CPAMP_PUBLIC_ORIGIN=http://127.0.0.1:18317
+
 docker run -d \
   --name cpamp \
   --restart unless-stopped \
@@ -59,24 +120,22 @@ docker run -d \
   -v cpamp-data:/data \
   -e CPAMP_PUBLIC_ORIGIN="$CPAMP_PUBLIC_ORIGIN" \
   seakee/cpamp:"${CPAMP_VERSION}-full"
+
 docker exec -u 10002:10002 cpamp cpamp initialize
 ```
 
-- `cpamp initialize` が出力する短時間有効な **Handoff** リンクを開いて初期設定を完了し、完了画面で 1 回のみ表示される初回 Client Key を保存してください。
-- 管理用と推論用には独立したランダムプレフィックス（`controlBasePath` / `inferenceBasePath`）が割り当てられます。`/management.html` は Full Web のエントリポイントでは**ありません**。
-- 保存済みアクセス URL はいつでも読み取り専用で確認できます：`docker exec -u 10002:10002 cpamp cpamp access show`。
-- `--init` や `--pid=host` の付与、`docker.sock` のマウント、内部ポート（`8317`・`18319`・`9081`）の公開は絶対に行わないでください。
-- Compose（`docker-compose.yml`）やホスト単一ディレクトリ Bind 構成（`docker-compose.bind.yml` + `bin/cpamp-docker-storage.sh`）は [v2 Docker ガイド](https://cpamp-docs.seakee.dev/next/en/deployment/docker.html) を参照してください。
+1. `cpamp initialize` が出力する短命の **Handoff** URL をブラウザで開き、管理者キーと独立ランダム管理/推論プレフィックスを設定、**New Managed / Adopt / External** を選択し、完了画面に一度だけ表示される初回 **Client API Key** を保存します。
+2. 保存済みアクセス URL の読み取り専用確認：`docker exec -u 10002:10002 cpamp cpamp access show`。
+3. `--init`・`--pid=host` の付与、`docker.sock` のマウント、内部ポート（`8317`・`18319`・`9081`）の公開は厳禁です。フルモードでは `/management.html` は `404` を返します。
 
-### ネイティブパッケージ（6 環境対応）
-
-[GitHub Releases](https://github.com/cpamp-hq/cpamp/releases) にて `linux/amd64`・`linux/arm64`・`darwin/amd64`・`darwin/arm64`・`windows/amd64`・`windows/arm64` 向け完全パッケージを配布しています。Linux では `/opt/cpamp` に展開して `sudo /opt/cpamp/cpampctl install --home /opt/cpamp && sudo systemctl start cpamp.service` 実行後、`sudo env USAGE_DATA_DIR=/opt/cpamp/data /opt/cpamp/bin/cpamp initialize` で初期化します（`start`/`stop`/`status`/`logs` は Linux/macOS で `cpampctl`、Windows で `cpampctl.ps1` を使用）。オンライン Slot 自己更新と管理対象 CPA のオンライン更新は **Linux 専用** です。macOS / Windows は `data.key` とデータディレクトリをバックアップのうえ完全アーカイブを差し替えてアップグレードしてください。詳細は [v2 ネイティブガイド](https://cpamp-docs.seakee.dev/next/en/deployment/native.html) を参照してください。
+Docker Compose（`docker-compose.yml`）、ホストディレクトリ Bind ストレージ（`docker-compose.bind.yml`）、AI エージェント向け導入手順は [v2 Docker ガイド](https://cpamp-docs.seakee.dev/next/en/deployment/docker.html) を参照してください。
 
 <details>
-<summary>軽量パネル（<code>management.html</code>）および 1.x 安定版メンテナンス導線</summary>
+<summary><strong>その他の導入方式：</strong>6 環境ネイティブ版 · 軽量パネル（<code>management.html</code>）· 1.x 安定版</summary>
 
-- **軽量パネル（Panel Lite）**：Releases から `management.html` を取得して CPA `:8317/management.html` に配置するだけで追加サービス・DB なしに利用できます（[軽量パネルガイド](https://cpamp-docs.seakee.dev/next/en/deployment/cpa-panel.html)）。
-- **1.x 安定版（`maint/1.14`・保守専用）**：1.x インストーラーを利用します（`CPAMP_DRY_RUN=1` で変更なしの事前確認が可能。[1.x インストーラーガイド](https://cpamp-docs.seakee.dev/en/deployment/installer.html)）：
+- **ネイティブパッケージ（6 環境）**：[GitHub Releases](https://github.com/cpamp-hq/cpamp/releases) にて `linux`・`darwin`・`windows`（`amd64` / `arm64`）向けアーカイブを配布。Linux では `sudo /opt/cpamp/cpampctl install --home /opt/cpamp && sudo systemctl start cpamp.service` の後に `sudo env USAGE_DATA_DIR=/opt/cpamp/data /opt/cpamp/bin/cpamp initialize` を実行し、`cpampctl` / `cpampctl.ps1` で運用します。オンライン Slot 自己更新および管理対象 CPA のオンライン更新は **Linux 専用** で、macOS / Windows は `data.key` と `data/` をバックアップのうえアーカイブ差し替えで更新します（[v2 ネイティブガイド](https://cpamp-docs.seakee.dev/next/en/deployment/native.html)）。
+- **軽量パネル（Panel Lite）**：CPA 設定に `panel-github-repository: https://github.com/cpamp-hq/cpamp` を設定すると、追加コンテナや DB なしで CPA `:8317/management.html` から直接配信されます（[軽量パネルガイド](https://cpamp-docs.seakee.dev/next/en/deployment/cpa-panel.html)）。
+- **1.x 安定版（`maint/1.14`・保守のみ）**：1.x インストーラーを使用します（`CPAMP_DRY_RUN=1` で変更前プレビュー可能、[1.x インストーラーガイド](https://cpamp-docs.seakee.dev/en/deployment/installer.html)）：
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/cpamp-hq/cpamp/main/bin/install-cpamp.sh
@@ -85,64 +144,70 @@ bash install-cpamp.sh
 
 </details>
 
-## 1.x からの移行・自己更新・2027-01-01 互換性通知
+## アーキテクチャとデプロイモード
 
-- **オフライン 1.x → v2 移行**：Docker では初回に `--confirm` なしで `bin/upgrade-cpamp-v2.sh` を実行して読み取り専用計画を確認し、問題なければ `--confirm`（管理下 1.x CPA の停止取込時は `--authorize-cpa-stop-import`）を付けて実行します（`--rollback` 対応・元 1.x ボリュームは非破壊）。ネイティブ版は `cpampctl migrate-from-v1` を使用します（Linux は `--confirm` なし、macOS/Windows は `--dry-run` で事前検証したうえで `--confirm` 実行）。
-- **自己更新と 60 秒試行ウォッチドッグ**：Manager Server は分離された `update-index-v2.json` チャネルを参照します。Docker と Linux ネイティブでは Ed25519 署名済み Slot パッケージを検証し、`unix.Exec` でプロセスを置換したうえで 60 秒間の Trial Watchdog が異常時に自動ロールバックします。
-- **2027-01-01 00:00 UTC 上流 CPA `/v0/management` 廃止**：上流 CLIProxyAPI は `2027-01-01 00:00 UTC` に組み込み `/v0/management/*` ルートを廃止します。CPAMP v2（`dev`）は組み込み管理 API 呼び出しを `/v8/management/*` へ移行済みであり、静的プラグイン資産向けに `/v0/resource/plugins/*` を維持しつつプラグインのバックエンドルートを `/v8/management/plugin-routes/*` 経由でプロキシします。`1.x 安定版`（`maint/1.14`）は `/v0/management/*` に留まるため、期限前に互換バージョンの CPA へ固定するか v2 へ移行してください。
+| モード | 適している用途 | エントリとランタイム構成 |
+| --- | --- | --- |
+| **CPAMP フルモード（v2）** *(推奨)* | 永続履歴、コスト分析、自動化点検、プラグインエコシステム | 単一コンテナ（`:18317`）または 6 環境ネイティブ版；独立ランダムプレフィックス |
+| **CPAMP 軽量パネル** | 追加サービス・DB なしで単一 HTML による UI 置換のみ | CPA `:8317/management.html` から直接配信 |
+| **公式 CPAMC** | 上流 [CLI Proxy API Management Center](https://github.com/router-for-me/Cli-Proxy-API-Management-Center) UI を維持 | CPA `:8317/management.html` から直接配信 |
+| **CPAMP 1.x（`maint/1.14`）** | 既存 1.x 本番環境の継続運用（保守のみ） | 旧 Manager Server `:18317/management.html` |
 
-## コア機能とインターフェースプレビュー
+```mermaid
+flowchart LR
+  User["ブラウザ / Coding Agent / SDK"] -->|":18317（唯一の公開ポート）"| Ingress["Ingress<br/>独立ランダム管理・推論プレフィックス"]
+  subgraph Stack["CPAMP v2 単一コンテナ / ネイティブホーム（PID 1: cpamp-launcher）"]
+    Ingress --> Manager["Manager Server<br/>（内部 :18319）"]
+    Ingress --> CPA["CPA v8 ゲートウェイ<br/>（内部 :8317）"]
+    Manager --> CPA
+    Manager --> Data[("/data ボリューム<br/>SQLite · data.key · アーカイブ")]
+    Sup["Runtime Supervisor<br/>（内部 :9081）"] -. 監視 .-> Manager
+    Sup -. 監視 .-> CPA
+  end
+```
 
-- **CPA ゲートウェイとクライアント API キー**：Gemini・Codex・Claude・Vertex・xAI・OpenAI 互換プロバイダー、認証ファイル、Sub2API OpenAI OAuth 複数アカウント分割インポート、暗号化クライアントキー（自動生成 `cpamp_sk_…` または 8〜256 文字 ASCII カスタムキー）、反映確認と保留/不明状態の区別、管理・推論プレフィックス分離を提供します。
-- **リクエスト監視と障害診断**：CPA usage queue を SQLite に永続化し、リアルタイム／アカウント／キー検索、トレース・レイテンシ・キャッシュ可視化、生ボディを露出しないマスク済み失敗証跡、JSONL 入出力に対応します（[監視デモ](https://cpamp-demo.seakee.dev/v2/monitoring)）。
-- **コストと使用量分析**：input・output・reasoning・cache・service tier・長文コンテキスト料金体系で呼び出しとコストを分解し、モデル価格は **`models.dev` を優先** として LiteLLM・OpenRouter・ローカル上書きで同期します（[使用量分析デモ](https://cpamp-demo.seakee.dev/v2/usage-analytics)）。
-- **アカウント健全性・クォータ・自動化**：マルチプロバイダーのクォータウィンドウとリセット予測、Codex / xAI のローカルおよび定期スケジュール点検、制御されたクォータクールダウン、アクションキュー復旧を提供します（[アカウントデモ](https://cpamp-demo.seakee.dev/v2/accounts)）。
-- **サードパーティプラグイン公開連携とネイティブ OAuth 統合**：Tier 1 として既存の CPAMC プラグインを不透明デフォルト面で無修正同一オリジン実行でき、Tier 2 の任意 `schemaVersion: 1` 拡張マニフェストにより `@layer cpamp-base` ネイティブ UI キット、遅延マウント型 `account-detail` ドロワータブ（ローテーション `channelToken` と 4 重ゲートアクション）、単回利用検証付き再認証を備えた統合ネイティブ OAuth グリッド、`logoDark`／多言語ブランディング、堅牢化された `/v8/management/plugin-routes/*` プロキシを利用できます。詳細は [プラグイン開発・オープンアクセスガイド](https://cpamp-docs.seakee.dev/next/en/reference/plugin-development.html) およびデモ（[OAuth](https://cpamp-demo.seakee.dev/v2/oauth) · [プラグイン](https://cpamp-demo.seakee.dev/v2/plugins)）を参照してください。
-- **本番運用**：単一コンテナ Docker（`linux/amd64`・`linux/arm64`）および 6 環境ネイティブパッケージに対応し、すべての状態をローカルファイルのみに保持しテレメトリ送信を行いません。
+**`-full`**（固定 CPA 同梱：`dev` は `v8.1.29`、公開済み `v2.0.0-beta.3`–`beta.7` は `v8.1.12`）または **`slim`**（`-full` なし、既存 CPA `>= v8.0.55` へ接続）を選択できます。**External** モードではモデルクライアントは引き続き外部 CPA エンドポイントへ直接接続します。
 
-<table>
-  <tr>
-    <td align="center">
-      <strong>リクエスト監視</strong><br>
-      <picture><source media="(prefers-color-scheme: dark)" srcset="img/v2/monitoring-dark.webp"><img src="img/v2/monitoring-light.webp" alt="CPAMP v2 リクエスト監視およびマスク済み障害診断" width="420"></picture>
-    </td>
-    <td align="center">
-      <strong>コスト・使用量分析</strong><br>
-      <picture><source media="(prefers-color-scheme: dark)" srcset="img/v2/usage-analytics-dark.webp"><img src="img/v2/usage-analytics-light.webp" alt="models.dev 連動の CPAMP v2 トークン使用量・コスト分析" width="420"></picture>
-    </td>
-  </tr>
-  <tr>
-    <td align="center">
-      <strong>アカウント・クォータ・プラグイン表示</strong><br>
-      <picture><source media="(prefers-color-scheme: dark)" srcset="img/v2/credential-quota-dark.webp"><img src="img/v2/credential-quota-light.webp" alt="CPAMP v2 アカウント管理・クォータウィンドウ・プラグイン連携" width="420"></picture>
-    </td>
-    <td align="center">
-      <strong>統合 OAuth とプラグインエコシステム</strong><br>
-      <picture><source media="(prefers-color-scheme: dark)" srcset="img/v2/oauth-plugins-dark.webp"><img src="img/v2/oauth-plugins-light.webp" alt="CPAMP v2 統合ネイティブ OAuth とサードパーティプラグイン" width="420"></picture>
-    </td>
-  </tr>
-</table>
+<details>
+<summary><strong>1.x → v2 オフライン移行・60 秒トライアルロールバック・2027-01-01 CPA <code>/v0/management</code> 廃止対応</strong></summary>
 
-> **デモに関する注記：** [v2 ライブデモ](https://cpamp-demo.seakee.dev/v2/) および [1.x デモ](https://cpamp-demo.seakee.dev/) は架空の合成データのみを使用しており、実際の CPA インスタンスへ接続・監視することはできません。
+- **オフライン 1.x → v2 移行**：Docker では最初に `--confirm` なしで `bin/upgrade-cpamp-v2.sh` を実行して読み取り専用の事前計画を確認し、次に `--confirm` 付きで実行します（管理対象 1.x CPA の取り込み時は `--authorize-cpa-stop-import` を併用、`--rollback` 対応・元の 1.x ボリュームは非破壊）。ネイティブ版では `cpampctl migrate-from-v1`（Linux は `--confirm` なし、macOS / Windows は `--dry-run` で事前確認）を使用します。
+- **自己更新と 60 秒トライアルロールバック**：分離された `update-index-v2.json` を参照し、Docker および Linux ネイティブでは Ed25519 署名済み Slot アーカイブを検証後 `unix.Exec` でインプレース切替を行い、60 秒ヘルス監視失敗時は自動ロールバックします。
+- **2027-01-01 00:00 UTC 上流 API 廃止**：上流 CLIProxyAPI は `2027-01-01 00:00 UTC` に `/v0/management/*` を廃止します。CPAMP v2（`dev`）は組み込み管理呼び出しを `/v8/management/*` へ全面移行済みで、プラグインバックエンドも `/v8/management/plugin-routes/*` 経由でプロキシします。`1.x 安定版` は `/v0/management/*` のままのため、期日前に互換 CPA の固定または v2 移行が必要です。
+
+</details>
 
 ## データ・プライバシー・セキュリティ
 
-- **テレメトリゼロ**：外部送信や分析 SDK、アカウント登録は一切ありません。外部通信は CPA ゲートウェイおよびユーザー設定・操作に基づく更新確認、固定 CPA 取得、OAuth、プロバイダー点検、プラグイン配布元、モデル価格同期に限定されます。
-- **`/data` の確実なバックアップ**：停止中または整合チェックポイント取得後に `usage.sqlite`・`usage.sqlite-wal`・`usage.sqlite-shm`・`data.key`・`usage-archives/` を一式バックアップしてください。`/data` 配下の厳格な UID 所有権は `cpamp-launcher` が管理します。
-- **マスク済みエクスポート**：通常 API と JSONL エクスポートはマスク済み失敗サマリーのみを返し、生の失敗本文や保存済み生 JSON は露出しません。
-- **同一オリジンプラグインの信頼境界**：有効化したプラグインは CPAMC 互換のため同一オリジンで描画されます。信頼できるプラグインのみ有効にしてください。Manager Server は非サンドボックス応答ハードニング（許可ヘッダー制限、`Set-Cookie`・オリジン全体ヘッダー除去、`SAMEORIGIN`、`no-referrer`、`nosniff`、Fetch Metadata 検査、プレフィックス制限リダイレクト）を維持します。
-- **脆弱性報告**：セキュリティ上の懸念がある場合は公開 Issue に記載せず、[GitHub で非公開報告](https://github.com/cpamp-hq/cpamp/security/advisories/new) し、[SECURITY.md](SECURITY.md) に従ってください。
+- **テレメトリゼロ** — 外部送信・分析 SDK・アカウント登録は一切ありません。外部通信は CPA ゲートウェイおよびユーザー操作に基づく処理（更新確認・OAuth・定期点検・プラグイン取得・モデル価格同期）に限定されます。
+- **整合的な `/data` バックアップ** — 停止中またはチェックポイント後に `usage.sqlite`・`usage.sqlite-wal`・`usage.sqlite-shm`・`data.key`・`usage-archives/` を一式バックアップしてください。
+- **マスク済みエクスポート** — 通常 API と JSONL エクスポートはマスク済み障害サマリーのみを返し、上流の生レスポンス本文や保存済み生 JSON は出力しません。
+- **プラグイン信頼境界** — 有効化したプラグインは CPAMC 互換のため同一オリジンで描画されます（信頼できるプラグインのみ有効化してください）。Manager Server は `Set-Cookie` とオリジン全体ヘッダーを除去し、`SAMEORIGIN` / `no-referrer` / `nosniff` / Fetch Metadata 検査を強制しつつ、`Plugin Host Bridge v1` 経由で宿主クレデンシャルを露出せずに API を仲介します。
+- **脆弱性報告** — セキュリティ上の問題は公開 Issue に記載せず、[SECURITY.md](SECURITY.md) に従い [GitHub プライベートセキュリティアドバイザリ](https://github.com/cpamp-hq/cpamp/security/advisories/new) から報告してください。
 
-## ドキュメント・開発・リリース
+## ドキュメントと FAQ
 
 | タスク | ガイド |
 | --- | --- |
 | 適切なパネルとデプロイモードを選ぶ | [CPA パネルの選び方](https://cpamp-docs.seakee.dev/next/en/guide/choosing-a-panel.html) · [軽量パネル](https://cpamp-docs.seakee.dev/next/en/deployment/cpa-panel.html) |
 | v2 を Docker または 6 環境ネイティブで導入 | [v2 Docker ガイド](https://cpamp-docs.seakee.dev/next/en/deployment/docker.html) · [v2 ネイティブガイド](https://cpamp-docs.seakee.dev/next/en/deployment/native.html) |
 | v2 更新・1.x からの移行 | [v2 更新ガイド](https://cpamp-docs.seakee.dev/next/en/operations/update.html) · [CPA-Manager からの移行](https://cpamp-docs.seakee.dev/next/en/migration/from-cpa-manager.html) |
-| サードパーティプラグイン開発とオープンアクセス | [プラグイン開発・オープンアクセス](https://cpamp-docs.seakee.dev/next/en/reference/plugin-development.html) |
+| サードパーティプラグイン開発と Host Bridge | [プラグイン開発・Host Bridge ガイド](https://cpamp-docs.seakee.dev/next/en/reference/plugin-development.html) |
 | クライアント・プロバイダー・アカウント設定 | [クライアントアクセス](https://cpamp-docs.seakee.dev/next/en/gateway/clients.html) · [AI プロバイダー](https://cpamp-docs.seakee.dev/next/en/manual/ai-providers.html) · [アカウント](https://cpamp-docs.seakee.dev/next/en/manual/accounts.html) |
 | `/data` バックアップ・管理者キー復旧・排障 | [バックアップ](https://cpamp-docs.seakee.dev/next/en/operations/backup.html) · [管理者キーリセット](https://cpamp-docs.seakee.dev/next/en/operations/reset-admin-key.html) · [トラブルシューティング](https://cpamp-docs.seakee.dev/next/en/troubleshooting/request-monitoring.html) |
+
+<details>
+<summary><strong>よくある質問（FAQ）</strong></summary>
+
+- **CPAMP は LLM プロンプトの内容を閲覧・保存しますか？** いいえ。モデルルーティングと上流認証は常に CPA / CLIProxyAPI 内で実行され、CPAMP は利用メタデータ・トークン/コスト集計・マスク済みエラーサマリーのみを記録し、プロンプト本文は保存しません。
+- **軽量パネルと v2 フルモードの違いは何ですか？** 軽量パネルは CPA の `:8317/management.html` を単一 HTML で置き換えるのみで追加サービスは不要です。v2 フルモードは単一スタックのコントロールプレーン（独立ランダムプレフィックス付き `:18317`）を稼働させ、SQLite リクエスト履歴、コスト分析、定期点検、クォータ自動化、Plugin Host Bridge を提供します。
+- **どの AI プロバイダーに対応していますか？** Codex・Claude・Gemini・Vertex・xAI・Devin・Muse / Meta・OpenAI 互換など CPA が対応するすべてをサポートします。クォータウィンドウ追跡は観測可能なシグナルを持つプロバイダー（Codex・Claude・Antigravity・Kimi・xAI）に対応し、定期健全性点検は現在 Codex と xAI を対象としています。
+- **同梱 CPA を使わず既存の CPA `v8` へ接続できますか？** はい。`slim` イメージ（または `cpamp initialize` で **Adopt** / **External** を選択）を使えば `>= v8.0.55` の既存 CPA へ接続できます。
+
+</details>
+
+<details>
+<summary><strong>ローカル開発・テスト・リリース手順</strong></summary>
 
 ```bash
 # Web フロントエンド（apps/web）
@@ -159,11 +224,14 @@ export SOURCE_COMMIT="$(git rev-parse HEAD)"
 docker compose up --build -d
 ```
 
-**リリース手順：** 3 言語リリースノート（`zh`/`en`/`ja`）・Telegram 投稿・`npm run release:validate`・`.github/workflows/release.yml` 直列公開手順は [`docs/release.md`](docs/release.md) を参照してください。ユーザードキュメントは [cpamp-hq/docs](https://github.com/cpamp-hq/docs) で管理されています。
+3 言語リリースノート（`zh`/`en`/`ja`）・`npm run release:validate`・`.github/workflows/release.yml` の公開手順は [`docs/release.md`](docs/release.md) を参照してください。ユーザードキュメントは [cpamp-hq/docs](https://github.com/cpamp-hq/docs) で管理されています。
 
-## コミュニティ・謝辞・その他のプロジェクト・ライセンス
+</details>
+
+## コミュニティ・スポンサー・ライセンス
 
 - **コミュニティ・フィードバック**：[Telegram](https://t.me/cpa_mp) · [GitHub Issues](https://github.com/cpamp-hq/cpamp/issues) · [GitHub Discussions](https://github.com/cpamp-hq/cpamp/discussions)
+- **スポンサー**：CPAMP の開発スポンサーにご興味がある場合はメールでご連絡ください：[スポンサーになる](mailto:seakee23@gmail.com?subject=CPAMP%20Sponsorship)
 - **謝辞**：[CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI)、公式 [CLI Proxy API Management Center](https://github.com/router-for-me/Cli-Proxy-API-Management-Center)、および [Linux.do](https://linux.do/) コミュニティに感謝いたします。
 
 ### その他のプロジェクト
@@ -184,7 +252,5 @@ docker compose up --build -d
     </td>
   </tr>
 </table>
-
-### ライセンス
 
 [MIT](LICENSE) — Copyright 2026 Seakee。同梱 CPA およびサードパーティライセンス通知は、配布物内の `provenance.json`、コンテナ `/usr/local/share/licenses/`、ネイティブ版 `share/licenses/`、および Web UI フッターのオフライン「Licenses」ダイアログから確認できます。
