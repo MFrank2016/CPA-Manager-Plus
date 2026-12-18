@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/Button';
@@ -18,6 +18,15 @@ import {
   type PluginHostStyleBridge,
   type PluginHostStyleOptions,
 } from './pluginHostStyle';
+import {
+  executePluginHostBridgeRequest,
+  getLivePluginHostBridgeContextForWindow,
+  isPluginHostBridgeRegistered,
+  registerPluginHostBridge,
+  resolvePluginHostBridgeSnapshot,
+  unregisterPluginHostBridge,
+  type PluginHostBridgeRequest,
+} from './pluginHostBridgeRegistry';
 import { collectPluginResourceEntries } from './pluginResources';
 import styles from './PluginResourcePage.module.scss';
 
@@ -61,6 +70,7 @@ function PluginResourcePageContent() {
   const connectionStatus = useAuthStore((state) => state.connectionStatus);
   const apiBase = useAuthStore((state) => state.apiBase);
   const supportsPlugin = useAuthStore((state) => state.supportsPlugin);
+  const sessionMode = useAuthStore((state) => state.sessionMode);
   const resolvedTheme = useThemeStore((state) => state.resolvedTheme);
   const visualEffectsMode = useVisualEffectsStore((state) => state.mode);
 
@@ -71,9 +81,19 @@ function PluginResourcePageContent() {
   const loaded = usePluginCatalogStore((state) => state.loaded);
   const catalogError = usePluginCatalogStore((state) => state.error);
   const ensureLoaded = usePluginCatalogStore((state) => state.ensureLoaded);
+  const catalogStatus = usePluginCatalogStore((state) => state.status);
+  const refreshCatalogCoalesced = usePluginCatalogStore((state) => state.refreshCatalogCoalesced);
 
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const hostStyleBridgeRef = useRef<PluginHostStyleBridge | null>(null);
+  const activeStyleSrcRef = useRef<string>('');
+  const refreshPluginHostStyleRef = useRef<() => void>(() => {});
+  const bridgeRegistrationRef = useRef<{
+    iframe: HTMLIFrameElement;
+    epoch: number;
+    pluginId: string;
+    apiBase: string;
+  } | null>(null);
   const [detectedUiState, setDetectedUiState] = useState<{
     src: string;
     active: boolean;
@@ -119,6 +139,13 @@ function PluginResourcePageContent() {
   const unsupportedTarget = Boolean(declaredPath) && !iframeSrc;
   const emptyTarget = Boolean(rawMenu && !declaredPath);
 
+  const bridgeEligible =
+    connected &&
+    supportsPlugin &&
+    pluginsEnabled &&
+    catalogStatus !== 'revoked' &&
+    Boolean(iframeSrc) &&
+    Boolean(rawPlugin);
   const manifest = manifestsByPluginId[pluginID];
   const manifestNativeKit = manifest?.ui?.nativeKit;
   const manifestShell = manifest?.ui?.shell;
@@ -131,8 +158,131 @@ function PluginResourcePageContent() {
   const activeLocale = i18n.resolvedLanguage || i18n.language || 'en';
   const activeDir = typeof i18n.dir === 'function' ? i18n.dir(activeLocale) : 'ltr';
 
-  const buildBridgeOptions = useCallback(
-    (): PluginHostStyleOptions => ({
+  const ensureIframeRegistered = useCallback(
+    (node: HTMLIFrameElement | null) => {
+      if (!node || !bridgeEligible) {
+        const currentReg = bridgeRegistrationRef.current;
+        if (currentReg) {
+          unregisterPluginHostBridge(currentReg.iframe, currentReg.epoch);
+          bridgeRegistrationRef.current = null;
+        }
+        return null;
+      }
+
+      const currentReg = bridgeRegistrationRef.current;
+      if (
+        currentReg &&
+        currentReg.iframe === node &&
+        currentReg.pluginId === pluginID &&
+        currentReg.apiBase === apiBase &&
+        isPluginHostBridgeRegistered(node, currentReg.epoch)
+      ) {
+        return currentReg;
+      }
+
+      if (currentReg) {
+        unregisterPluginHostBridge(currentReg.iframe, currentReg.epoch);
+        bridgeRegistrationRef.current = null;
+      }
+
+      const epoch = registerPluginHostBridge(node, { pluginId: pluginID, apiBase });
+      if (epoch === null) {
+        return null;
+      }
+      const nextReg = { iframe: node, epoch, pluginId: pluginID, apiBase };
+      bridgeRegistrationRef.current = nextReg;
+      return nextReg;
+    },
+    [apiBase, bridgeEligible, pluginID]
+  );
+
+  const handleIframeRef = useCallback(
+    (node: HTMLIFrameElement | null) => {
+      const previous = iframeRef.current;
+      iframeRef.current = node;
+      if (!node) {
+        hostStyleBridgeRef.current?.disconnect();
+        hostStyleBridgeRef.current = null;
+        const currentReg = bridgeRegistrationRef.current;
+        if (currentReg && (!previous || currentReg.iframe === previous)) {
+          unregisterPluginHostBridge(currentReg.iframe, currentReg.epoch);
+          bridgeRegistrationRef.current = null;
+        }
+        return;
+      }
+      if (previous && previous !== node) {
+        hostStyleBridgeRef.current?.disconnect();
+        hostStyleBridgeRef.current = null;
+      }
+      ensureIframeRegistered(node);
+      if (!hostStyleBridgeRef.current && iframeSrc && activeStyleSrcRef.current === iframeSrc) {
+        refreshPluginHostStyleRef.current();
+      }
+    },
+    [ensureIframeRegistered, iframeSrc]
+  );
+
+  useLayoutEffect(() => {
+    const iframe = iframeRef.current;
+    if (!iframe || !bridgeEligible) {
+      const currentReg = bridgeRegistrationRef.current;
+      if (currentReg) {
+        unregisterPluginHostBridge(currentReg.iframe, currentReg.epoch);
+        bridgeRegistrationRef.current = null;
+      }
+      return;
+    }
+    const activeReg = ensureIframeRegistered(iframe);
+    return () => {
+      if (!activeReg) return;
+      unregisterPluginHostBridge(activeReg.iframe, activeReg.epoch);
+      if (
+        bridgeRegistrationRef.current &&
+        bridgeRegistrationRef.current.iframe === activeReg.iframe &&
+        bridgeRegistrationRef.current.epoch === activeReg.epoch
+      ) {
+        bridgeRegistrationRef.current = null;
+      }
+    };
+  }, [bridgeEligible, ensureIframeRegistered, iframeSrc]);
+
+  const handleRefreshBridge = useCallback(
+    async (_detail: { observedGeneration?: number }, targetWin: Window) => {
+      if (typeof refreshCatalogCoalesced !== 'function') {
+        return { outcome: 'unavailable' as const, bridge: null };
+      }
+      const outcome = await refreshCatalogCoalesced();
+      if (outcome !== 'ok') {
+        return {
+          outcome,
+          ...(outcome === 'revoked' || outcome === 'unavailable' ? { bridge: null } : {}),
+        };
+      }
+      return {
+        outcome,
+        bridge: getLivePluginHostBridgeContextForWindow(targetWin),
+      };
+    },
+    [refreshCatalogCoalesced]
+  );
+
+  const handlePluginRequest = useCallback(
+    (request: PluginHostBridgeRequest, targetWin: Window) =>
+      executePluginHostBridgeRequest(targetWin, request),
+    []
+  );
+
+  const buildBridgeOptions = useCallback((): PluginHostStyleOptions => {
+    const bridge =
+      bridgeEligible && rawPlugin
+        ? resolvePluginHostBridgeSnapshot(iframeRef.current, {
+            pluginId: pluginID,
+            plugin: rawPlugin,
+            apiBase,
+            sessionMode,
+          })
+        : null;
+    return {
       theme: resolvedTheme,
       locale: activeLocale,
       dir: activeDir,
@@ -141,24 +291,38 @@ function PluginResourcePageContent() {
       shell: manifestShell,
       nativeKit: manifestNativeKit,
       plugin: { id: pluginID, menuIndex },
+      bridge,
+      onRefreshBridge: handleRefreshBridge,
+      onPluginRequest: handlePluginRequest,
+      isRevoked: () =>
+        typeof usePluginCatalogStore?.getState === 'function'
+          ? usePluginCatalogStore.getState().status === 'revoked'
+          : catalogStatus === 'revoked',
       isAllowedDocument: (el) =>
         isOwnedPluginDocumentPath(pluginID, readIframePathname(el) ?? ''),
       onNativeUiDetected: (active, shell) => {
         setDetectedUiState({ src: iframeSrc, active, shell });
       },
-    }),
-    [
-      activeDir,
-      activeLocale,
-      iframeSrc,
-      manifestNativeKit,
-      manifestShell,
-      menuIndex,
-      pluginID,
-      resolvedTheme,
-      visualEffectsMode,
-    ]
-  );
+    };
+  }, [
+    activeDir,
+    activeLocale,
+    apiBase,
+    bridgeEligible,
+    catalogStatus,
+    handlePluginRequest,
+    handleRefreshBridge,
+    iframeSrc,
+    manifestNativeKit,
+    manifestShell,
+    menuIndex,
+    pluginID,
+    rawPlugin,
+    resolvedTheme,
+    sessionMode,
+    visualEffectsMode,
+  ]);
+
 
   const refreshPluginHostStyle = useCallback(() => {
     const iframe = iframeRef.current;
@@ -200,18 +364,25 @@ function PluginResourcePageContent() {
     refreshPluginHostStyle();
   }, [iframeSrc, pluginID, refreshPluginHostStyle]);
 
+  useLayoutEffect(() => {
+    refreshPluginHostStyleRef.current = refreshPluginHostStyle;
+  }, [refreshPluginHostStyle]);
+
   useEffect(() => {
     if (!iframeSrc) {
+      activeStyleSrcRef.current = '';
       hostStyleBridgeRef.current?.disconnect();
       hostStyleBridgeRef.current = null;
       return;
     }
 
     refreshPluginHostStyle();
+    activeStyleSrcRef.current = iframeSrc;
   }, [iframeSrc, refreshPluginHostStyle]);
 
-  useEffect(
+  useLayoutEffect(
     () => () => {
+      activeStyleSrcRef.current = '';
       hostStyleBridgeRef.current?.disconnect();
       hostStyleBridgeRef.current = null;
     },
@@ -330,7 +501,7 @@ function PluginResourcePageContent() {
       ) : (
         <iframe
           key={iframeSrc}
-          ref={iframeRef}
+          ref={handleIframeRef}
           className={[styles.frame, nativeUiActive ? styles.frameNativeTransparent : '']
             .filter(Boolean)
             .join(' ')}

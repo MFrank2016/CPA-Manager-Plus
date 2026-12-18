@@ -583,6 +583,18 @@ describe('pluginsApi and pluginStoreApi v8-first routes & null-patch handling', 
       cpampRequestScope: { apiBase: 'http://cpa.local:8317', managementKey: 'k' },
     });
 
+    const listController = new AbortController();
+    mocks.get.mockResolvedValueOnce({ plugins: [] });
+    await pluginsApi.list(
+      { apiBase: 'http://cpa.local:8317', managementKey: 'k' },
+      { signal: listController.signal }
+    );
+    expect(mocks.get).toHaveBeenLastCalledWith('/plugins', {
+      cpampV8Namespace: true,
+      cpampRequestScope: { apiBase: 'http://cpa.local:8317', managementKey: 'k' },
+      signal: listController.signal,
+    });
+
     mocks.delete.mockResolvedValueOnce({ status: 'ok', id: 'workbuddy' });
     await pluginsApi.deletePlugin('workbuddy');
     expect(mocks.delete).toHaveBeenCalledWith('/plugins/workbuddy', { cpampV8Namespace: true });
@@ -615,7 +627,7 @@ describe('pluginsApi and pluginStoreApi v8-first routes & null-patch handling', 
       })
     );
     await expect(pluginsApi.getConfig('workbuddy')).resolves.toEqual({});
-    expect(mocks.get).toHaveBeenCalledTimes(4);
+    expect(mocks.get).toHaveBeenCalledTimes(5);
   });
 
   it('falls back to v0 GET /plugins/<id>/config when 404 {"error":"not_found"} lacks CPA v8 headers', async () => {

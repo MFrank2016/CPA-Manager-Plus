@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -1079,6 +1081,297 @@ func TestProxyV8PluginExtensionManifestBodyCapEncodingAndTimeout(t *testing.T) {
 		}
 		if cookies2 := rec.Header().Values("Set-Cookie2"); len(cookies2) != 0 {
 			t.Fatalf("Set-Cookie2 survived on POST manifest: %v", cookies2)
+		}
+	})
+}
+
+func makeExactSizeJSONObject(t *testing.T, totalBytes int, extraFields string) []byte {
+	t.Helper()
+	prefix := `{"pad":"`
+	if extraFields != "" {
+		prefix = `{` + extraFields + `,"pad":"`
+	}
+	const suffix = `"}`
+	padLen := totalBytes - len(prefix) - len(suffix)
+	if padLen < 0 {
+		t.Fatalf("totalBytes=%d too small for prefix+suffix (%d)", totalBytes, len(prefix)+len(suffix))
+	}
+	out := make([]byte, 0, totalBytes)
+	out = append(out, prefix...)
+	out = append(out, bytes.Repeat([]byte("x"), padLen)...)
+	out = append(out, suffix...)
+	if len(out) != totalBytes {
+		t.Fatalf("constructed JSON len = %d, want %d", len(out), totalBytes)
+	}
+	return out
+}
+
+func TestProxyV8PluginRouteBodyLimitAndForwarding(t *testing.T) {
+	const (
+		savedKey   = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		genHeader  = "X-CPA-Plugin-Generation"
+		shaHeader  = "X-CPA-Plugin-SHA256"
+		genValue   = "gen-42"
+		shaValue   = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		v8Route    = "/v8/management/plugin-routes/model-router/api/v1/price-book/sync"
+		v8Query    = "scope=global&dry_run=1"
+		v0Route    = "/v0/management/codex-invite/invite"
+		v8FullPath = v8Route + "?" + v8Query
+
+		// Independent test-local contract constants so any accidental lowering
+		// of production body limits breaks this contract test.
+		contractV8PluginRouteMaxBytes = 2 * 1024 * 1024
+		contractLegacyV0MaxBytes      = 256 * 1024
+	)
+
+	type observedRequest struct {
+		method string
+		path   string
+		query  string
+		gen    string
+		sha    string
+		auth   string
+		body   []byte
+	}
+	var upstreamHits atomic.Int32
+	var lastObserved atomic.Value
+
+	fixture := newPluginProxyFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v8/management/plugins" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"plugins_enabled":true,"plugins":[{"id":"codex-invite","registered":true,"effective_enabled":true,"management_routes":[{"method":"POST","path":"/v0/management/codex-invite/invite"}]}]}`))
+			return
+		}
+		upstreamHits.Add(1)
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("upstream read body: %v", err)
+		}
+		lastObserved.Store(observedRequest{
+			method: r.Method,
+			path:   r.URL.Path,
+			query:  r.URL.RawQuery,
+			gen:    r.Header.Get(genHeader),
+			sha:    r.Header.Get(shaHeader),
+			auth:   r.Header.Get("Authorization"),
+			body:   raw,
+		})
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Set-Cookie", "plugin_sid=strip_me; Path=/")
+		w.Header().Set("Set-Cookie2", "plugin_legacy=strip_me; Version=1")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	svc := fixture.service
+	methodNotAllowed := func(w http.ResponseWriter) {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+
+	t.Run("accepts_512KiB_and_exact_2MiB_POST_and_PUT_with_query_and_plugin_headers", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			method string
+			size   int
+		}{
+			{name: "POST_512KiB", method: http.MethodPost, size: 512 << 10},
+			{name: "PUT_exact_2MiB", method: http.MethodPut, size: contractV8PluginRouteMaxBytes},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				upstreamHits.Store(0)
+				payload := makeExactSizeJSONObject(t, tc.size, "")
+				req := httptest.NewRequest(tc.method, v8FullPath, bytes.NewReader(payload))
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set(genHeader, genValue)
+				req.Header.Set(shaHeader, shaValue)
+				req.Header.Set("Authorization", "Bearer caller-token-must-not-forward")
+
+				rec := httptest.NewRecorder()
+				svc.ProxyV8PluginRoute(rec, req, writeProxyError, methodNotAllowed)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("status = %d, want 200 (body=%q)", rec.Code, rec.Body.String())
+				}
+				if upstreamHits.Load() != 1 {
+					t.Fatalf("upstream hits = %d, want 1", upstreamHits.Load())
+				}
+				got := lastObserved.Load().(observedRequest)
+				if got.method != tc.method || got.path != v8Route || got.query != v8Query {
+					t.Fatalf("upstream request = (%s %s?%s), want (%s %s?%s)", got.method, got.path, got.query, tc.method, v8Route, v8Query)
+				}
+				if got.gen != genValue || got.sha != shaValue {
+					t.Fatalf("plugin headers = (%q, %q), want (%q, %q)", got.gen, got.sha, genValue, shaValue)
+				}
+				if got.auth != "Bearer "+savedKey {
+					t.Fatalf("upstream Authorization = %q, want saved management key", got.auth)
+				}
+				if !bytes.Equal(got.body, payload) {
+					t.Fatalf("upstream body mismatch: got len=%d, want len=%d", len(got.body), len(payload))
+				}
+				if cookies := rec.Header().Values("Set-Cookie"); len(cookies) != 0 {
+					t.Fatalf("Set-Cookie survived: %v", cookies)
+				}
+				if cookies2 := rec.Header().Values("Set-Cookie2"); len(cookies2) != 0 {
+					t.Fatalf("Set-Cookie2 survived: %v", cookies2)
+				}
+			})
+		}
+	})
+
+	t.Run("accepts_chunked_2MiB_and_rewrites_management_origin_at_512KiB", func(t *testing.T) {
+		upstreamHits.Store(0)
+		exact2MiB := makeExactSizeJSONObject(t, contractV8PluginRouteMaxBytes, "")
+		chunkedReq := httptest.NewRequest(http.MethodPost, v8FullPath, io.NopCloser(bytes.NewReader(exact2MiB)))
+		chunkedReq.Header.Set("Content-Type", "application/json")
+		chunkedReq.Header.Set(genHeader, genValue)
+		chunkedReq.Header.Set(shaHeader, shaValue)
+		chunkedRec := httptest.NewRecorder()
+		svc.ProxyV8PluginRoute(chunkedRec, chunkedReq, writeProxyError, methodNotAllowed)
+		if chunkedRec.Code != http.StatusOK || upstreamHits.Load() != 1 {
+			t.Fatalf("chunked 2MiB status=%d hits=%d, want 200 and 1 (body=%q)", chunkedRec.Code, upstreamHits.Load(), chunkedRec.Body.String())
+		}
+		if got := lastObserved.Load().(observedRequest); !bytes.Equal(got.body, exact2MiB) {
+			t.Fatalf("chunked 2MiB body mismatch: got len=%d, want len=%d", len(got.body), len(exact2MiB))
+		}
+
+		upstreamHits.Store(0)
+		withOrigin := makeExactSizeJSONObject(t, 512<<10, `"management_origin":"https://untrusted.example:9443"`)
+		originReq := httptest.NewRequest(http.MethodPut, v8FullPath, bytes.NewReader(withOrigin))
+		originReq.Header.Set("Content-Type", "application/json")
+		originRec := httptest.NewRecorder()
+		svc.ProxyV8PluginRoute(originRec, originReq, writeProxyError, methodNotAllowed)
+		if originRec.Code != http.StatusOK || upstreamHits.Load() != 1 {
+			t.Fatalf("512KiB management_origin rewrite status=%d hits=%d, want 200 and 1 (body=%q)", originRec.Code, upstreamHits.Load(), originRec.Body.String())
+		}
+		setup, ok, err := svc.resolveSetup(t.Context())
+		if err != nil || !ok {
+			t.Fatalf("resolveSetup: ok=%v err=%v", ok, err)
+		}
+		var forwarded map[string]any
+		if err := json.Unmarshal(lastObserved.Load().(observedRequest).body, &forwarded); err != nil {
+			t.Fatalf("unmarshal rewritten body: %v", err)
+		}
+		if gotOrigin, _ := forwarded["management_origin"].(string); gotOrigin != setup.CPAUpstreamURL {
+			t.Fatalf("forwarded management_origin = %q, want %q", gotOrigin, setup.CPAUpstreamURL)
+		}
+	})
+
+	t.Run("rejects_2MiB_plus_1_declared_and_chunked_with_413_and_rejects_gzip_with_415", func(t *testing.T) {
+		for _, method := range []string{http.MethodPost, http.MethodPut} {
+			upstreamHits.Store(0)
+			spy := &pluginLimitFailOnReadBody{}
+			req := httptest.NewRequest(method, v8FullPath, spy)
+			req.ContentLength = contractV8PluginRouteMaxBytes + 1
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			svc.ProxyV8PluginRoute(rec, req, writeProxyError, methodNotAllowed)
+			if rec.Code != http.StatusRequestEntityTooLarge || upstreamHits.Load() != 0 || spy.reads.Load() != 0 {
+				t.Fatalf("%s declared 2MiB+1 = (status=%d, hits=%d, reads=%d), want (413, 0, 0)", method, rec.Code, upstreamHits.Load(), spy.reads.Load())
+			}
+		}
+
+		upstreamHits.Store(0)
+		oversized := makeExactSizeJSONObject(t, contractV8PluginRouteMaxBytes+1, "")
+		chunkedReq := httptest.NewRequest(http.MethodPost, v8FullPath, io.NopCloser(bytes.NewReader(oversized)))
+		chunkedReq.Header.Set("Content-Type", "application/json")
+		chunkedRec := httptest.NewRecorder()
+		svc.ProxyV8PluginRoute(chunkedRec, chunkedReq, writeProxyError, methodNotAllowed)
+		if chunkedRec.Code != http.StatusRequestEntityTooLarge || upstreamHits.Load() != 0 {
+			t.Fatalf("chunked 2MiB+1 = (status=%d, hits=%d), want (413, 0)", chunkedRec.Code, upstreamHits.Load())
+		}
+
+		upstreamHits.Store(0)
+		gzipReq := httptest.NewRequest(http.MethodPost, v8FullPath, strings.NewReader(`{"compressed":true}`))
+		gzipReq.Header.Set("Content-Type", "application/json")
+		gzipReq.Header.Set("Content-Encoding", "gzip")
+		gzipRec := httptest.NewRecorder()
+		svc.ProxyV8PluginRoute(gzipRec, gzipReq, writeProxyError, methodNotAllowed)
+		if gzipRec.Code != http.StatusUnsupportedMediaType || upstreamHits.Load() != 0 {
+			t.Fatalf("gzip request = (status=%d, hits=%d), want (415, 0)", gzipRec.Code, upstreamHits.Load())
+		}
+
+		upstreamHits.Store(0)
+		textJSON512 := makeExactSizeJSONObject(t, 512<<10, "")
+		textOKReq := httptest.NewRequest(http.MethodPost, v8FullPath, io.NopCloser(bytes.NewReader(textJSON512)))
+		textOKReq.Header.Set("Content-Type", "text/plain")
+		textOKRec := httptest.NewRecorder()
+		svc.ProxyV8PluginRoute(textOKRec, textOKReq, writeProxyError, methodNotAllowed)
+		if textOKRec.Code != http.StatusOK || upstreamHits.Load() != 1 {
+			t.Fatalf("text/plain JSON 512KiB = (status=%d, hits=%d), want (200, 1)", textOKRec.Code, upstreamHits.Load())
+		}
+
+		upstreamHits.Store(0)
+		textJSONOversized := makeExactSizeJSONObject(t, contractV8PluginRouteMaxBytes+1, "")
+		textRejectReq := httptest.NewRequest(http.MethodPost, v8FullPath, io.NopCloser(bytes.NewReader(textJSONOversized)))
+		textRejectReq.Header.Set("Content-Type", "text/plain")
+		textRejectRec := httptest.NewRecorder()
+		svc.ProxyV8PluginRoute(textRejectRec, textRejectReq, writeProxyError, methodNotAllowed)
+		if textRejectRec.Code != http.StatusRequestEntityTooLarge || upstreamHits.Load() != 0 {
+			t.Fatalf("text/plain JSON 2MiB+1 = (status=%d, hits=%d), want (413, 0)", textRejectRec.Code, upstreamHits.Load())
+		}
+	})
+
+	t.Run("legacy_v0_plugin_management_route_enforces_256KiB_ceiling", func(t *testing.T) {
+		upstreamHits.Store(0)
+		exact256KiB := makeExactSizeJSONObject(t, contractLegacyV0MaxBytes, "")
+		okReq := httptest.NewRequest(http.MethodPost, v0Route, bytes.NewReader(exact256KiB))
+		okReq.Header.Set("Content-Type", "application/json")
+		okRec := httptest.NewRecorder()
+		svc.ProxyPluginManagement(okRec, okReq, writeProxyError)
+		if okRec.Code != http.StatusOK || upstreamHits.Load() != 1 {
+			t.Fatalf("v0 exact 256KiB = (status=%d, hits=%d), want (200, 1)", okRec.Code, upstreamHits.Load())
+		}
+
+		for _, tc := range []struct {
+			name          string
+			size          int
+			contentLength int64
+		}{
+			{name: "256KiB_plus_1_declared", size: contractLegacyV0MaxBytes + 1, contentLength: contractLegacyV0MaxBytes + 1},
+			{name: "256KiB_plus_1_chunked", size: contractLegacyV0MaxBytes + 1, contentLength: -1},
+			{name: "512KiB_declared", size: 512 << 10, contentLength: 512 << 10},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				upstreamHits.Store(0)
+				body := makeExactSizeJSONObject(t, tc.size, "")
+				var bodyReader io.Reader = bytes.NewReader(body)
+				if tc.contentLength < 0 {
+					bodyReader = io.NopCloser(bytes.NewReader(body))
+				}
+				req := httptest.NewRequest(http.MethodPost, v0Route, bodyReader)
+				if tc.contentLength >= 0 {
+					req.ContentLength = tc.contentLength
+				}
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				svc.ProxyPluginManagement(rec, req, writeProxyError)
+				if rec.Code != http.StatusRequestEntityTooLarge || upstreamHits.Load() != 0 {
+					t.Fatalf("v0 %s = (status=%d, hits=%d), want (413, 0)", tc.name, rec.Code, upstreamHits.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("proxy_management_delegates_v8_plugin_route_2MiB_ceiling", func(t *testing.T) {
+		upstreamHits.Store(0)
+		body512KiB := makeExactSizeJSONObject(t, 512<<10, "")
+		okReq := httptest.NewRequest(http.MethodPost, v8FullPath, bytes.NewReader(body512KiB))
+		okReq.Header.Set("Content-Type", "application/json")
+		okReq.Header.Set(genHeader, genValue)
+		okReq.Header.Set(shaHeader, shaValue)
+		okRec := httptest.NewRecorder()
+		svc.ProxyManagement(okRec, okReq, writeProxyError)
+		if okRec.Code != http.StatusOK || upstreamHits.Load() != 1 {
+			t.Fatalf("ProxyManagement v8 512KiB = (status=%d, hits=%d), want (200, 1)", okRec.Code, upstreamHits.Load())
+		}
+
+		upstreamHits.Store(0)
+		spy := &pluginLimitFailOnReadBody{}
+		rejectReq := httptest.NewRequest(http.MethodPut, v8FullPath, spy)
+		rejectReq.ContentLength = contractV8PluginRouteMaxBytes + 1
+		rejectReq.Header.Set("Content-Type", "application/json")
+		rejectRec := httptest.NewRecorder()
+		svc.ProxyManagement(rejectRec, rejectReq, writeProxyError)
+		if rejectRec.Code != http.StatusRequestEntityTooLarge || upstreamHits.Load() != 0 || spy.reads.Load() != 0 {
+			t.Fatalf("ProxyManagement v8 2MiB+1 = (status=%d, hits=%d, reads=%d), want (413, 0, 0)", rejectRec.Code, upstreamHits.Load(), spy.reads.Load())
 		}
 	})
 }

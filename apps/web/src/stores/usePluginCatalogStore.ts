@@ -27,11 +27,18 @@ import {
   normalizeProviderSlug,
 } from '@/utils/providerKeys';
 import { useAuthStore } from './useAuthStore';
+import { notifyPluginHostBridgeCleanup } from '@/features/plugins/pluginHostBridgeCleanup';
 
 export const PLUGIN_CATALOG_STALE_TTL_MS = 30_000;
 
 export type PluginManifestLoadState = 'idle' | 'loading' | 'ready' | 'absent' | 'error';
 export type PluginCatalogStatus = 'idle' | 'loading' | 'loaded' | 'error' | 'revoked';
+export type PluginCatalogRefreshOutcome =
+  | 'ok'
+  | 'revoked'
+  | 'unavailable'
+  | 'failed'
+  | 'superseded';
 
 export interface PluginProviderOwnership {
   ownerByProvider: Map<string, PluginListEntry>;
@@ -100,6 +107,7 @@ export interface PluginCatalogState extends PluginCatalogSelectorState {
   errorStatus: number | null;
   lastFetchedAt: number | null;
   ensureLoaded: (options?: { force?: boolean; listResponse?: PluginListResponse }) => Promise<void>;
+  refreshCatalogCoalesced: () => Promise<PluginCatalogRefreshOutcome>;
   invalidate: () => void;
   clearCatalog: () => void;
   reset: () => void;
@@ -544,6 +552,11 @@ let inFlightFetch: {
   epoch: number;
   promise: Promise<void>;
 } | null = null;
+let inFlightCoalescedRefresh: {
+  scopeKey: string;
+  epoch: number;
+  promise: Promise<PluginCatalogRefreshOutcome>;
+} | null = null;
 const manifestMetaCache = new Map<string, CachedManifestMeta>();
 
 const getErrorHttpStatus = (err: unknown): number | null => {
@@ -560,7 +573,12 @@ const getErrorHttpStatus = (err: unknown): number | null => {
 
 type EmptyCatalogFields = Omit<
   PluginCatalogState,
-  'catalogRevision' | 'ensureLoaded' | 'invalidate' | 'clearCatalog' | 'reset'
+  | 'catalogRevision'
+  | 'ensureLoaded'
+  | 'refreshCatalogCoalesced'
+  | 'invalidate'
+  | 'clearCatalog'
+  | 'reset'
 >;
 
 const emptyCatalogFields = (scopeKey = ''): EmptyCatalogFields => ({
@@ -582,6 +600,7 @@ const emptyCatalogFields = (scopeKey = ''): EmptyCatalogFields => ({
 const abortInFlightRequests = () => {
   storeEpoch += 1;
   inFlightFetch = null;
+  inFlightCoalescedRefresh = null;
   if (activeAbortController) {
     activeAbortController.abort();
     activeAbortController = null;
@@ -591,6 +610,7 @@ const abortInFlightRequests = () => {
 const cancelActiveRequests = () => {
   abortInFlightRequests();
   manifestMetaCache.clear();
+  notifyPluginHostBridgeCleanup();
 };
 
 export const usePluginCatalogStore = create<PluginCatalogState>((set, get) => ({
@@ -624,6 +644,67 @@ export const usePluginCatalogStore = create<PluginCatalogState>((set, get) => ({
       catalogRevision: prev.catalogRevision + 1,
     }));
   },
+  refreshCatalogCoalesced: async () => {
+    if (get().status === 'revoked') {
+      return 'revoked';
+    }
+    const authScope = readActiveAuthScope();
+    if (!authScope.active) {
+      return 'unavailable';
+    }
+    const { scopeKey } = authScope;
+    if (
+      inFlightCoalescedRefresh &&
+      inFlightCoalescedRefresh.scopeKey === scopeKey &&
+      inFlightCoalescedRefresh.epoch === storeEpoch
+    ) {
+      return inFlightCoalescedRefresh.promise;
+    }
+
+    const loadPromise = get().ensureLoaded({ force: true });
+    const refreshEpoch = storeEpoch;
+
+    let refreshPromise: Promise<PluginCatalogRefreshOutcome> | null = null;
+    refreshPromise = (async (): Promise<PluginCatalogRefreshOutcome> => {
+      try {
+        await loadPromise;
+
+        const liveState = get();
+        const liveAuth = readActiveAuthScope();
+        if (liveState.status === 'revoked') {
+          return 'revoked';
+        }
+        if (
+          !liveAuth.active ||
+          liveAuth.scopeKey !== scopeKey ||
+          liveState.scopeKey !== scopeKey
+        ) {
+          return 'superseded';
+        }
+        if (storeEpoch !== refreshEpoch) {
+          return 'superseded';
+        }
+        if (liveState.status === 'error') {
+          return 'failed';
+        }
+        if (!liveState.pluginsEnabled || liveState.status !== 'loaded') {
+          return 'unavailable';
+        }
+        return 'ok';
+      } finally {
+        if (refreshPromise && inFlightCoalescedRefresh?.promise === refreshPromise) {
+          inFlightCoalescedRefresh = null;
+        }
+      }
+    })();
+
+    inFlightCoalescedRefresh = {
+      scopeKey,
+      epoch: refreshEpoch,
+      promise: refreshPromise,
+    };
+    return refreshPromise;
+  },
 
   ensureLoaded: async (options) => {
     const preloadedListResponse = options?.listResponse;
@@ -631,6 +712,7 @@ export const usePluginCatalogStore = create<PluginCatalogState>((set, get) => ({
     const authScope = readActiveAuthScope();
     if (!authScope.active) {
       const current = get();
+      notifyPluginHostBridgeCleanup();
       if (
         current.scopeKey !== '' ||
         current.status !== 'idle' ||
@@ -704,7 +786,9 @@ export const usePluginCatalogStore = create<PluginCatalogState>((set, get) => ({
       ) {
         inFlightFetch = null;
       }
+      inFlightCoalescedRefresh = null;
       manifestMetaCache.clear();
+      notifyPluginHostBridgeCleanup();
       controller.abort();
       set((prev) => ({
         ...emptyCatalogFields(requestScopeKey),
@@ -722,7 +806,8 @@ export const usePluginCatalogStore = create<PluginCatalogState>((set, get) => ({
       allowGenerationRetry: boolean,
       preloadedList?: PluginListResponse
     ): Promise<void> => {
-      const listResponse = preloadedList ?? (await pluginsApi.list(apiScope));
+      const listResponse =
+        preloadedList ?? (await pluginsApi.list(apiScope, { signal: controller.signal }));
       if (isStale()) return;
 
       const nextManifests: Record<string, PluginExtensionManifest> = {};
@@ -735,6 +820,8 @@ export const usePluginCatalogStore = create<PluginCatalogState>((set, get) => ({
         const gen = plugin.runtimeGeneration;
         if (
           !listResponse.pluginsEnabled ||
+          !plugin.effectiveEnabled ||
+          plugin.fused === true ||
           typeof gen !== 'number' ||
           !hasDeclaredExtensionManifestRoute(plugin)
         ) {
@@ -742,7 +829,7 @@ export const usePluginCatalogStore = create<PluginCatalogState>((set, get) => ({
           nextStates[plugin.id] = 'absent';
           continue;
         }
-        const sha = plugin.artifactSha256 ?? '';
+        const sha = (plugin.artifactSha256 ?? '').trim().toLowerCase();
         const cached = manifestMetaCache.get(plugin.id);
         if (
           cached &&
@@ -752,6 +839,11 @@ export const usePluginCatalogStore = create<PluginCatalogState>((set, get) => ({
           nextManifests[plugin.id] = cached.manifest;
           nextStates[plugin.id] = 'ready';
           continue;
+        }
+        if (cached && sha.length > 0 && cached.artifactSha256 === sha) {
+          nextManifests[plugin.id] = cached.manifest;
+        } else {
+          manifestMetaCache.delete(plugin.id);
         }
         nextStates[plugin.id] = 'loading';
         toFetch.push(plugin);
@@ -831,7 +923,7 @@ export const usePluginCatalogStore = create<PluginCatalogState>((set, get) => ({
           if (typeof plugin.runtimeGeneration === 'number') {
             manifestMetaCache.set(plugin.id, {
               runtimeGeneration: plugin.runtimeGeneration,
-              artifactSha256: plugin.artifactSha256 ?? '',
+              artifactSha256: (plugin.artifactSha256 ?? '').trim().toLowerCase(),
               manifest: result.manifest,
             });
           }
@@ -848,7 +940,11 @@ export const usePluginCatalogStore = create<PluginCatalogState>((set, get) => ({
 
       if (mismatchedIds.length > 0 && allowGenerationRetry) {
         for (const id of mismatchedIds) {
-          manifestMetaCache.delete(id);
+          const cached = manifestMetaCache.get(id);
+          const mismatchedPlugin = listResponse.plugins.find((candidate) => candidate.id === id);
+          if (!cached || !mismatchedPlugin || cached.runtimeGeneration === mismatchedPlugin.runtimeGeneration) {
+            manifestMetaCache.delete(id);
+          }
         }
         await runCycle(false);
         return;
@@ -895,7 +991,9 @@ export const usePluginCatalogStore = create<PluginCatalogState>((set, get) => ({
         const errorStatus = getErrorHttpStatus(err);
         const message = getErrorMessage(err, 'Failed to load plugins');
         if (errorStatus === 401 || errorStatus === 403 || errorStatus === 404) {
+          inFlightCoalescedRefresh = null;
           manifestMetaCache.clear();
+          notifyPluginHostBridgeCleanup();
           set((prev) => ({
             ...emptyCatalogFields(requestScopeKey),
             status: 'revoked',

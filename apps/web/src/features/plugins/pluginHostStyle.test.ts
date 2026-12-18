@@ -6,6 +6,10 @@ import {
   PLUGIN_HOST_THEME_MESSAGE,
   PLUGIN_HOST_THEME_PROTOCOL_VERSION,
   PLUGIN_READY_MESSAGE,
+  PLUGIN_REFRESH_BRIDGE_MESSAGE,
+  PLUGIN_REFRESH_BRIDGE_RESULT_MESSAGE,
+  PLUGIN_REQUEST_MESSAGE,
+  PLUGIN_REQUEST_RESULT_MESSAGE,
   buildPluginHostContextMessage,
   buildPluginHostStyle,
   buildPluginLocaleMessage,
@@ -14,6 +18,11 @@ import {
   placePluginHostStyle,
   placePluginNativeUiStyle,
 } from './pluginHostStyle';
+import {
+  PluginHostBridgeError,
+  type PluginHostBridgeContext,
+  type PluginHostBridgeResponse,
+} from './pluginHostBridgeRegistry';
 import {
   PLUGIN_NATIVE_UI_CSS,
   PLUGIN_NATIVE_UI_STYLE_ID,
@@ -1268,6 +1277,649 @@ describe('plugin host style MutationObserver convergence, ready handshake, and c
       expect(authoredDetected).toHaveBeenLastCalledWith(false, 'contained');
       authoredBridge?.disconnect();
     } finally {
+      cleanup();
+    }
+  });
+  it('includes bridge on cpamp:plugin-host-context and enforces gating, cooldown, forced pushes, and terminal statuses on cpamp:plugin-refresh-bridge', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-18T10:00:00.000Z'));
+    const { listeners, cleanup } = installReactiveDomGlobals();
+    try {
+      const makeBridgeSnapshot = (gen: number, rev: number): PluginHostBridgeContext =>
+        Object.freeze({
+          version: 1 as const,
+          mode: 'full-web' as const,
+          pluginId: 'demo',
+          managementBase: '/ctrl/api/v2/cpamp/v8/management',
+          pluginConfigUrl: '/ctrl/api/v2/cpamp/v8/management/config/plugins/configs/demo',
+          pluginRouteBase: '/ctrl/api/v2/cpamp/v8/management/plugin-routes/demo',
+          runtimeGeneration: gen,
+          artifactSha256: null,
+          headers: Object.freeze({ 'X-CPA-Plugin-Generation': String(gen) }),
+          managementRoutes: Object.freeze([
+            Object.freeze({ method: 'GET', path: '/v0/management/demo/status' }),
+          ]),
+          credentials: 'omit' as const,
+          capabilities: Object.freeze(['config', 'plugin-routes', 'host-request'] as const),
+          bridgeRevision: rev,
+        });
+
+      const dom = createReactiveStyleDom();
+      const postMessage = vi.fn();
+      const contentWindow = { postMessage, document: dom.doc };
+      const iframe = {
+        contentDocument: dom.doc,
+        contentWindow,
+      } as unknown as HTMLIFrameElement;
+
+      const bridgeV1 = makeBridgeSnapshot(1, 1);
+      const bridgeV2 = makeBridgeSnapshot(2, 2);
+      let nextRefreshResult: {
+        outcome: 'ok' | 'revoked' | 'unavailable' | 'failed' | 'superseded';
+        bridge?: PluginHostBridgeContext | null;
+      } = { outcome: 'ok', bridge: bridgeV1 };
+      const onRefreshBridge = vi.fn(async () => nextRefreshResult);
+
+      const styleBridge = createPluginHostStyleBridge(iframe, {
+        theme: 'light',
+        channelToken: 'tok-abc',
+        bridge: bridgeV1,
+        onRefreshBridge,
+      });
+      expect(styleBridge).not.toBeNull();
+      expect(postMessage.mock.calls[2]?.[0]).toMatchObject({
+        type: PLUGIN_HOST_CONTEXT_MESSAGE,
+        version: PLUGIN_HOST_CONTEXT_PROTOCOL_VERSION,
+        bridge: bridgeV1,
+      });
+      postMessage.mockClear();
+
+      const dispatchMsg = (data: unknown, overrides?: { origin?: string; source?: unknown }) => {
+        const handlers = [...(listeners.get('message') ?? [])];
+        for (const handler of handlers) {
+          handler({
+            type: 'message',
+            origin: overrides?.origin ?? 'http://localhost:5173',
+            source: overrides && 'source' in overrides ? overrides.source : contentWindow,
+            data,
+          } as unknown as MessageEvent);
+        }
+      };
+
+      // Reject wrong origin, wrong source, wrong version, missing/wrong channelToken, missing requestId
+      dispatchMsg(
+        { type: PLUGIN_REFRESH_BRIDGE_MESSAGE, version: 1, requestId: 'bad-origin', channelToken: 'tok-abc' },
+        { origin: 'https://other.example' }
+      );
+      dispatchMsg(
+        { type: PLUGIN_REFRESH_BRIDGE_MESSAGE, version: 1, requestId: 'bad-source', channelToken: 'tok-abc' },
+        { source: {} }
+      );
+      dispatchMsg({ type: PLUGIN_REFRESH_BRIDGE_MESSAGE, version: 2, requestId: 'bad-ver', channelToken: 'tok-abc' });
+      dispatchMsg({ type: PLUGIN_REFRESH_BRIDGE_MESSAGE, version: 1, requestId: 'bad-tok', channelToken: 'wrong' });
+      dispatchMsg({ type: PLUGIN_REFRESH_BRIDGE_MESSAGE, version: 1, requestId: '   ', channelToken: 'tok-abc' });
+      expect(onRefreshBridge).not.toHaveBeenCalled();
+      expect(postMessage).not.toHaveBeenCalled();
+
+      // Unchanged refresh still posts correlated result (independent of fingerprint dedup) without extra context push
+      dispatchMsg({
+        type: PLUGIN_REFRESH_BRIDGE_MESSAGE,
+        version: 1,
+        requestId: 'req-unchanged',
+        observedGeneration: 1,
+        channelToken: 'tok-abc',
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(onRefreshBridge).toHaveBeenCalledTimes(1);
+      expect(onRefreshBridge).toHaveBeenLastCalledWith({ observedGeneration: 1 }, contentWindow);
+      expect(postMessage).toHaveBeenCalledTimes(1);
+      expect(postMessage.mock.calls[0]?.[0]).toEqual({
+        type: PLUGIN_REFRESH_BRIDGE_RESULT_MESSAGE,
+        version: 1,
+        requestId: 'req-unchanged',
+        channelToken: 'tok-abc',
+        status: 'unchanged',
+        bridge: bridgeV1,
+      });
+
+      // Within 3000ms cooldown -> immediate throttled reply without calling onRefreshBridge
+      postMessage.mockClear();
+      vi.advanceTimersByTime(1200);
+      dispatchMsg({
+        type: PLUGIN_REFRESH_BRIDGE_MESSAGE,
+        version: 1,
+        requestId: 'req-throttled',
+        channelToken: 'tok-abc',
+      });
+      expect(onRefreshBridge).toHaveBeenCalledTimes(1);
+      expect(postMessage).toHaveBeenCalledTimes(1);
+      expect(postMessage.mock.calls[0]?.[0]).toEqual({
+        type: PLUGIN_REFRESH_BRIDGE_RESULT_MESSAGE,
+        version: 1,
+        requestId: 'req-throttled',
+        channelToken: 'tok-abc',
+        status: 'throttled',
+        retryAfterMs: 1800,
+        bridge: bridgeV1,
+      });
+
+      // After cooldown -> updated bridge posts result AND forces cpamp:plugin-host-context push
+      postMessage.mockClear();
+      vi.advanceTimersByTime(2000);
+      nextRefreshResult = { outcome: 'ok', bridge: bridgeV2 };
+      dispatchMsg({
+        type: PLUGIN_REFRESH_BRIDGE_MESSAGE,
+        version: 1,
+        requestId: 'req-updated',
+        observedGeneration: 1,
+        channelToken: 'tok-abc',
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(postMessage.mock.calls[0]?.[0]).toEqual({
+        type: PLUGIN_REFRESH_BRIDGE_RESULT_MESSAGE,
+        version: 1,
+        requestId: 'req-updated',
+        channelToken: 'tok-abc',
+        status: 'updated',
+        bridge: bridgeV2,
+      });
+      expect(
+        postMessage.mock.calls.some(
+          ([msg]) => msg?.type === PLUGIN_HOST_CONTEXT_MESSAGE && msg?.bridge?.runtimeGeneration === 2
+        )
+      ).toBe(true);
+
+      // Failed outcome preserves current bridge and echoes channelToken
+      postMessage.mockClear();
+      vi.advanceTimersByTime(3100);
+      nextRefreshResult = { outcome: 'failed' };
+      dispatchMsg({
+        type: PLUGIN_REFRESH_BRIDGE_MESSAGE,
+        version: 1,
+        requestId: 'req-failed',
+        channelToken: 'tok-abc',
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(postMessage.mock.calls[0]?.[0]).toEqual({
+        type: PLUGIN_REFRESH_BRIDGE_RESULT_MESSAGE,
+        version: 1,
+        requestId: 'req-failed',
+        channelToken: 'tok-abc',
+        status: 'failed',
+        bridge: bridgeV2,
+      });
+
+      // Superseded outcome preserves current bridge and echoes channelToken
+      postMessage.mockClear();
+      vi.advanceTimersByTime(3100);
+      nextRefreshResult = { outcome: 'superseded' };
+      dispatchMsg({
+        type: PLUGIN_REFRESH_BRIDGE_MESSAGE,
+        version: 1,
+        requestId: 'req-superseded',
+        channelToken: 'tok-abc',
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(postMessage.mock.calls[0]?.[0]).toEqual({
+        type: PLUGIN_REFRESH_BRIDGE_RESULT_MESSAGE,
+        version: 1,
+        requestId: 'req-superseded',
+        channelToken: 'tok-abc',
+        status: 'superseded',
+        bridge: bridgeV2,
+      });
+
+      // Unavailable outcome clears bridge to null and echoes channelToken
+      postMessage.mockClear();
+      vi.advanceTimersByTime(3100);
+      nextRefreshResult = { outcome: 'unavailable', bridge: null };
+      dispatchMsg({
+        type: PLUGIN_REFRESH_BRIDGE_MESSAGE,
+        version: 1,
+        requestId: 'req-unavailable',
+        channelToken: 'tok-abc',
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(postMessage.mock.calls[0]?.[0]).toEqual({
+        type: PLUGIN_REFRESH_BRIDGE_RESULT_MESSAGE,
+        version: 1,
+        requestId: 'req-unavailable',
+        channelToken: 'tok-abc',
+        status: 'unavailable',
+        bridge: null,
+      });
+
+      // Revoked -> posts revoked result with bridge: null AND forces cpamp:plugin-host-context with bridge: null
+      postMessage.mockClear();
+      vi.advanceTimersByTime(3100);
+      nextRefreshResult = { outcome: 'revoked', bridge: null };
+      dispatchMsg({
+        type: PLUGIN_REFRESH_BRIDGE_MESSAGE,
+        version: 1,
+        requestId: 'req-revoked',
+        channelToken: 'tok-abc',
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(postMessage.mock.calls[0]?.[0]).toEqual({
+        type: PLUGIN_REFRESH_BRIDGE_RESULT_MESSAGE,
+        version: 1,
+        requestId: 'req-revoked',
+        channelToken: 'tok-abc',
+        status: 'revoked',
+        bridge: null,
+      });
+      expect(
+        postMessage.mock.calls.some(
+          ([msg]) => msg?.type === PLUGIN_HOST_CONTEXT_MESSAGE && msg?.bridge === null
+        )
+      ).toBe(true);
+
+      // Sticky revoked state takes priority over cooldown within < 3000ms
+      postMessage.mockClear();
+      vi.advanceTimersByTime(500);
+      const callsBeforeStickyRevoke = onRefreshBridge.mock.calls.length;
+      dispatchMsg({
+        type: PLUGIN_REFRESH_BRIDGE_MESSAGE,
+        version: 1,
+        requestId: 'req-revoked-within-cooldown',
+        channelToken: 'tok-abc',
+      });
+      expect(onRefreshBridge).toHaveBeenCalledTimes(callsBeforeStickyRevoke);
+      expect(postMessage.mock.calls[0]?.[0]).toEqual({
+        type: PLUGIN_REFRESH_BRIDGE_RESULT_MESSAGE,
+        version: 1,
+        requestId: 'req-revoked-within-cooldown',
+        channelToken: 'tok-abc',
+        status: 'revoked',
+        bridge: null,
+      });
+
+      styleBridge?.disconnect();
+    } finally {
+      vi.useRealTimers();
+      cleanup();
+    }
+  });
+
+  it('handles cpamp:plugin-request with uniform gating, correlated responses, error replies, and document-identity guard', async () => {
+    const { listeners, cleanup } = installReactiveDomGlobals();
+    try {
+      const dom = createReactiveStyleDom();
+      const postMessage = vi.fn();
+      const contentWindow: { postMessage: typeof postMessage; document: unknown } = {
+        postMessage,
+        document: dom.doc,
+      };
+      const mutableIframe: { contentDocument: unknown; contentWindow: typeof contentWindow } = {
+        contentDocument: dom.doc,
+        contentWindow,
+      };
+      const iframe = mutableIframe as unknown as HTMLIFrameElement;
+
+      let resolvePending!: (resp: PluginHostBridgeResponse) => void;
+      const mockResponse: PluginHostBridgeResponse = Object.freeze({
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        etag: '"v1"',
+        contentType: 'application/json',
+        headers: Object.freeze({ etag: '"v1"', 'content-type': 'application/json' }),
+        body: '{"ok":true}',
+        errorCode: null,
+      });
+      const onPluginRequest = vi
+        .fn()
+        .mockResolvedValueOnce(mockResponse)
+        .mockRejectedValueOnce(new PluginHostBridgeError('route_not_declared', 'Route not declared'))
+        .mockImplementationOnce(
+          () =>
+            new Promise<PluginHostBridgeResponse>((resolve) => {
+              resolvePending = resolve;
+            })
+        );
+
+      const styleBridge = createPluginHostStyleBridge(iframe, {
+        theme: 'light',
+        channelToken: 'tok-req',
+        onPluginRequest,
+      });
+      postMessage.mockClear();
+
+      const dispatchMsg = (data: unknown) => {
+        const handlers = [...(listeners.get('message') ?? [])];
+        for (const handler of handlers) {
+          handler({
+            type: 'message',
+            origin: 'http://localhost:5173',
+            source: contentWindow,
+            data,
+          } as unknown as MessageEvent);
+        }
+      };
+
+      // Wrong channelToken ignored
+      dispatchMsg({
+        type: PLUGIN_REQUEST_MESSAGE,
+        version: 1,
+        requestId: 'r-bad-tok',
+        channelToken: 'wrong',
+        request: { target: 'config', method: 'GET' },
+      });
+      expect(onPluginRequest).not.toHaveBeenCalled();
+
+      // Successful request -> correlated ok: true result
+      dispatchMsg({
+        type: PLUGIN_REQUEST_MESSAGE,
+        version: 1,
+        requestId: 'r-1',
+        channelToken: 'tok-req',
+        request: { target: 'config', method: 'GET' },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(onPluginRequest).toHaveBeenLastCalledWith(
+        { target: 'config', method: 'GET' },
+        contentWindow
+      );
+      expect(postMessage).toHaveBeenLastCalledWith(
+        {
+          type: PLUGIN_REQUEST_RESULT_MESSAGE,
+          version: 1,
+          requestId: 'r-1',
+          channelToken: 'tok-req',
+          ok: true,
+          response: mockResponse,
+        },
+        'http://localhost:5173'
+      );
+
+      // Rejected request -> correlated ok: false structured error
+      dispatchMsg({
+        type: PLUGIN_REQUEST_MESSAGE,
+        version: 1,
+        requestId: 'r-2',
+        channelToken: 'tok-req',
+        request: { target: 'route', method: 'GET', path: '/unknown' },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(postMessage).toHaveBeenLastCalledWith(
+        {
+          type: PLUGIN_REQUEST_RESULT_MESSAGE,
+          version: 1,
+          requestId: 'r-2',
+          channelToken: 'tok-req',
+          ok: false,
+          error: { code: 'route_not_declared', message: 'Route not declared' },
+        },
+        'http://localhost:5173'
+      );
+
+      // Document changes while request is in-flight -> stale reply suppressed
+      postMessage.mockClear();
+      dispatchMsg({
+        type: PLUGIN_REQUEST_MESSAGE,
+        version: 1,
+        requestId: 'r-3',
+        channelToken: 'tok-req',
+        request: { target: 'config', method: 'GET' },
+      });
+      const nextDom = createReactiveStyleDom();
+      mutableIframe.contentDocument = nextDom.doc;
+      contentWindow.document = nextDom.doc;
+      resolvePending(mockResponse);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(postMessage).not.toHaveBeenCalled();
+
+      styleBridge?.disconnect();
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('rejects padded/control requestIds, suppresses replies on channelToken rotation, fails closed on null initialDoc, guards backward clock jumps, and prioritizes revoked/unavailable over cooldown', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-18T12:00:00.000Z'));
+    const { listeners, cleanup } = installReactiveDomGlobals();
+    try {
+      const dom = createReactiveStyleDom();
+      const postMessage = vi.fn();
+      const contentWindow: { postMessage: typeof postMessage; document: unknown } = {
+        postMessage,
+        document: dom.doc,
+      };
+      const mutableIframe: { contentDocument: unknown; contentWindow: typeof contentWindow } = {
+        contentDocument: dom.doc,
+        contentWindow,
+      };
+      const iframe = mutableIframe as unknown as HTMLIFrameElement;
+
+      const bridgeV1: PluginHostBridgeContext = Object.freeze({
+        version: 1,
+        mode: 'full-web',
+        pluginId: 'demo',
+        managementBase: '/ctrl/api/v2/cpamp/v8/management',
+        pluginConfigUrl: '/ctrl/api/v2/cpamp/v8/management/config/plugins/configs/demo',
+        pluginRouteBase: '/ctrl/api/v2/cpamp/v8/management/plugin-routes/demo',
+        runtimeGeneration: 1,
+        artifactSha256: 'a'.repeat(64),
+        managementRoutes: Object.freeze([]),
+        headers: Object.freeze({}),
+        credentials: 'same-origin',
+        capabilities: Object.freeze(['config', 'plugin-routes', 'host-request'] as const),
+        bridgeRevision: 1,
+      });
+      const dispatchMsg = (data: unknown) => {
+        const handlers = [...(listeners.get('message') ?? [])];
+        for (const handler of handlers) {
+          handler({
+            type: 'message',
+            origin: 'http://localhost:5173',
+            source: contentWindow,
+            data,
+          } as unknown as MessageEvent);
+        }
+      };
+
+      // 1. Padded / control-character requestIds rejected on both refresh and request messages
+      let resolvePendingRefresh!: (result: { outcome: 'ok'; bridge: PluginHostBridgeContext }) => void;
+      let resolvePendingRequest!: (resp: PluginHostBridgeResponse) => void;
+      let isRevokedFlag = false;
+      const onRefreshBridge = vi.fn(
+        () =>
+          new Promise<{ outcome: 'ok'; bridge: PluginHostBridgeContext }>((resolve) => {
+            resolvePendingRefresh = resolve;
+          })
+      );
+      const onPluginRequest = vi.fn(
+        () =>
+          new Promise<PluginHostBridgeResponse>((resolve) => {
+            resolvePendingRequest = resolve;
+          })
+      );
+
+      const styleBridge = createPluginHostStyleBridge(iframe, {
+        theme: 'light',
+        channelToken: 'tok-1',
+        bridge: bridgeV1,
+        isRevoked: () => isRevokedFlag,
+        onRefreshBridge,
+        onPluginRequest,
+      });
+      postMessage.mockClear();
+
+      for (const badId of [' r1 ', 'r1 ', ' r1', 'r1\n', 'r1\t', 'r1\u0000', '   ', '']) {
+        dispatchMsg({
+          type: PLUGIN_REFRESH_BRIDGE_MESSAGE,
+          version: 1,
+          requestId: badId,
+          channelToken: 'tok-1',
+        });
+        dispatchMsg({
+          type: PLUGIN_REQUEST_MESSAGE,
+          version: 1,
+          requestId: badId,
+          channelToken: 'tok-1',
+          request: { target: 'config', method: 'GET' },
+        });
+      }
+      expect(onRefreshBridge).not.toHaveBeenCalled();
+      expect(onPluginRequest).not.toHaveBeenCalled();
+      expect(postMessage).not.toHaveBeenCalled();
+
+      // 2. Token rotation while async refresh & request are in-flight suppresses stale replies
+      dispatchMsg({
+        type: PLUGIN_REFRESH_BRIDGE_MESSAGE,
+        version: 1,
+        requestId: 'inflight-refresh',
+        channelToken: 'tok-1',
+      });
+      dispatchMsg({
+        type: PLUGIN_REQUEST_MESSAGE,
+        version: 1,
+        requestId: 'inflight-req',
+        channelToken: 'tok-1',
+        request: { target: 'config', method: 'GET' },
+      });
+      styleBridge?.refresh({ channelToken: 'tok-2' });
+      postMessage.mockClear();
+      resolvePendingRefresh({ outcome: 'ok', bridge: bridgeV1 });
+      resolvePendingRequest(
+        Object.freeze({
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          etag: null,
+          contentType: 'application/json',
+          headers: Object.freeze({}),
+          body: '{}',
+          errorCode: null,
+        })
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(postMessage).not.toHaveBeenCalled();
+
+      // 3. Backward wall-clock jump does not inflate retryAfterMs or throttle
+      vi.setSystemTime(new Date('2026-12-18T11:50:00.000Z'));
+      onRefreshBridge.mockResolvedValueOnce({ outcome: 'ok', bridge: bridgeV1 });
+      dispatchMsg({
+        type: PLUGIN_REFRESH_BRIDGE_MESSAGE,
+        version: 1,
+        requestId: 'after-clock-jump',
+        channelToken: 'tok-2',
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(postMessage).toHaveBeenLastCalledWith(
+        {
+          type: PLUGIN_REFRESH_BRIDGE_RESULT_MESSAGE,
+          version: 1,
+          requestId: 'after-clock-jump',
+          channelToken: 'tok-2',
+          status: 'unchanged',
+          bridge: bridgeV1,
+        },
+        'http://localhost:5173'
+      );
+
+      // 4. Missing onRefreshBridge ('unavailable') takes priority over cooldown within < 3000ms
+      postMessage.mockClear();
+      vi.advanceTimersByTime(500);
+      styleBridge?.refresh({ onRefreshBridge: undefined });
+      postMessage.mockClear();
+      dispatchMsg({
+        type: PLUGIN_REFRESH_BRIDGE_MESSAGE,
+        version: 1,
+        requestId: 'unavail-in-cooldown',
+        channelToken: 'tok-2',
+      });
+      expect(postMessage).toHaveBeenLastCalledWith(
+        {
+          type: PLUGIN_REFRESH_BRIDGE_RESULT_MESSAGE,
+          version: 1,
+          requestId: 'unavail-in-cooldown',
+          channelToken: 'tok-2',
+          status: 'unavailable',
+          bridge: bridgeV1,
+        },
+        'http://localhost:5173'
+      );
+
+      // 5. isRevoked() takes priority over cooldown within < 3000ms
+      styleBridge?.refresh({ onRefreshBridge });
+      postMessage.mockClear();
+      isRevokedFlag = true;
+      dispatchMsg({
+        type: PLUGIN_REFRESH_BRIDGE_MESSAGE,
+        version: 1,
+        requestId: 'revoked-in-cooldown',
+        channelToken: 'tok-2',
+      });
+      expect(postMessage.mock.calls[0]?.[0]).toEqual({
+        type: PLUGIN_REFRESH_BRIDGE_RESULT_MESSAGE,
+        version: 1,
+        requestId: 'revoked-in-cooldown',
+        channelToken: 'tok-2',
+        status: 'revoked',
+        bridge: null,
+      });
+
+      styleBridge?.disconnect();
+
+      // 6. initialDoc === null fails closed (neither handler runs nor reply posts)
+      const nullDocPostMessage = vi.fn();
+      const nullDocWin: { postMessage: typeof nullDocPostMessage; document: null } = {
+        postMessage: nullDocPostMessage,
+        document: null,
+      };
+      const nullDocIframe = {
+        contentDocument: null,
+        contentWindow: nullDocWin,
+      } as unknown as HTMLIFrameElement;
+      const nullDocRefresh = vi.fn(async () => ({ outcome: 'ok' as const, bridge: bridgeV1 }));
+      const nullDocRequest = vi.fn();
+      const nullDocBridge = createPluginHostStyleBridge(nullDocIframe, {
+        theme: 'light',
+        onRefreshBridge: nullDocRefresh,
+        onPluginRequest: nullDocRequest,
+      });
+      nullDocPostMessage.mockClear();
+
+      for (const handler of [...(listeners.get('message') ?? [])]) {
+        handler({
+          type: 'message',
+          origin: 'http://localhost:5173',
+          source: nullDocWin,
+          data: { type: PLUGIN_REFRESH_BRIDGE_MESSAGE, version: 1, requestId: 'null-doc-1' },
+        } as unknown as MessageEvent);
+        handler({
+          type: 'message',
+          origin: 'http://localhost:5173',
+          source: nullDocWin,
+          data: {
+            type: PLUGIN_REQUEST_MESSAGE,
+            version: 1,
+            requestId: 'null-doc-2',
+            request: { target: 'config', method: 'GET' },
+          },
+        } as unknown as MessageEvent);
+      }
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(nullDocRefresh).not.toHaveBeenCalled();
+      expect(nullDocRequest).not.toHaveBeenCalled();
+      expect(nullDocPostMessage).not.toHaveBeenCalled();
+      nullDocBridge?.disconnect();
+    } finally {
+      vi.useRealTimers();
       cleanup();
     }
   });

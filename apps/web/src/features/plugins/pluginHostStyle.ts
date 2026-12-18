@@ -4,6 +4,15 @@ import {
   PLUGIN_NATIVE_UI_STYLE_ID,
   PLUGIN_NATIVE_UI_VERSION,
 } from './pluginNativeUiCss';
+import type { PluginCatalogRefreshOutcome } from '@/stores/usePluginCatalogStore';
+import {
+  isPlainRecord,
+  isPluginHostBridgeSemanticallyEqual,
+  PluginHostBridgeError,
+  type PluginHostBridgeContext,
+  type PluginHostBridgeRequest,
+  type PluginHostBridgeResponse,
+} from './pluginHostBridgeRegistry';
 
 export type PluginHostTheme = 'light' | 'dark';
 export type PluginHostVisualEffects = VisualEffectsMode;
@@ -37,6 +46,20 @@ export interface PluginHostAccountContext {
   quotaPluginId?: string;
 }
 
+export type PluginRefreshBridgeStatus =
+  | 'updated'
+  | 'unchanged'
+  | 'throttled'
+  | 'revoked'
+  | 'unavailable'
+  | 'failed'
+  | 'superseded';
+
+export interface PluginRefreshBridgeCallbackResult {
+  outcome: PluginCatalogRefreshOutcome;
+  bridge?: PluginHostBridgeContext | null;
+}
+
 export interface PluginHostStyleOptions {
   theme: PluginHostTheme;
   locale?: string;
@@ -49,7 +72,17 @@ export interface PluginHostStyleOptions {
   account?: PluginHostAccountContext | null;
   channelToken?: string;
   isAllowedDocument?: (iframe: HTMLIFrameElement) => boolean;
+  isRevoked?: () => boolean;
   onNativeUiDetected?: (active: boolean, shell: PluginHostShell) => void;
+  bridge?: PluginHostBridgeContext | null;
+  onRefreshBridge?: (
+    detail: { observedGeneration?: number },
+    targetWindow: Window
+  ) => Promise<PluginRefreshBridgeCallbackResult> | PluginRefreshBridgeCallbackResult;
+  onPluginRequest?: (
+    request: PluginHostBridgeRequest,
+    targetWindow: Window
+  ) => Promise<PluginHostBridgeResponse>;
 }
 export interface PluginHostStyleBridge {
   refresh: (options?: Partial<PluginHostStyleOptions>) => boolean;
@@ -65,6 +98,10 @@ export const PLUGIN_HOST_THEME_MESSAGE = 'cpamp:plugin-theme';
 export const PLUGIN_HOST_LOCALE_MESSAGE = 'cpamp:plugin-locale';
 export const PLUGIN_HOST_CONTEXT_MESSAGE = 'cpamp:plugin-host-context';
 export const PLUGIN_READY_MESSAGE = 'cpamp:plugin-ready';
+export const PLUGIN_REFRESH_BRIDGE_MESSAGE = 'cpamp:plugin-refresh-bridge';
+export const PLUGIN_REFRESH_BRIDGE_RESULT_MESSAGE = 'cpamp:plugin-refresh-bridge-result';
+export const PLUGIN_REQUEST_MESSAGE = 'cpamp:plugin-request';
+export const PLUGIN_REQUEST_RESULT_MESSAGE = 'cpamp:plugin-request-result';
 export const PLUGIN_HOST_THEME_PROTOCOL_VERSION = 1;
 export const PLUGIN_HOST_CONTEXT_PROTOCOL_VERSION = 1;
 
@@ -79,6 +116,8 @@ const DEFAULT_HOST_FONT_MONO =
 const REFRESH_CIRCUIT_WINDOW_MS = 1000;
 const REFRESH_CIRCUIT_MAX_COUNT = 20;
 const REFRESH_CIRCUIT_BACKOFF_MS = 1000;
+const REFRESH_BRIDGE_COOLDOWN_MS = 3000;
+const MAX_PROTOCOL_REQUEST_ID_LENGTH = 128;
 
 const SHARED_STYLE_FALLBACKS: Record<string, string> = {
   '--font-family': DEFAULT_HOST_FONT_FAMILY,
@@ -381,6 +420,30 @@ export interface PluginHostContextMessage {
   account: PluginHostAccountContext | null;
   channelToken: string | null;
   capabilities: PluginHostCapability[];
+  bridge: PluginHostBridgeContext | null;
+}
+
+export interface PluginRefreshBridgeResultMessage {
+  type: typeof PLUGIN_REFRESH_BRIDGE_RESULT_MESSAGE;
+  version: number;
+  requestId: string;
+  channelToken?: string;
+  status: PluginRefreshBridgeStatus;
+  retryAfterMs?: number;
+  bridge: PluginHostBridgeContext | null;
+}
+
+export interface PluginRequestResultMessage {
+  type: typeof PLUGIN_REQUEST_RESULT_MESSAGE;
+  version: number;
+  requestId: string;
+  channelToken?: string;
+  ok: boolean;
+  response?: PluginHostBridgeResponse;
+  error?: {
+    code: string;
+    message: string;
+  };
 }
 
 export const buildPluginThemeMessage = (
@@ -446,6 +509,7 @@ export const buildPluginHostContextMessage = (
         ? options.channelToken.trim()
         : null,
     capabilities,
+    bridge: options.bridge ?? null,
   };
 };
 
@@ -603,7 +667,8 @@ export const createPluginHostStyleBridge = (
   let refreshWindowStart = 0;
   let refreshCountInWindow = 0;
   let circuitBackoffUntil = 0;
-
+  let lastRefreshBridgeAt: number | null = null;
+  let refreshRevoked = false;
   const clearRefreshTimer = () => {
     if (!refreshTimer) return;
     if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
@@ -940,30 +1005,407 @@ export const createPluginHostStyleBridge = (
     observer.observe(head, { childList: true });
   };
 
-  const handleReadyMessage = (event: MessageEvent) => {
+  const readProtocolRequestId = (record: Record<string, unknown>): string | null => {
+    if (
+      !Object.prototype.hasOwnProperty.call(record, 'version') ||
+      record.version !== PLUGIN_HOST_CONTEXT_PROTOCOL_VERSION
+    ) {
+      return null;
+    }
+    if (!Object.prototype.hasOwnProperty.call(record, 'requestId')) {
+      return null;
+    }
+    const rawId = record.requestId;
+    if (typeof rawId !== 'string') return null;
+    if (
+      rawId.length === 0 ||
+      rawId.length > MAX_PROTOCOL_REQUEST_ID_LENGTH ||
+      rawId.trim() !== rawId
+    ) {
+      return null;
+    }
+    for (let index = 0; index < rawId.length; index += 1) {
+      const code = rawId.charCodeAt(index);
+      if (code < 0x20 || code === 0x7f) return null;
+    }
+    return rawId;
+  };
+
+  const matchesExpectedChannelToken = (record: Record<string, unknown>): boolean => {
+    const expectedToken =
+      typeof currentOptions.channelToken === 'string' ? currentOptions.channelToken.trim() : '';
+    if (!expectedToken) return true;
+    return (
+      Object.prototype.hasOwnProperty.call(record, 'channelToken') &&
+      typeof record.channelToken === 'string' &&
+      record.channelToken === expectedToken
+    );
+  };
+
+  const isSessionRevoked = (): boolean => {
+    if (refreshRevoked) return true;
+    const check = currentOptions.isRevoked;
+    if (typeof check === 'function') {
+      try {
+        return check() === true;
+      } catch {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const isAsyncReplyTargetValid = (
+    targetWin: Window,
+    expectedOrigin: string,
+    initialDoc: Document | null,
+    initialChannelToken: string
+  ): boolean => {
+    if (disconnected || iframe.contentWindow !== targetWin) return false;
+    if (getTargetOrigin() !== expectedOrigin) return false;
+    if (!isDocumentAllowed()) {
+      rejectDisallowedDocument();
+      return false;
+    }
+    if (initialDoc === null || readFrameDocument(iframe) !== initialDoc) return false;
+    const liveChannelToken =
+      typeof currentOptions.channelToken === 'string' ? currentOptions.channelToken.trim() : '';
+    if (liveChannelToken !== initialChannelToken) return false;
+    return true;
+  };
+
+  const handleRefreshBridgeMessage = (
+    record: Record<string, unknown>,
+    targetWin: Window,
+    expectedOrigin: string
+  ) => {
+    if (!isDocumentAllowed()) {
+      rejectDisallowedDocument();
+      return;
+    }
+    if (!matchesExpectedChannelToken(record)) {
+      return;
+    }
+    const requestId = readProtocolRequestId(record);
+    if (!requestId) {
+      return;
+    }
+
+    const initialDoc = readFrameDocument(iframe);
+    if (initialDoc === null) {
+      return;
+    }
+    const initialChannelToken =
+      typeof currentOptions.channelToken === 'string' ? currentOptions.channelToken.trim() : '';
+    const tokenField = initialChannelToken ? { channelToken: initialChannelToken } : {};
+    const prevBridge = currentOptions.bridge ?? null;
+
+    if (isSessionRevoked()) {
+      refreshRevoked = true;
+      currentOptions = { ...currentOptions, bridge: null };
+      try {
+        targetWin.postMessage(
+          {
+            type: PLUGIN_REFRESH_BRIDGE_RESULT_MESSAGE,
+            version: PLUGIN_HOST_CONTEXT_PROTOCOL_VERSION,
+            requestId,
+            ...tokenField,
+            status: 'revoked',
+            bridge: null,
+          } satisfies PluginRefreshBridgeResultMessage,
+          expectedOrigin
+        );
+      } catch {
+        return;
+      }
+      if (prevBridge !== null) {
+        post({ force: true });
+      }
+      return;
+    }
+
+    const refreshHandler = currentOptions.onRefreshBridge;
+    if (typeof refreshHandler !== 'function') {
+      try {
+        targetWin.postMessage(
+          {
+            type: PLUGIN_REFRESH_BRIDGE_RESULT_MESSAGE,
+            version: PLUGIN_HOST_CONTEXT_PROTOCOL_VERSION,
+            requestId,
+            ...tokenField,
+            status: 'unavailable',
+            bridge: currentOptions.bridge ?? null,
+          } satisfies PluginRefreshBridgeResultMessage,
+          expectedOrigin
+        );
+      } catch {
+        // Ignore postMessage failures on detached frames.
+      }
+      return;
+    }
+
+    const now = Date.now();
+    if (lastRefreshBridgeAt !== null && now < lastRefreshBridgeAt) {
+      lastRefreshBridgeAt = null;
+    }
+    if (lastRefreshBridgeAt !== null && now - lastRefreshBridgeAt < REFRESH_BRIDGE_COOLDOWN_MS) {
+      const retryAfterMs = Math.max(1, REFRESH_BRIDGE_COOLDOWN_MS - (now - lastRefreshBridgeAt));
+      try {
+        targetWin.postMessage(
+          {
+            type: PLUGIN_REFRESH_BRIDGE_RESULT_MESSAGE,
+            version: PLUGIN_HOST_CONTEXT_PROTOCOL_VERSION,
+            requestId,
+            ...tokenField,
+            status: 'throttled',
+            retryAfterMs,
+            bridge: currentOptions.bridge ?? null,
+          } satisfies PluginRefreshBridgeResultMessage,
+          expectedOrigin
+        );
+      } catch {
+        // Ignore postMessage failures on detached frames.
+      }
+      return;
+    }
+
+    lastRefreshBridgeAt = now;
+    const rawObservedGeneration = Object.prototype.hasOwnProperty.call(record, 'observedGeneration')
+      ? record.observedGeneration
+      : undefined;
+    const observedGeneration =
+      typeof rawObservedGeneration === 'number' &&
+      Number.isSafeInteger(rawObservedGeneration) &&
+      rawObservedGeneration > 0
+        ? rawObservedGeneration
+        : undefined;
+
+    void (async () => {
+      let result: PluginRefreshBridgeCallbackResult;
+      try {
+        result = await refreshHandler({ observedGeneration }, targetWin);
+      } catch {
+        result = { outcome: 'failed' };
+      }
+
+      if (!isAsyncReplyTargetValid(targetWin, expectedOrigin, initialDoc, initialChannelToken)) {
+        return;
+      }
+
+      const hasExplicitBridge = Object.prototype.hasOwnProperty.call(result, 'bridge');
+      const nextBridge = hasExplicitBridge ? (result.bridge ?? null) : (currentOptions.bridge ?? null);
+      let status: PluginRefreshBridgeStatus;
+      let replyBridge: PluginHostBridgeContext | null;
+
+      if (result.outcome === 'revoked') {
+        refreshRevoked = true;
+        status = 'revoked';
+        replyBridge = null;
+        currentOptions = { ...currentOptions, bridge: null };
+      } else if (result.outcome === 'unavailable') {
+        status = 'unavailable';
+        replyBridge = null;
+        currentOptions = { ...currentOptions, bridge: null };
+      } else if (result.outcome === 'failed') {
+        status = 'failed';
+        replyBridge = currentOptions.bridge ?? null;
+      } else if (result.outcome === 'superseded') {
+        status = 'superseded';
+        replyBridge = currentOptions.bridge ?? null;
+      } else if (nextBridge === null) {
+        status = 'unavailable';
+        replyBridge = null;
+        currentOptions = { ...currentOptions, bridge: null };
+      } else {
+        const generationChangedForCaller =
+          observedGeneration !== undefined &&
+          nextBridge.runtimeGeneration !== observedGeneration;
+        const semanticallyChanged = !isPluginHostBridgeSemanticallyEqual(prevBridge, nextBridge);
+        status = semanticallyChanged || generationChangedForCaller ? 'updated' : 'unchanged';
+        replyBridge = nextBridge;
+        currentOptions = { ...currentOptions, bridge: nextBridge };
+      }
+
+      try {
+        targetWin.postMessage(
+          {
+            type: PLUGIN_REFRESH_BRIDGE_RESULT_MESSAGE,
+            version: PLUGIN_HOST_CONTEXT_PROTOCOL_VERSION,
+            requestId,
+            ...tokenField,
+            status,
+            bridge: replyBridge,
+          } satisfies PluginRefreshBridgeResultMessage,
+          expectedOrigin
+        );
+      } catch {
+        return;
+      }
+
+      if (status === 'updated' || status === 'revoked') {
+        post({ force: true });
+      }
+    })();
+  };
+
+  const handlePluginRequestMessage = (
+    record: Record<string, unknown>,
+    targetWin: Window,
+    expectedOrigin: string
+  ) => {
+    if (!isDocumentAllowed()) {
+      rejectDisallowedDocument();
+      return;
+    }
+    if (!matchesExpectedChannelToken(record)) {
+      return;
+    }
+    const requestId = readProtocolRequestId(record);
+    if (!requestId) {
+      return;
+    }
+
+    const initialDoc = readFrameDocument(iframe);
+    if (initialDoc === null) {
+      return;
+    }
+    const initialChannelToken =
+      typeof currentOptions.channelToken === 'string' ? currentOptions.channelToken.trim() : '';
+    const tokenField = initialChannelToken ? { channelToken: initialChannelToken } : {};
+
+    const requestHandler = currentOptions.onPluginRequest;
+    if (typeof requestHandler !== 'function') {
+      try {
+        targetWin.postMessage(
+          {
+            type: PLUGIN_REQUEST_RESULT_MESSAGE,
+            version: PLUGIN_HOST_CONTEXT_PROTOCOL_VERSION,
+            requestId,
+            ...tokenField,
+            ok: false,
+            error: {
+              code: 'host_request_unavailable',
+              message: 'Plugin host request transport is unavailable',
+            },
+          } satisfies PluginRequestResultMessage,
+          expectedOrigin
+        );
+      } catch {
+        // Ignore postMessage failures on detached frames.
+      }
+      return;
+    }
+
+    const rawRequest = Object.prototype.hasOwnProperty.call(record, 'request')
+      ? record.request
+      : undefined;
+    if (!isPlainRecord(rawRequest)) {
+      try {
+        targetWin.postMessage(
+          {
+            type: PLUGIN_REQUEST_RESULT_MESSAGE,
+            version: PLUGIN_HOST_CONTEXT_PROTOCOL_VERSION,
+            requestId,
+            ...tokenField,
+            ok: false,
+            error: {
+              code: 'invalid_request',
+              message: 'Plugin request payload must be a plain object',
+            },
+          } satisfies PluginRequestResultMessage,
+          expectedOrigin
+        );
+      } catch {
+        // Ignore postMessage failures on detached frames.
+      }
+      return;
+    }
+
+    void (async () => {
+      let resultMessage: PluginRequestResultMessage;
+      try {
+        const response = await requestHandler(
+          rawRequest as unknown as PluginHostBridgeRequest,
+          targetWin
+        );
+        resultMessage = {
+          type: PLUGIN_REQUEST_RESULT_MESSAGE,
+          version: PLUGIN_HOST_CONTEXT_PROTOCOL_VERSION,
+          requestId,
+          ...tokenField,
+          ok: true,
+          response,
+        };
+      } catch (err) {
+        const code =
+          err instanceof PluginHostBridgeError
+            ? err.code
+            : err &&
+                typeof err === 'object' &&
+                'code' in err &&
+                typeof err.code === 'string' &&
+                err.code.trim()
+              ? err.code.trim()
+              : 'request_failed';
+        const message =
+          err instanceof Error && err.message ? err.message : 'Plugin bridge request failed';
+        resultMessage = {
+          type: PLUGIN_REQUEST_RESULT_MESSAGE,
+          version: PLUGIN_HOST_CONTEXT_PROTOCOL_VERSION,
+          requestId,
+          ...tokenField,
+          ok: false,
+          error: { code, message },
+        };
+      }
+
+      if (!isAsyncReplyTargetValid(targetWin, expectedOrigin, initialDoc, initialChannelToken)) {
+        return;
+      }
+
+      try {
+        targetWin.postMessage(resultMessage, expectedOrigin);
+      } catch {
+        // Ignore postMessage failures on detached frames.
+      }
+    })();
+  };
+
+  const handleWindowMessage = (event: MessageEvent) => {
     if (disconnected) return;
     const expectedOrigin = getTargetOrigin();
     if (expectedOrigin === null || event.origin !== expectedOrigin) {
       return;
     }
-    if (!iframe.contentWindow || event.source !== iframe.contentWindow) {
+    const targetWin = iframe.contentWindow;
+    if (!targetWin || event.source !== targetWin) {
       return;
     }
     const payload: unknown = event.data;
-    if (
-      !payload ||
-      typeof payload !== 'object' ||
-      !('type' in payload) ||
-      payload.type !== PLUGIN_READY_MESSAGE
-    ) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
       return;
     }
-    if (!isDocumentAllowed()) {
-      rejectDisallowedDocument();
+    const record = payload as Record<string, unknown>;
+    if (!Object.prototype.hasOwnProperty.call(record, 'type')) {
       return;
     }
-    ensureStyle();
-    post({ force: true });
+    const messageType = record.type;
+    if (messageType === PLUGIN_READY_MESSAGE) {
+      if (!isDocumentAllowed()) {
+        rejectDisallowedDocument();
+        return;
+      }
+      ensureStyle();
+      post({ force: true });
+      return;
+    }
+    if (messageType === PLUGIN_REFRESH_BRIDGE_MESSAGE) {
+      handleRefreshBridgeMessage(record, targetWin, expectedOrigin);
+      return;
+    }
+    if (messageType === PLUGIN_REQUEST_MESSAGE) {
+      handlePluginRequestMessage(record, targetWin, expectedOrigin);
+    }
   };
 
   const syncNow = () => {
@@ -982,7 +1424,7 @@ export const createPluginHostStyleBridge = (
     clearRefreshTimer();
     disconnectObserver();
     if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
-      window.removeEventListener('message', handleReadyMessage);
+      window.removeEventListener('message', handleWindowMessage);
     }
   };
 
@@ -991,13 +1433,16 @@ export const createPluginHostStyleBridge = (
   }
 
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-    window.addEventListener('message', handleReadyMessage);
+    window.addEventListener('message', handleWindowMessage);
   }
 
   return {
     refresh: (nextOptions) => {
       if (disconnected) return false;
       if (nextOptions) {
+        if (nextOptions.bridge !== undefined && nextOptions.bridge !== null) {
+          refreshRevoked = false;
+        }
         currentOptions = {
           ...currentOptions,
           ...nextOptions,
