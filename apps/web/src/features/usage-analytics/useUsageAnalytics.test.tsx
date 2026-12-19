@@ -308,6 +308,13 @@ describe('useUsageAnalytics request orchestration', () => {
   };
 
   beforeEach(() => {
+    // Pin the wall clock to local noon so the default "today" range always
+    // spans at least three hourly buckets regardless of runner timezone or
+    // UTC midnight timing.
+    vi.useFakeTimers({
+      toFake: ['Date'],
+      now: new Date(2026, 5, 15, 12, 0, 0, 0),
+    });
     authMocks.apiBase = 'https://a.test';
     authMocks.managementKey = 'key-a';
     usageDataMocks.apiKeyAliases = [];
@@ -366,6 +373,7 @@ describe('useUsageAnalytics request orchestration', () => {
       renderer?.unmount();
     });
     renderer = null;
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 

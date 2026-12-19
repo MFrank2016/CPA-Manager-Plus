@@ -1389,6 +1389,10 @@ function InstalledPluginsView({
             const openingConfig = openingConfigID === plugin.id;
             const actionBusy = !canOperate || Boolean(mutatingID || openingConfigID);
             const subtitle = display.subtitleParts.join(' / ');
+            // The status badge already names `not_registered` / `not_configured`,
+            // so repeating that same state below duplicates the label.
+            const showRegisteredDetail = display.status.key !== 'not_registered';
+            const showConfiguredDetail = display.status.key !== 'not_configured';
             const menuItems: DropdownMenuItem[] = [
               ...(repositoryURL
                 ? [
@@ -1446,18 +1450,24 @@ function InstalledPluginsView({
                   <span className={getStatusBadgeClassName(display.status.tone)}>
                     {t(display.status.labelKey)}
                   </span>
-                  <div className={styles.statusDetails}>
-                    <span data-tone={plugin.registered ? 'muted' : 'warning'}>
-                      {plugin.registered
-                        ? t('plugin_management.registered')
-                        : t('plugin_management.not_registered')}
-                    </span>
-                    <span data-tone={plugin.configured ? 'muted' : 'warning'}>
-                      {plugin.configured
-                        ? t('plugin_management.configured')
-                        : t('plugin_management.not_configured')}
-                    </span>
-                  </div>
+                  {showRegisteredDetail || showConfiguredDetail ? (
+                    <div className={styles.statusDetails}>
+                      {showRegisteredDetail ? (
+                        <span data-tone={plugin.registered ? 'muted' : 'warning'}>
+                          {plugin.registered
+                            ? t('plugin_management.registered')
+                            : t('plugin_management.not_registered')}
+                        </span>
+                      ) : null}
+                      {showConfiguredDetail ? (
+                        <span data-tone={plugin.configured ? 'muted' : 'warning'}>
+                          {plugin.configured
+                            ? t('plugin_management.configured')
+                            : t('plugin_management.not_configured')}
+                        </span>
+                      ) : null}
+                    </div>
+                  ) : null}
                 </div>
 
                 <div className={`${styles.cell} ${styles.capabilityCell}`} role="cell">

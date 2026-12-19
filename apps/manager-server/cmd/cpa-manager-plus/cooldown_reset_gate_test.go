@@ -74,6 +74,23 @@ func (u *cooldownResetUpstream) recorded() []cooldownResetHit {
 	return append([]cooldownResetHit(nil), u.hits...)
 }
 
+// forwarded records only requests the Manager meant to forward to CPA. The
+// upgrade external gate wraps every successful response with the plugin
+// support header, which asynchronously launches a GET /v8/management/config
+// capability probe; that probe is not part of the forwarded request under test.
+func (u *cooldownResetUpstream) forwarded() []cooldownResetHit {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	hits := make([]cooldownResetHit, 0, len(u.hits))
+	for _, hit := range u.hits {
+		if hit.method == http.MethodGet && hit.path == "/v8/management/config" {
+			continue
+		}
+		hits = append(hits, hit)
+	}
+	return hits
+}
+
 func TestCooldownResetForwardedThroughFreshExternalGate(t *testing.T) {
 	const managementKey = "cooldown-external-0000111122223333444455556666777788889999aaaabbbb"
 	upstream := newCooldownResetUpstream(t, managementKey)
@@ -135,7 +152,11 @@ func TestCooldownResetForwardedThroughUpgradeExternalGate(t *testing.T) {
 		t.Fatal(err)
 	}
 	serverApp := httpapi.New(cfg, st, nil)
-	if err := attachCompletedUpgradeRouting(context.Background(), cfg, st, serverApp, nil); err != nil {
+	// Cancel when the test ends so the plugin capability probe started by
+	// withSupportPluginHeader terminates instead of leaking past cleanup.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := attachCompletedUpgradeRouting(ctx, cfg, st, serverApp, nil); err != nil {
 		t.Fatalf("attachCompletedUpgradeRouting(External): %v", err)
 	}
 	ts := httptest.NewServer(serverApp.Handler())
@@ -174,7 +195,7 @@ func TestCooldownResetForwardedThroughUpgradeExternalGate(t *testing.T) {
 	} else {
 		drainAndClose(res)
 	}
-	if hits := upstream.recorded(); len(hits) != 0 {
+	if hits := upstream.forwarded(); len(hits) != 0 {
 		t.Fatalf("Upgrade External GET forwarded %d requests to CPA, want 0", len(hits))
 	}
 
@@ -185,7 +206,7 @@ func TestCooldownResetForwardedThroughUpgradeExternalGate(t *testing.T) {
 	} else {
 		drainAndClose(res)
 	}
-	if hits := upstream.recorded(); len(hits) != 0 {
+	if hits := upstream.forwarded(); len(hits) != 0 {
 		t.Fatalf("Upgrade External unauthenticated POST forwarded %d requests to CPA, want 0", len(hits))
 	}
 
@@ -199,7 +220,7 @@ func TestCooldownResetForwardedThroughUpgradeExternalGate(t *testing.T) {
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("Upgrade External POST cooldown/reset = %d %s, want 200", res.StatusCode, raw)
 	}
-	hits := upstream.recorded()
+	hits := upstream.forwarded()
 	if len(hits) != 1 || hits[0].method != http.MethodPost || hits[0].path != "/v8/management/routing/cooldown/reset" {
 		t.Fatalf("Upgrade External upstream hits = %+v, want one POST /v8/management/routing/cooldown/reset", hits)
 	}

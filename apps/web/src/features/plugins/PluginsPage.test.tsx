@@ -377,6 +377,23 @@ describe('PluginsPage installed view features', () => {
     expect(text).toContain('WorkBuddy International');
   });
 
+  it('does not repeat the not_registered badge label in the status details while keeping configured', async () => {
+    mocks.catalog.plugins = [
+      { ...baseInstalledPlugin, registered: false, configured: true, enabled: true, effectiveEnabled: false },
+    ];
+    mocks.pluginsList.mockResolvedValue({
+      pluginsEnabled: true,
+      pluginsDir: 'plugins',
+      plugins: [],
+    });
+
+    await renderInstalled();
+
+    const text = JSON.stringify(renderer!.toJSON());
+    expect(text.split('Not registered').length - 1).toBe(1);
+    expect(text).toContain('Configured');
+  });
+
   it('preserves catalog pluginsDir and releases mutationSnapshot when a newer catalog revision arrives', async () => {
     mocks.catalog.pluginsDir = '/var/lib/cpamp/plugins';
     mocks.catalog.catalogRevision = 1;

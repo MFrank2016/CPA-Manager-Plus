@@ -84,6 +84,9 @@ func runAccess(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		*database = cfg.DBPath
 	}
 	// Never open the live database in place: even read-only SQLite can touch its WAL index.
+	if _, lstatErr := os.Lstat(*database); lstatErr != nil && errors.Is(lstatErr, os.ErrNotExist) {
+		return fmt.Errorf("no Manager database found at %s; run \"cpamp initialize\" to start a new installation or specify --db-path", *database)
+	}
 	if err := upgradeservice.ValidateScratchDir("", "", filepath.Dir(*database)); err != nil {
 		return errors.New("the system temporary directory must be outside the Manager database directory")
 	}
