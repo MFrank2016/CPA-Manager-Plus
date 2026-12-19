@@ -82,7 +82,7 @@ const FULL_WEB_API_KEYS_TIMEOUT_MS = 15_000;
 // so plaintext client keys never cross the bridge. The canonical public endpoint
 // exposes the managed key records (with lifecycle) and is the Dashboard's source
 // for the active API key count in both embedded and External CPA modes.
-export const loadFullWebActiveApiKeyCount = async (
+const loadFullWebActiveApiKeyCount = async (
   apiBase: string,
   managementKey: string
 ): Promise<number> => {
@@ -382,7 +382,7 @@ function DashboardPageContent({
           isFullWebHost && FULL_WEB_API_BASE_PATTERN.test(normalizedApiBase)
             ? normalizedApiBase
             : '';
-        const keysPromise: Promise<number | string[]> = Boolean(fullWebApiBase && managementKey)
+        const keysPromise: Promise<number | string[]> = fullWebApiBase && managementKey
           ? loadFullWebActiveApiKeyCount(fullWebApiBase, managementKey)
           : apiKeysApi.list();
         let keysRes: PromiseSettledResult<number | string[]>;
