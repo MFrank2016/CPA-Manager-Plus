@@ -162,6 +162,16 @@ func (u *upgradeCanonicalServer) initCanonicalResources(
 		u.appCtx.ManagerConfigService.SetCPAUsageProbeAllowed(func(context.Context) bool {
 			return u.targetMode != model.UpgradeTargetExternal
 		})
+		u.appCtx.ManagerConfigService.SetRuntimeModeResolver(func(modeCtx context.Context) (model.RuntimeMode, error) {
+			return u.resolveEffectiveRuntimeMode(modeCtx)
+		})
+	}
+	if u.appCtx != nil && u.appCtx.Collector != nil {
+		if u.targetMode == model.UpgradeTargetManaged && u.runtime != nil {
+			u.appCtx.Collector.SetRuntimeIncarnationFunc(u.managedRuntimeIncarnation)
+		} else {
+			u.appCtx.Collector.SetRuntimeIncarnationFunc(nil)
+		}
 	}
 	u.runtimeExternal = runtimeservice.NewExternalClientWithConnectionSource(func(callCtx context.Context) (string, string, error) {
 		if install, ok := upgradeExternalHoldInstall(callCtx); ok {
@@ -3209,6 +3219,9 @@ func (u *upgradeCanonicalServer) servePluginRuntime(w http.ResponseWriter, r *ht
 		}
 		op, err := u.configService.SavePluginGroup(r.Context(), parts[1], req)
 		gatewayConfigReply(w, op, err)
+		if u.appCtx != nil && u.appCtx.ProxyService != nil {
+			u.appCtx.ProxyService.InvalidatePluginManagementRoutesCache()
+		}
 	case parts[0] == "operations" && (len(parts) == 2 || len(parts) == 3 && parts[2] == "reconcile"):
 		reconcile := len(parts) == 3
 		wantMethod := http.MethodGet
@@ -3231,6 +3244,9 @@ func (u *upgradeCanonicalServer) servePluginRuntime(w http.ResponseWriter, r *ht
 		}
 		op, err := u.configService.PluginOperation(r.Context(), parts[1], reconcile)
 		gatewayConfigReply(w, op, err)
+		if reconcile && u.appCtx != nil && u.appCtx.ProxyService != nil {
+			u.appCtx.ProxyService.InvalidatePluginManagementRoutesCache()
+		}
 	default:
 		http.NotFound(w, r)
 	}
@@ -3373,14 +3389,39 @@ func (u *upgradeCanonicalServer) runtimeModeFor(targetMode string) model.Runtime
 	}
 }
 
-func (u *upgradeCanonicalServer) effectiveRuntimeMode(ctx context.Context) model.RuntimeMode {
+func (u *upgradeCanonicalServer) resolveEffectiveRuntimeMode(ctx context.Context) (model.RuntimeMode, error) {
 	if u == nil {
-		return ""
+		return "", errors.New("upgrade runtime mode authority unavailable")
 	}
 	if _, err := u.loadCurrentOp(ctx); err != nil {
+		return "", err
+	}
+	mode := u.runtimeModeFor(u.targetMode)
+	if !mode.IsValid() {
+		return "", fmt.Errorf("unsupported upgrade target mode %q", u.targetMode)
+	}
+	return mode, nil
+}
+
+func (u *upgradeCanonicalServer) effectiveRuntimeMode(ctx context.Context) model.RuntimeMode {
+	mode, err := u.resolveEffectiveRuntimeMode(ctx)
+	if err != nil {
 		return ""
 	}
-	return u.runtimeModeFor(u.targetMode)
+	return mode
+}
+
+func (u *upgradeCanonicalServer) managedRuntimeIncarnation(ctx context.Context) (string, bool) {
+	if u == nil || u.runtime == nil || u.targetMode != model.UpgradeTargetManaged {
+		return "", false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	statusCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	status, err := u.runtime.Status(statusCtx)
+	return formatRuntimeIncarnation(u.managedLifecycleEpoch.Load(), status, err)
 }
 
 func (u *upgradeCanonicalServer) observeExternalRuntimeStatus(ctx context.Context) (model.RuntimeObservedStatus, error) {
@@ -3546,6 +3587,9 @@ func (c upgradeRuntimeClientAdapter) Start(
 	if err != nil {
 		return model.RuntimeOperationResult{}, err
 	}
+	if c.owner != nil {
+		c.owner.managedLifecycleEpoch.Add(1)
+	}
 	res, startErr := client.Start(ctx, request)
 	unlock()
 	if startErr == nil && c.owner != nil {
@@ -3562,6 +3606,9 @@ func (c upgradeRuntimeClientAdapter) Stop(
 	if err != nil {
 		return model.RuntimeOperationResult{}, err
 	}
+	if c.owner != nil {
+		c.owner.managedLifecycleEpoch.Add(1)
+	}
 	res, stopErr := client.Stop(ctx, request)
 	unlock()
 	if stopErr == nil && c.owner != nil {
@@ -3577,6 +3624,9 @@ func (c upgradeRuntimeClientAdapter) Restart(
 	client, unlock, err := c.enterManagedLifecycleMutation(ctx, request.ExpectedRuntimeIdentity, false)
 	if err != nil {
 		return model.RuntimeOperationResult{}, err
+	}
+	if c.owner != nil {
+		c.owner.managedLifecycleEpoch.Add(1)
 	}
 	res, restartErr := client.Restart(ctx, request)
 	unlock()
@@ -3621,6 +3671,9 @@ func (c upgradeRuntimeClientAdapter) ActivateUpdate(
 	client, unlock, err := c.enterManagedLifecycleMutation(ctx, request.ExpectedRuntimeIdentity, true)
 	if err != nil {
 		return model.RuntimeOperationResult{}, err
+	}
+	if c.owner != nil {
+		c.owner.managedLifecycleEpoch.Add(1)
 	}
 	res, actErr := client.ActivateUpdate(ctx, request)
 	unlock()
@@ -4959,6 +5012,12 @@ func (u *upgradeCanonicalServer) serveBridgedLegacyResource(w http.ResponseWrite
 		http.NotFound(w, r)
 		return
 	}
+	if u.targetMode == model.UpgradeTargetExternal &&
+		(strings.TrimRight(clone.URL.Path, "/") == "/v0/management/config" || strings.TrimRight(clone.URL.Path, "/") == "/v8/management/config") &&
+		r.Method != http.MethodGet &&
+		r.Method != http.MethodHead {
+		clone = clone.WithContext(withCPAMPBridgeExternalConfigWrite(clone.Context()))
+	}
 
 	if u.targetMode == model.UpgradeTargetExternal {
 		if externalLegacyReplacedWrite(clone.URL.Path, r.Method) {
@@ -5101,6 +5160,25 @@ func (u *upgradeCanonicalServer) serveBridgedLegacyResource(w http.ResponseWrite
 	}
 	if u.targetMode == model.UpgradeTargetExternal {
 		if legacyBridgePresentsSavedKey(clone) {
+			if proxysvc.IsCPAV8PluginRoutePath(clone.URL.Path) {
+				if u.workspace == nil {
+					u.writeExternalBridgePrecheckFailure(w, freshkeyapply.ErrExternalUnavailable)
+					return
+				}
+				if !u.workspace.credentialGate.acquire(clone.Context()) {
+					writeExternalCredentialWaitCancelled(w)
+					return
+				}
+				install, _, err := u.precheckExternalCredential(clone.Context())
+				u.workspace.credentialGate.release()
+				if err != nil {
+					u.writeExternalBridgePrecheckFailure(w, err)
+					return
+				}
+				overrideCtx := proxysvc.WithSavedSetupOverride(clone.Context(), install.BaseURL, install.ManagementKey)
+				u.inner.ServeHTTP(w, clone.WithContext(overrideCtx))
+				return
+			}
 			if u.appCtx != nil && u.appCtx.ProxyService != nil {
 				nextReq, releaseAuthFile, status, authErr := u.appCtx.ProxyService.AcquireRequestAuthFileMutation(clone)
 				if authErr != nil {
@@ -5116,12 +5194,11 @@ func (u *upgradeCanonicalServer) serveBridgedLegacyResource(w http.ResponseWrite
 				return
 			}
 			defer hold.finish()
-			if strings.TrimRight(clone.URL.Path, "/") == "/v0/management/config" &&
-				r.Method != http.MethodGet && r.Method != http.MethodHead {
+			if isCPAMPBridgeExternalConfigWrite(clone) {
 				writeLegacyRefusal(w, externalLegacyWriteReplaced)
 				return
 			}
-			overrideCtx := proxysvc.WithSavedSetupOverride(holdCtx, install.BaseURL, install.ManagementKey)
+			overrideCtx := proxysvc.WithSavedSetupOverride(u.workspace.withExternalGate(holdCtx), install.BaseURL, install.ManagementKey)
 			markedCtx, mark := proxysvc.WithSavedKeyMark(overrideCtx)
 			targetWriter := w
 			var sanitizingWriter *bridgeSanitizingResponseWriter
@@ -5721,6 +5798,9 @@ func (u *upgradeCanonicalServer) reconcileCollectorWithProbe(ctx context.Context
 	}
 
 	rtCfg := collectorsvc.RuntimeConfigFromManagerConfigWithFallback(mgrCfg, u.appCtx.Config)
+	if u.targetMode == model.UpgradeTargetManaged {
+		rtCfg.CollectorMode = "subscribe"
+	}
 	if activeCfg, active := u.appCtx.Collector.ActiveRuntimeConfig(); active && activeCfg == rtCfg {
 		if u.targetMode == model.UpgradeTargetManaged {
 			u.cancelManagedCollectorWaiter()

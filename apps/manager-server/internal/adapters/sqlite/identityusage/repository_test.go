@@ -1883,3 +1883,366 @@ func TestRecordObservedCollectionStartAtomicSQLiteRules(t *testing.T) {
 		}
 	})
 }
+
+func TestRecordObservedCollectionStartCrossTransportTargetContinuity(t *testing.T) {
+	const (
+		admittedAt = int64(1_700_000_000_000)
+		t0         = admittedAt + 1_000
+		t1         = t0 + 2_000
+		t2         = t1 + 2_000
+		t3         = t2 + 2_000
+	)
+	db, repo := setupTestDB(t)
+	seed := func(key, value string) {
+		if _, err := db.Exec(`insert into settings(key, value, updated_at_ms) values(?, ?, 1) on conflict(key) do update set value = excluded.value`, key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed(gatewayAdmittedAtKey, fmt.Sprintf("%d", admittedAt))
+	seed(monitoringDisableSeqKey, "0")
+	seed(completionDisableSeqKey, "0")
+
+	if err := repo.RecordObservedCollectionStart(t.Context(), ports.ObservedCollectionStart{
+		ObservedAtMS:       t0,
+		RetainedQueue:      true,
+		Transport:          "http",
+		SourceID:           "http:http://127.0.0.1:8317",
+		TargetID:           "target-cpa-1",
+		RetentionBudgetMS:  45_000,
+		ObservedDisableSeq: 0,
+		HasDisableSeq:      true,
+		InitialRunObserve:  true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := repo.CollectionStartedAtMS(t.Context()); got != admittedAt {
+		t.Fatalf("initial http collectingAt = %d, want %d", got, admittedAt)
+	}
+
+	// Auto-promote http -> subscribe with the same TargetID preserves collectingAt.
+	if err := repo.RecordObservedCollectionStart(t.Context(), ports.ObservedCollectionStart{
+		ObservedAtMS:       t1,
+		RetainedQueue:      true,
+		Transport:          "subscribe",
+		SourceID:           "subscribe:http://127.0.0.1:8317",
+		TargetID:           "target-cpa-1",
+		RetentionBudgetMS:  45_000,
+		ObservedDisableSeq: 0,
+		HasDisableSeq:      true,
+		InitialRunObserve:  false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := repo.CollectionStartedAtMS(t.Context()); got != admittedAt {
+		t.Fatalf("http->subscribe promote collectingAt = %d, want %d", got, admittedAt)
+	}
+
+	// Clean subscribe -> http fallback with the same TargetID also preserves collectingAt.
+	if err := repo.RecordObservedCollectionStart(t.Context(), ports.ObservedCollectionStart{
+		ObservedAtMS:       t2,
+		RetainedQueue:      true,
+		Transport:          "http",
+		SourceID:           "http:http://127.0.0.1:8317",
+		TargetID:           "target-cpa-1",
+		RetentionBudgetMS:  45_000,
+		ObservedDisableSeq: 0,
+		HasDisableSeq:      true,
+		InitialRunObserve:  true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := repo.CollectionStartedAtMS(t.Context()); got != admittedAt {
+		t.Fatalf("subscribe->http same TargetID collectingAt = %d, want %d", got, admittedAt)
+	}
+
+	// Different TargetID must still fail closed and advance collectingAt.
+	if err := repo.RecordObservedCollectionStart(t.Context(), ports.ObservedCollectionStart{
+		ObservedAtMS:       t3,
+		RetainedQueue:      true,
+		Transport:          "subscribe",
+		SourceID:           "subscribe:http://127.0.0.1:9317",
+		TargetID:           "target-cpa-2",
+		RetentionBudgetMS:  45_000,
+		ObservedDisableSeq: 0,
+		HasDisableSeq:      true,
+		InitialRunObserve:  false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := repo.CollectionStartedAtMS(t.Context()); got != t3 {
+		t.Fatalf("different TargetID collectingAt = %d, want %d", got, t3)
+	}
+}
+
+func TestRecordObservedCollectionStartTargetIDConflictAndSameTransportQueueChange(t *testing.T) {
+	const (
+		admittedAt int64 = 1_760_000_000_000
+		t0         int64 = admittedAt + 5_000
+		t1         int64 = t0 + 2_000
+		t2         int64 = t1 + 2_000
+	)
+	db, repo := setupTestDB(t)
+	seed := func(key, value string) {
+		if _, err := db.Exec(`insert into settings(key, value, updated_at_ms) values(?, ?, 1) on conflict(key) do update set value = excluded.value`, key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed(gatewayAdmittedAtKey, fmt.Sprintf("%d", admittedAt))
+	seed(monitoringDisableSeqKey, "0")
+	seed(completionDisableSeqKey, "0")
+	if err := repo.RecordObservedCollectionStart(t.Context(), ports.ObservedCollectionStart{
+		ObservedAtMS:       t0,
+		RetainedQueue:      true,
+		Transport:          "subscribe",
+		SourceID:           "subscribe:http://127.0.0.1:8317:usage",
+		TargetID:           "target-key-v1",
+		Incarnation:        "0|rt-1|4|||0",
+		RetentionBudgetMS:  45_000,
+		ObservedDisableSeq: 0,
+		HasDisableSeq:      true,
+		InitialRunObserve:  true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := repo.CollectionStartedAtMS(t.Context()); got != admittedAt {
+		t.Fatalf("initial collectingAt = %d, want %d", got, admittedAt)
+	}
+
+	// Rotating management key keeps SourceID identical but changes TargetID:
+	// must ALWAYS reject continuity and advance CollectionStartedAtMS.
+	if err := repo.RecordObservedCollectionStart(t.Context(), ports.ObservedCollectionStart{
+		ObservedAtMS:       t1,
+		RetainedQueue:      true,
+		Transport:          "subscribe",
+		SourceID:           "subscribe:http://127.0.0.1:8317:usage",
+		TargetID:           "target-key-v2",
+		Incarnation:        "0|rt-1|4|||0",
+		RetentionBudgetMS:  45_000,
+		ObservedDisableSeq: 0,
+		HasDisableSeq:      true,
+		InitialRunObserve:  false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := repo.CollectionStartedAtMS(t.Context()); got != t1 {
+		t.Fatalf("target key rotation collectingAt = %d, want %d", got, t1)
+	}
+
+	// Changing queue on the same transport (subscribe:usage -> subscribe:usage:b)
+	// keeps TargetID identical but changes SourceID: must NOT inherit via TargetID.
+	if err := repo.RecordObservedCollectionStart(t.Context(), ports.ObservedCollectionStart{
+		ObservedAtMS:       t2,
+		RetainedQueue:      true,
+		Transport:          "subscribe",
+		SourceID:           "subscribe:http://127.0.0.1:8317:usage:b",
+		TargetID:           "target-key-v2",
+		Incarnation:        "0|rt-1|4|||0",
+		RetentionBudgetMS:  45_000,
+		ObservedDisableSeq: 0,
+		HasDisableSeq:      true,
+		InitialRunObserve:  false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := repo.CollectionStartedAtMS(t.Context()); got != t2 {
+		t.Fatalf("same-transport queue change collectingAt = %d, want %d", got, t2)
+	}
+}
+
+func TestRecordObservedCollectionStartForcedGapSurvivesHeartbeatsWithoutDoubleAdvance(t *testing.T) {
+	const (
+		t0 int64 = 1_760_000_000_000
+		t1 int64 = t0 + 10_000
+		t2 int64 = t1 + 5_000
+		t3 int64 = t2 + 5_000
+	)
+	db, repo := setupTestDB(t)
+	readGap := func() string {
+		var v string
+		_ = db.QueryRowContext(t.Context(), `select value from settings where key = ?`, unreplayedGapKey).Scan(&v)
+		return v
+	}
+
+	if err := repo.RecordObservedCollectionStart(t.Context(), ports.ObservedCollectionStart{
+		ObservedAtMS:       t0,
+		RetainedQueue:      true,
+		Transport:          "subscribe",
+		SourceID:           "sub-src-1",
+		TargetID:           "target-1",
+		Incarnation:        "0|rt-1|4|||0",
+		RetentionBudgetMS:  45_000,
+		ObservedDisableSeq: 0,
+		HasDisableSeq:      true,
+		InitialRunObserve:  true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.RecordUnreplayedGap(t.Context(), t0+5_000); err != nil {
+		t.Fatal(err)
+	}
+	// Forced-gap reconnect advances CollectionStartedAtMS to t1 and seals the gap
+	// while retaining fresh_usage_unreplayed_gap = "1".
+	if err := repo.RecordObservedCollectionStart(t.Context(), ports.ObservedCollectionStart{
+		ObservedAtMS:       t1,
+		RetainedQueue:      true,
+		Transport:          "subscribe",
+		SourceID:           "sub-src-1",
+		TargetID:           "target-1",
+		Incarnation:        "0|rt-1|4|||0",
+		RetentionBudgetMS:  45_000,
+		ObservedDisableSeq: 0,
+		HasDisableSeq:      true,
+		InitialRunObserve:  false,
+		ForceGapAdvance:    true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := repo.CollectionStartedAtMS(t.Context()); got != t1 {
+		t.Fatalf("forced gap collectingAt = %d, want %d", got, t1)
+	}
+	if got := readGap(); got != "1" {
+		t.Fatalf("unreplayed gap after forced advance = %q, want 1", got)
+	}
+
+	// Subsequent routine heartbeat must NOT double-advance CollectionStartedAtMS
+	// and must NOT erase fresh_usage_unreplayed_gap.
+	if err := repo.RecordObservedCollectionStart(t.Context(), ports.ObservedCollectionStart{
+		ObservedAtMS:       t2,
+		RetainedQueue:      true,
+		Transport:          "subscribe",
+		SourceID:           "sub-src-1",
+		TargetID:           "target-1",
+		Incarnation:        "0|rt-1|4|||0",
+		RetentionBudgetMS:  45_000,
+		ObservedDisableSeq: 0,
+		HasDisableSeq:      true,
+		InitialRunObserve:  false,
+		ForceGapAdvance:    false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := repo.CollectionStartedAtMS(t.Context()); got != t1 {
+		t.Fatalf("heartbeat after forced gap double-advanced collectingAt = %d, want %d", got, t1)
+	}
+	if got := readGap(); got != "1" {
+		t.Fatalf("routine heartbeat cleared fresh_usage_unreplayed_gap = %q, want 1", got)
+	}
+
+	// An unsealed unreplayed gap must NOT be cleared by a routine heartbeat either.
+	if err := repo.RecordUnreplayedGap(t.Context(), t2+1_000); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.RecordObservedCollectionStart(t.Context(), ports.ObservedCollectionStart{
+		ObservedAtMS:       t3,
+		RetainedQueue:      true,
+		Transport:          "subscribe",
+		SourceID:           "sub-src-1",
+		TargetID:           "target-1",
+		Incarnation:        "0|rt-1|4|||0",
+		RetentionBudgetMS:  45_000,
+		ObservedDisableSeq: 0,
+		HasDisableSeq:      true,
+		InitialRunObserve:  false,
+		ForceGapAdvance:    false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := readGap(); got != "1" {
+		t.Fatalf("routine heartbeat cleared unsealed gap = %q, want 1", got)
+	}
+}
+
+func TestRecordObservedCollectionStartSubscribeCrossRunIncarnationFencing(t *testing.T) {
+	const (
+		admittedAt int64 = 1_760_000_000_000
+		t0         int64 = admittedAt + 5_000
+		t1         int64 = t0 + 3_000
+		t2         int64 = t1 + 3_000
+		t3         int64 = t2 + 3_000
+	)
+	db, repo := setupTestDB(t)
+	seed := func(key, value string) {
+		if _, err := db.Exec(`insert into settings(key, value, updated_at_ms) values(?, ?, 1) on conflict(key) do update set value = excluded.value`, key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed(gatewayAdmittedAtKey, fmt.Sprintf("%d", admittedAt))
+	seed(monitoringDisableSeqKey, "0")
+	seed(completionDisableSeqKey, "0")
+
+	// Genuine initial admission with collectingAt==0 aligns to admittedAt.
+	if err := repo.RecordObservedCollectionStart(t.Context(), ports.ObservedCollectionStart{
+		ObservedAtMS:       t0,
+		RetainedQueue:      true,
+		Transport:          "subscribe",
+		SourceID:           "sub-src-1",
+		TargetID:           "target-1",
+		Incarnation:        "0|rt-1|4|||0",
+		RetentionBudgetMS:  45_000,
+		ObservedDisableSeq: 0,
+		HasDisableSeq:      true,
+		InitialRunObserve:  true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := repo.CollectionStartedAtMS(t.Context()); got != admittedAt {
+		t.Fatalf("initial admission collectingAt = %d, want %d", got, admittedAt)
+	}
+
+	// Cross-run subscribe restart with identical verified incarnation preserves admittedAt.
+	if err := repo.RecordObservedCollectionStart(t.Context(), ports.ObservedCollectionStart{
+		ObservedAtMS:       t1,
+		RetainedQueue:      true,
+		Transport:          "subscribe",
+		SourceID:           "sub-src-1",
+		TargetID:           "target-1",
+		Incarnation:        "0|rt-1|4|||0",
+		RetentionBudgetMS:  45_000,
+		ObservedDisableSeq: 0,
+		HasDisableSeq:      true,
+		InitialRunObserve:  true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := repo.CollectionStartedAtMS(t.Context()); got != admittedAt {
+		t.Fatalf("same-incarnation subscribe restart collectingAt = %d, want %d", got, admittedAt)
+	}
+
+	// Cross-run subscribe restart after CPA restart (changed incarnation) fails closed.
+	if err := repo.RecordObservedCollectionStart(t.Context(), ports.ObservedCollectionStart{
+		ObservedAtMS:       t2,
+		RetainedQueue:      true,
+		Transport:          "subscribe",
+		SourceID:           "sub-src-1",
+		TargetID:           "target-1",
+		Incarnation:        "0|rt-1|5|||0",
+		RetentionBudgetMS:  45_000,
+		ObservedDisableSeq: 0,
+		HasDisableSeq:      true,
+		InitialRunObserve:  true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := repo.CollectionStartedAtMS(t.Context()); got != t2 {
+		t.Fatalf("changed-incarnation subscribe restart collectingAt = %d, want %d", got, t2)
+	}
+
+	// Cross-run subscribe restart with unverified/empty incarnation fails closed.
+	if err := repo.RecordObservedCollectionStart(t.Context(), ports.ObservedCollectionStart{
+		ObservedAtMS:       t3,
+		RetainedQueue:      true,
+		Transport:          "subscribe",
+		SourceID:           "sub-src-1",
+		TargetID:           "target-1",
+		Incarnation:        "",
+		RetentionBudgetMS:  45_000,
+		ObservedDisableSeq: 0,
+		HasDisableSeq:      true,
+		InitialRunObserve:  true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := repo.CollectionStartedAtMS(t.Context()); got != t3 {
+		t.Fatalf("unverified-incarnation subscribe restart collectingAt = %d, want %d", got, t3)
+	}
+}
